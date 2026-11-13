@@ -351,7 +351,9 @@ class NeuroTwinNextPointDataset(Dataset):
         self.npz_dir = self.npz_dir if self.npz_dir.is_dir() else None
         self.normlize_dir = self.data_root / 'Normlize' / group_folder
         # raw 分支目录（方案 §4.1）：Raw/HC|MDD/ROISignals_<id>.mat
-        self.raw_dir = self.data_root / 'Raw' / group_folder
+        aal_raw = self.data_root / 'AAL116_data' / 'Data' / group_folder
+        self.raw_dir = aal_raw if aal_raw.is_dir() else self.data_root / 'Raw' / group_folder
+        self.raw_suffix = '.npz' if aal_raw.is_dir() else '.mat'
 
         self.subject_ids: List[str] = []
         self._subject_pos: Dict[str, int] = {}
@@ -478,7 +480,7 @@ class NeuroTwinNextPointDataset(Dataset):
                 for i in range(1, self.total_windows + 1)]
 
     def _raw_path(self, subj_id: str) -> Path:
-        return self.raw_dir / f"ROISignals_{subj_id}.mat"
+        return self.raw_dir / f"ROISignals_{subj_id}{self.raw_suffix}"
 
     def _load_raw_array(self, subj_id: str) -> np.ndarray:
         """读取 raw 原始序列并按该来源明确的 [T, F] 布局解释（方案 §4.1）。
@@ -489,7 +491,11 @@ class NeuroTwinNextPointDataset(Dataset):
         path = self._raw_path(subj_id)
         if not path.exists():
             raise FileNotFoundError(f"raw 分支缺少原始序列文件: {path}")
-        arr = self._read_mat_array(path, preferred_keys=['ROISignals', 'Data'])
+        if self.raw_suffix == '.npz':
+            with np.load(path, allow_pickle=False) as data:
+                arr = data['bold']
+        else:
+            arr = self._read_mat_array(path, preferred_keys=['ROISignals', 'Data'])
         arr = np.asarray(arr, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(
@@ -555,7 +561,7 @@ class NeuroTwinNextPointDataset(Dataset):
             if not self.raw_dir.is_dir():
                 raise FileNotFoundError(
                     f"bold_source='raw' 需要 Raw 目录: {self.raw_dir}")
-            source_files = sorted(self.raw_dir.glob('ROISignals_*.mat'),
+            source_files = sorted(self.raw_dir.glob(f'ROISignals_*{self.raw_suffix}'),
                                   key=lambda p: p.stem)
             prefix = 'ROISignals_'
         else:

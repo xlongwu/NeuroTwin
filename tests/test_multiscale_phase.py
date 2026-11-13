@@ -99,18 +99,16 @@ def test_fusion_is_in_one_revin_space_and_interfaces_remain_compatible():
 
 
 def test_weighted_all_horizon_loss_and_partial_mask_normalization():
-    cfg = load_model_config()['loss']
-    cfg = {**cfg, **{k: 0. for k in cfg if k.startswith('lambda_') and k != 'lambda_rec'}}
-    criterion = ForecastFidelityLoss(**cfg)
+    from train.losses import masked_l1
     p = torch.zeros(2, 3, 32, requires_grad=True)
     target = torch.ones_like(p)
     mask = torch.ones(2, 32); mask[1, 7:] = 0
-    loss, _ = criterion(p, target, mask, torch.zeros(2, 3))
+    loss = masked_l1(p, target, mask, horizon_weights=torch.linspace(1., 1.5, 32))
     assert loss.item() == pytest.approx(1.)
     loss.backward()
     assert p.grad[0, 0, -1]/p.grad[0, 0, 0] == pytest.approx(1.5)
     assert bool((p.grad[0] < 0).all()) and bool((p.grad[1, :, 7:] == 0).all())
-    zero, _ = criterion(p, target, torch.zeros_like(mask), torch.zeros(2, 3))
+    zero = masked_l1(p, target, torch.zeros_like(mask), horizon_weights=torch.linspace(1., 1.5, 32))
     assert zero.item() == 0
 
 

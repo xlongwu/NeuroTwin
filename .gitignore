@@ -56,3 +56,17 @@ Thumbs.db
 
 # ===== 长任务运行时临时目录（multiprocessing/resource_sharer socket）=====
 .runtime_tmp/
+
+# ===== 训练记录 / 流水线运行时产物（不入库） =====
+*.jsonl
+**/tensorboard/
+.*.完成
+**/中间产物/
+**/划分/
+TASK_HANDOFF.md
+
+# ===== 大体量分析数据表与归档（可由复现代码重新生成，不入库） =====
+*.zip
+results/训练数据分析/多算法信号分解/表格/逐脑区成分指标.csv
+results/训练数据分析/多算法信号分解/表格/逐脑区算法指标.csv
+results/训练数据分析/时序多尺度分解_20261107/表格/逐被试成分与自相关.csv

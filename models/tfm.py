@@ -250,7 +250,11 @@ class NeuroTwinTFM(nn.Module):
                  condition_stats_payload: Optional[dict] = None,
                  condition_arm: Optional[str] = None, use_revin: bool = True,
                  multiscale_channels: int = 64,
-                 phase_modes: int = 13, tr_seconds: float = 2.):
+                 phase_modes: int = 13, tr_seconds: float = 2.,
+                 patch_stride: Optional[int] = None, patch_scheme: Optional[str] = None,
+                 recent_length: Optional[int] = None, recent_patch: Optional[int] = None,
+                 patch_encoder: Optional[str] = None,
+                 long_phase_primary: Optional[bool] = None):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -258,6 +262,9 @@ class NeuroTwinTFM(nn.Module):
         self.patch_len, self.dim = int(patch_len), int(dim)
         self.cpm_horizon = int(cpm_horizon)
         self.use_revin = bool(use_revin)
+        # P0-B 长程主路径切换：纯属性（非参数/缓冲），不进 state_dict，
+        # 旧权重反射重建时缺省 None→False 保持原混合行为。
+        self.long_phase_primary = bool(long_phase_primary)
         self.condition_cfg_dict = dict(condition_config) if condition_config else None
         cfg_arm = (condition_config or {}).get('arm')
         if condition_arm is not None and condition_arm not in ARMS:
@@ -288,7 +295,8 @@ class NeuroTwinTFM(nn.Module):
         self.cond_dim = cond_dim
         self.patch_embed = TemporalPatchEmbed(
             features=features, context_max=context_max, patch_len=patch_len,
-            dim=dim, dropout=dropout)
+            dim=dim, dropout=dropout, stride=patch_stride, scheme=patch_scheme,
+            recent_length=recent_length, recent_patch=recent_patch, encoder=patch_encoder)
         self.blocks = nn.ModuleList([
             TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio, dropout=dropout)
             for _ in range(num_layers)])
@@ -343,7 +351,15 @@ class NeuroTwinTFM(nn.Module):
         phase_features, oscillation = self.phase_forecast(x_grid, state)
         prediction = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features)
         gate = self.phase_forecast.correction_gate(state, phase_features)
-        prediction = prediction + gate * oscillation
+        if self.long_phase_primary:
+            # P0-B：时距依赖的无参混合 alpha(h)，长程以 FFT 锚定振荡为主、
+            # CPM 为辅（方案 §P0-B）；H1≈0.98 / H8≈0.854 / H32≈0.202。
+            h_norm = torch.arange(1, self.cpm_horizon + 1, device=prediction.device,
+                                  dtype=prediction.dtype) / self.cpm_horizon
+            alpha = 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)
+            prediction = alpha * prediction + (1 - alpha) * oscillation + gate * oscillation
+        else:
+            prediction = prediction + gate * oscillation
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
         if self.rev_norm is not None:

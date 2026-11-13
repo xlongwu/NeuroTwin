@@ -247,7 +247,12 @@ def get_param_groups(model, args) -> list:
 
 
 def build_optimizer(model, criterion, args):
-    return AdamW(get_param_groups(model, args), weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    groups = get_param_groups(model, args)
+    uncertainty = [] if criterion is None else [p for p in criterion.parameters() if p.requires_grad]
+    if uncertainty:
+        groups.append({'params': uncertainty, 'lr': args.lr_peak,
+                       'name': 'loss_uncertainty', 'weight_decay': 0.0})
+    return AdamW(groups, weight_decay=args.weight_decay, betas=(0.9, 0.95))
 
 
 def unfreeze_while_preserving_state(model, optimizer, args) -> tuple:

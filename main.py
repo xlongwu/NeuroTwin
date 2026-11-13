@@ -200,9 +200,17 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         means = [sum(rows)/len(rows) for rows in subjects.values()]
         metrics[name] = sum(means)/len(means)
         metrics[f'{name}_n_subjects'] = len(means)
-    metrics['metric_selection_h32'] = (
-        metrics['metric_mae_h1_32'] + args.selection_corr_weight *
-        (1 - metrics['metric_temporal_pcc_h1_32']))
+    if getattr(args, 'selection_protocol', None) == 'staged':
+        # P2-B：短程波形精度为主、长程只考核相位不变谱形状；psd/pcc 缺失按
+        # 最坏惩罚（0），跨 epoch 量纲恒定。与 original 协议分数不可跨比。
+        metrics['metric_selection_h32'] = (
+            0.5 * metrics['metric_mae_h1_8'] + 0.3 * metrics['metric_mae_h9_16']
+            + 0.2 * (1 - metrics.get('metric_psd_shape_pcc_h17_32', 0.0))
+            + 0.15 * (1 - metrics.get('metric_temporal_pcc_h1_8', 0.0)))
+    else:
+        metrics['metric_selection_h32'] = (
+            metrics['metric_mae_h1_32'] + args.selection_corr_weight *
+            (1 - metrics['metric_temporal_pcc_h1_32']))
     return metrics
 
 
@@ -241,9 +249,29 @@ def parse_args(argv=None):
     parser.add_argument('--init_weight', default='')
     parser.add_argument('--pretrained_weight', default='')
     parser.add_argument('--resume_training_state', default='')
+    parser.add_argument('--from_scratch', action='store_true', help='HC 从随机初始化训练完整模型')
     parser.add_argument('--augmentation', type=json.loads, default=cfg.get('augmentation'))
     parser.add_argument('--save_training_state', action='store_true')
     parser.add_argument('--no_eval_after_train', dest='eval_after_train', action='store_false')
+    # 时间Token化变体（CLI-only，不进 configs/neurotwin.json；默认 None=原版行为，
+    # 保证旧权重重建与旧训练状态续训的参数比对兼容）
+    parser.add_argument('--patch_stride', type=int, default=None,
+                        help='重叠patch步幅（方案A），1<=stride<=tfm_patch_len')
+    parser.add_argument('--patch_scheme', choices=['uniform', 'multiscale'], default=None,
+                        help='multiscale=远端粗/近端细双投影（方案B）')
+    parser.add_argument('--recent_length', type=int, default=None,
+                        help='多尺度近端长度TR（默认16）')
+    parser.add_argument('--recent_patch', type=int, default=None,
+                        help='多尺度近端patch长度TR（默认4）')
+    parser.add_argument('--patch_encoder', choices=['linear', 'conv'], default=None,
+                        help='conv=两层卷积非线性patch编码（方案C）')
+    # P0 长程优化（CLI-only，不进 configs/neurotwin.json；默认 None=原版行为）
+    parser.add_argument('--loss_segmented', type=str2bool, default=None,
+                        help='P0-A 时距分段损失：长程去L1、提升谱/FC约束')
+    parser.add_argument('--long_phase_primary', type=str2bool, default=None,
+                        help='P0-B 长程主路径切换：PhaseForecast振荡为主、CPM为辅')
+    parser.add_argument('--selection_protocol', choices=['original', 'staged'], default=None,
+                        help='staged=P2-B分段选模（短程MAE+长程谱形状），与original分数不可跨比')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     args.name = args.name or f'neurotwin_{args.mode}'
@@ -259,6 +287,11 @@ def parse_args(argv=None):
 
 def main(args):
     check_seed_separation(args)
+    if args.from_scratch and args.mode != 'pretrain':
+        raise ValueError('--from_scratch 仅用于 HC 预训练')
+    if args.from_scratch:
+        args.freeze_backbone_epochs = 0
+        args.unfreeze_last_layers = args.tfm_layers
     if args.cpm_horizon != 32 or args.context_min != 64 or args.context_max != 64 or args.random_context:
         raise ValueError('V2使用固定K64 / H32')
     torch.set_num_threads(args.num_threads)
@@ -278,10 +311,12 @@ def main(args):
         if mismatch:
             raise ValueError(f'续训配置不匹配: {mismatch}')
         base = ConditionStats.from_dict(schema_for(args.condition_group), progress['study']['condition_stats'])
+    elif args.from_scratch:
+        base = None
     else:
         payload = read_checkpoint(source)['config']['condition']['stats']
         base = load_inherited_stats(payload, schema_for(args.condition_group), DEMO_GROUP)
-    loader = build_data_loader(args, base, inherit_all=bool(progress) or args.mode=='pretrain')
+    loader = build_data_loader(args, base, inherit_all=bool(progress) or (args.mode=='pretrain' and not args.from_scratch))
     train_data, val_data = loader.get_train(), loader.get_val()
     stats = loader.get_condition_stats().to_dict()
     bundle = dict(config=ConditioningConfig(
@@ -294,11 +329,18 @@ def main(args):
                      progress['study']['split_hash'] != bundle['split_hash']):
         raise ValueError('续训条件统计量或被试划分不一致')
     model = build_model_from_args(args, device, bundle)
-    migration = load_initial_weights(model, source, args) if not progress else progress['study']['initialization']
-    criterion = ForecastFidelityLoss(**{k:getattr(args,k) for k in load_model_config()['loss']}).to(device)
+    migration = (progress['study']['initialization'] if progress else
+                 {'source': 'random_initialization'} if args.from_scratch else
+                 load_initial_weights(model, source, args))
+    criterion = ForecastFidelityLoss(
+        **{k:getattr(args,k) for k in load_model_config()['loss']},
+        segmented=bool(args.loss_segmented)).to(device)
     unfrozen = args.freeze_backbone_epochs == 0
     last_layers = args.unfreeze_last_layers
     set_trainability(model,args.mode,unfrozen,last_layers)
+    if args.from_scratch:
+        for p in model.parameters():
+            p.requires_grad_(True)
     optimizer = build_optimizer(model,criterion,args)
     scheduler = build_scheduler(optimizer,args)
     if progress and progress['backbone_unfrozen'] and not unfrozen:
@@ -347,6 +389,8 @@ def main(args):
             unfrozen=True;selector.counter=0
             print(f'[unfreeze] epoch={epoch+1} added={added} groups={names}',flush=True)
         set_training_mode(model,unfrozen,last_layers)
+        if args.from_scratch:
+            model.train()
         train_data.batch_sampler.set_epoch(epoch)
         train_values=defaultdict(list)
         for batch in tqdm(train_data,desc=f'Epoch {epoch+1}/{args.train_epochs}',leave=False):
@@ -358,7 +402,8 @@ def main(args):
             scaler.scale(loss).backward()
             if args.grad_clip>0:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in list(model.parameters()) + list(criterion.parameters()) if p.requires_grad],args.grad_clip)
             scaler.step(optimizer);scaler.update()
             ema.update(model)
             global_step+=1

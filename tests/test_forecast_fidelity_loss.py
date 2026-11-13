@@ -11,13 +11,33 @@ def batch():
     return torch.randn(3,4,32,requires_grad=True),torch.randn(3,4,32),torch.ones(3,32),torch.randn(3,4)
 
 
-def test_six_terms_equal_the_fixed_weighted_sum():
+def test_six_terms_use_learnable_homoscedastic_weights():
     p,t,m,a=batch();weights=load_model_config()['loss'];criterion=ForecastFidelityLoss(**weights)
     loss,stats=criterion(p,t,m,a)
-    expected=sum(weights['lambda_'+k]*stats['loss_'+k] for k in ('rec','fc','freq','delta','corr','local_corr'))
+    expected=sum(.5*(torch.exp(-criterion.log_variances[k])*stats['loss_'+k]
+                     + criterion.log_variances[k])
+                 for k in ('rec','fc','freq','delta','corr','local_corr'))
     torch.testing.assert_close(loss,expected)
     loss.backward()
     assert torch.isfinite(p.grad).all()
+    assert all(v.grad is not None and torch.isfinite(v.grad) for v in criterion.log_variances.values())
+
+
+def test_optimizer_updates_and_restores_uncertainty_parameters():
+    from types import SimpleNamespace
+    from train.optim import build_optimizer
+    model = torch.nn.Linear(2, 2)
+    criterion = ForecastFidelityLoss(**load_model_config()['loss'])
+    args = SimpleNamespace(lr_peak=.01, backbone_lr_scale=1., cpm_lr_scale=1., weight_decay=.01)
+    optimizer = build_optimizer(model, criterion, args)
+    before = {k: v.detach().clone() for k, v in criterion.log_variances.items()}
+    p,t,m,a=batch()
+    criterion(p,t,m,a)[0].backward()
+    optimizer.step()
+    assert all(not torch.equal(before[k], v) for k,v in criterion.log_variances.items())
+    restored = ForecastFidelityLoss(**load_model_config()['loss'])
+    restored.load_state_dict(criterion.state_dict(), strict=True)
+    assert restored.get_loss_weights() == criterion.get_loss_weights()
 
 
 def test_masks_preserve_reconstruction_and_exclude_incomplete_fc_fft():
@@ -49,7 +69,7 @@ def test_empty_mask_and_constant_targets_have_finite_gradients():
     assert torch.isfinite(p.grad).all()
 
 
-def test_perfect_forecast_has_zero_six_term_loss():
+def test_perfect_forecast_has_zero_raw_six_term_loss():
     _,t,m,a=batch()
-    loss,_=ForecastFidelityLoss(**load_model_config()['loss'])(t,t,m,a)
-    assert abs(float(loss))<1e-5
+    _,stats=ForecastFidelityLoss(**load_model_config()['loss'])(t,t,m,a)
+    assert all(abs(float(v)) < 1e-5 for k,v in stats.items() if k != 'loss_total')

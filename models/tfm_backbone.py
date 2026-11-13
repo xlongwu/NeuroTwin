@@ -7,11 +7,12 @@
 - :class:`TemporalPatchEmbed`      [B,F,K] → [B,F,P,D]：时间轴 patch 化 + ROI / 时间
   位置嵌入（§4.2，patch 长度 p∈{1,4,8} 消融，不使用 TimesFM 的 p=32——K≤64 下
   temporal token 数会退化到 2，见方案 §4.3 / §26.2）；
-- :class:`CausalTemporalAttention` 逐 ROI 沿 patch 轴的 causal multi-head attention
-  （§5：当前 patch 只能访问 ≤ 当前 patch，与 forecasting 语义一致）；
+- :class:`CausalTemporalAttention` 逐 ROI 沿 patch 轴的因果时间注意力（Block 装配）；
+- :class:`GatedDeltaNet` 因果门控增量记忆（保留供研究，2026-11-13 全量对照收益不明显，
+  已从 Block 回退，见 docs/分析结果/长程预测瓶颈根因分析.md §5）；
 - :class:`SCGuidedROIAttention`    沿 ROI 轴的 attention，加性结构先验偏置
   ``β·log(ε + A_eff_ij)``（§6.2：用 SC 偏置 attention，而不是用 SC 禁止 attention）；
-- :class:`TFMEncoderBlock`         RMSNorm → Causal Temporal Attention → Residual →
+- :class:`TFMEncoderBlock`         RMSNorm → CausalTemporalAttention → Residual →
   RMSNorm → SC-guided ROI Attention → Residual → RMSNorm → FFN → Residual（§6.4），
   堆叠 N=4~6 层。
 
@@ -21,9 +22,13 @@ SC 注入约定（§7）：``A_eff`` 由模型级 SoftAnatomicalPrior **一次�
 变长 context 约定：同一 batch 内 context 长度 K 一致（按 K 分桶）；K 不是 p 的整数
 倍时在**序列开头**补零（归一化空间中 0 ≈ 均值，属中性填充），``P = ceil(K/p)``；
 位置嵌入按前缀切片（第 i 个 patch 恒对应嵌入表的第 i 个位置）。
+
+Token 化变体（时间Token化方案对比与选型，默认全部关闭、行为与原版逐位一致）：
+``stride<p`` 重叠 patch（A）；``scheme='multiscale'`` 远端粗/近端细双投影（B）；
+``encoder='conv'`` 卷积非线性 patch 编码（C）。变体下补零与位置前缀语义沿用上述约定。
 """
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -58,16 +63,30 @@ class RMSNorm(nn.Module):
 class TemporalPatchEmbed(nn.Module):
     """时间 patch 化嵌入（§4.2）：[B,F,K] → [B,F,P,D]。
 
-    每个连续 p 个 TR 的 patch 经共享线性层映射为一个 token（token 表示局部时间
+    每个连续 p 个 TR 的 patch 经共享编码器映射为一个 token（token 表示局部时间
     模式而非单点观测，缩短 temporal 序列、降低 attention 计算量）；随后加上
     逐 ROI 嵌入与逐 patch 时间位置嵌入。
 
-    变长 K：``P = ceil(K/p)``，开头补零对齐到 ``P*p``（归一化空间 0 ≈ 均值）。
+    变长 K：默认 ``P = ceil(K/p)``，开头补零对齐到 ``P*p``（归一化空间 0 ≈ 均值）。
+
+    可选变体（默认 None 即原版行为）：
+    - ``stride``：重叠 patch 步幅（A），``1 <= stride <= patch_len``；
+    - ``scheme='multiscale'``：远端 ``context_max-recent_length`` 用 patch_len、
+      近端 ``recent_length`` 用 recent_patch 的双投影划分（B），不与重叠组合；
+    - ``encoder='conv'``：两层 Conv1d+GELU 的非线性 patch 编码器（C）。
     """
 
     def __init__(self, features: int, context_max: int, patch_len: int, dim: int,
-                 dropout: float = 0.1):
+                 dropout: float = 0.1, stride: Optional[int] = None,
+                 scheme: Optional[str] = None, recent_length: Optional[int] = None,
+                 recent_patch: Optional[int] = None, encoder: Optional[str] = None):
         super().__init__()
+        scheme = 'uniform' if scheme is None else str(scheme)
+        encoder = 'linear' if encoder is None else str(encoder)
+        if scheme not in ('uniform', 'multiscale'):
+            raise ValueError(f"scheme 仅支持 uniform/multiscale，收到 {scheme!r}")
+        if encoder not in ('linear', 'conv'):
+            raise ValueError(f"encoder 仅支持 linear/conv，收到 {encoder!r}")
         if patch_len < 1:
             raise ValueError(f"patch_len 必须 >= 1，收到 {patch_len}")
         if context_max < patch_len:
@@ -77,23 +96,83 @@ class TemporalPatchEmbed(nn.Module):
         self.context_max = int(context_max)
         self.patch_len = int(patch_len)
         self.dim = int(dim)
-        self.patch_proj = nn.Linear(self.patch_len, self.dim)
+        self.scheme = scheme
+        self.encoder_kind = encoder
+        self.stride = self.patch_len if stride is None else int(stride)
+        if not 1 <= self.stride <= self.patch_len:
+            raise ValueError(
+                f"stride 必须位于 [1, patch_len={self.patch_len}]，收到 {self.stride}")
+        if scheme == 'multiscale':
+            if self.stride != self.patch_len:
+                raise ValueError('multiscale 不支持重叠 stride（方案 B 与 A 不组合）')
+            self.recent_length = 16 if recent_length is None else int(recent_length)
+            self.recent_patch = 4 if recent_patch is None else int(recent_patch)
+            if not 0 < self.recent_length < self.context_max:
+                raise ValueError(
+                    f"recent_length 必须位于 (0, context_max={self.context_max})，"
+                    f"收到 {self.recent_length}")
+            if self.recent_patch < 1:
+                raise ValueError(f"recent_patch 必须 >= 1，收到 {self.recent_patch}")
+            self.distant_length = self.context_max - self.recent_length
+            if self.distant_length % self.patch_len != 0:
+                raise ValueError(
+                    f"多尺度要求远端长度 {self.distant_length} 整除 patch_len={self.patch_len}")
+            if self.recent_length % self.recent_patch != 0:
+                raise ValueError(
+                    f"多尺度要求近端长度 {self.recent_length} 整除 recent_patch={self.recent_patch}")
+            self.n_distant_max = self.distant_length // self.patch_len
+            self.n_recent = self.recent_length // self.recent_patch
+            self.distant_proj = self._make_encoder(self.patch_len, self.dim, encoder)
+            self.recent_proj = self._make_encoder(self.recent_patch, self.dim, encoder)
+            n_pos = self.n_distant_max + self.n_recent
+        else:
+            self.patch_proj = self._make_encoder(self.patch_len, self.dim, encoder)
+            n_pos = self.num_patches(self.context_max)
         self.roi_embed = nn.Parameter(torch.zeros(self.features, self.dim))
-        self.pos_embed = nn.Parameter(torch.zeros(self._max_patches(), self.dim))
+        self.pos_embed = nn.Parameter(torch.zeros(n_pos, self.dim))
         self.norm = RMSNorm(self.dim)
         self.dropout = nn.Dropout(dropout)
         nn.init.trunc_normal_(self.roi_embed, std=0.02)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def _max_patches(self) -> int:
-        return math.ceil(self.context_max / self.patch_len)
+    @staticmethod
+    def _make_encoder(patch_len: int, dim: int, kind: str) -> nn.Module:
+        if kind == 'linear':
+            return nn.Linear(patch_len, dim)
+        return nn.Sequential(
+            nn.Conv1d(1, 64, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv1d(64, 128, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.AdaptiveAvgPool1d(1),
+            nn.Flatten(),
+            nn.Linear(128, dim),
+        )
+
+    def _padded_len(self, k: int) -> int:
+        """开头补零后的长度：>= patch_len 且 (长度-patch_len) 整除 stride。"""
+        ke = max(k, self.patch_len)
+        return self.patch_len + ((ke - self.patch_len + self.stride - 1) // self.stride) * self.stride
 
     def num_patches(self, context_len: int) -> int:
         """给定 context 长度 K 的 patch 数（含开头补零对齐）。"""
         if not 1 <= context_len <= self.context_max:
             raise ValueError(
                 f"context_len={context_len} 超出 [1, {self.context_max}]")
-        return math.ceil(context_len / self.patch_len)
+        if self.scheme == 'multiscale':
+            if context_len < self.recent_length:
+                raise ValueError(
+                    f"multiscale 要求 context_len >= recent_length={self.recent_length}，"
+                    f"收到 {context_len}")
+            return math.ceil((context_len - self.recent_length) / self.patch_len) + self.n_recent
+        return (self._padded_len(context_len) - self.patch_len) // self.stride + 1
+
+    def _encode(self, proj: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
+        """tokens [B,F,P,p] → [B,F,P,D]；卷积编码器按 patch 独立作用。"""
+        if isinstance(proj, nn.Linear):
+            return proj(tokens)
+        b, f, n_patch, width = tokens.shape
+        return proj(tokens.reshape(b * f * n_patch, 1, width)).reshape(b, f, n_patch, self.dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -108,14 +187,31 @@ class TemporalPatchEmbed(nn.Module):
         if f != self.features:
             raise ValueError(f"ROI 数 {f} 与建模的 {self.features} 不一致")
         n_patch = self.num_patches(k)
-        if k % self.patch_len != 0:
-            pad = n_patch * self.patch_len - k
-            x = F.pad(x, (pad, 0))                    # 开头补零（归一化空间 ≈ 均值）
-        # [B,F,P,p] → 共享线性 → RMSNorm → 加 ROI / 时间位置嵌入 → [B,F,P,D]
         # （先归一化 patch 投影、嵌入作加性残差：第 i 个 patch 的输出恒含
         #   pos_embed[i]，变长 K 的位置语义因此逐位可对齐）
-        tokens = x.reshape(b, f, n_patch, self.patch_len)
-        h = self.norm(self.patch_proj(tokens))
+        if self.scheme == 'multiscale':
+            split = k - self.recent_length
+            n_d = n_patch - self.n_recent
+            x_d, x_r = x[..., :split], x[..., split:]
+            if split % self.patch_len != 0:
+                x_d = F.pad(x_d, (n_d * self.patch_len - split, 0))
+            h_d = (self._encode(self.distant_proj, x_d.reshape(b, f, n_d, self.patch_len))
+                   if n_d > 0 else x.new_zeros(b, f, 0, self.dim))
+            h_r = self._encode(self.recent_proj, x_r.reshape(b, f, self.n_recent, self.recent_patch))
+            h = torch.cat([h_d, h_r], dim=2)
+        else:
+            if self.stride == self.patch_len:
+                if k % self.patch_len != 0:
+                    pad = n_patch * self.patch_len - k
+                    x = F.pad(x, (pad, 0))                # 开头补零（归一化空间 ≈ 均值）
+                tokens = x.reshape(b, f, n_patch, self.patch_len)
+            else:
+                k_pad = self._padded_len(k)
+                if k_pad != k:
+                    x = F.pad(x, (k_pad - k, 0))
+                tokens = x.unfold(-1, self.patch_len, self.stride)
+            h = self._encode(self.patch_proj, tokens)
+        h = self.norm(h)
         h = h + self.roi_embed.view(1, f, 1, self.dim)
         h = h + self.pos_embed[:n_patch].view(1, 1, n_patch, self.dim)
         return self.dropout(h)
@@ -168,6 +264,43 @@ class CausalTemporalAttention(nn.Module):
                  .permute(0, 1, 3, 2, 4).reshape(b * f, p, self.dim)
         out = self.out_proj(out)
         return out.view(b, f, p, d)
+
+
+class GatedDeltaNet(nn.Module):
+    """逐 ROI、多头的因果 Gated DeltaNet 时间混合。"""
+
+    def __init__(self, dim: int, num_heads: int = 4):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim({dim}) 必须能被 num_heads({num_heads}) 整除")
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.decay = nn.Linear(dim, num_heads)
+        self.beta = nn.Linear(dim, num_heads)
+        self.output_gate = nn.Linear(dim, dim)
+        self.out_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, f, p, dim = x.shape
+        qkv = self.qkv(x).reshape(b, f, p, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=3)
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+        decay = torch.sigmoid(self.decay(x))
+        beta = torch.sigmoid(self.beta(x))
+        state = x.new_zeros(b, f, self.num_heads, self.head_dim, self.head_dim)
+        outputs = []
+        for t in range(p):
+            key = k[:, :, t]
+            state = state * decay[:, :, t, :, None, None]
+            recalled = torch.einsum('bfhk,bfhkv->bfhv', key, state)
+            correction = beta[:, :, t, :, None] * (v[:, :, t] - recalled)
+            state = state + key.unsqueeze(-1) * correction.unsqueeze(-2)
+            outputs.append(torch.einsum('bfhk,bfhkv->bfhv', q[:, :, t], state))
+        out = self.out_norm(torch.stack(outputs, dim=2)).reshape(b, f, p, dim)
+        return self.out_proj(out * F.silu(self.output_gate(x)))
 
 
 class SCGuidedROIAttention(nn.Module):

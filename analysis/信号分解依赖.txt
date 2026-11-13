@@ -1,0 +1,7 @@
+# Additional packages for offline decomposition; use the project's existing
+# numpy/scipy/pandas/matplotlib/PyWavelets/numba/tqdm environment.
+EMD-signal==1.10.0
+ewtpy==0.2
+ssqueezepy==0.6.6
+# Used to check the single-channel VMD implementation against the reference.
+vmdpy==0.2

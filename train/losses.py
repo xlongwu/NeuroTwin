@@ -186,6 +186,27 @@ def frequency_l1(pred: torch.Tensor, target: torch.Tensor,
     return frequency_l1_per_sample(pred[valid], target[valid]).mean()
 
 
+def psd_shape_l1(pred: torch.Tensor, target: torch.Tensor,
+                 eps: float = 1e-8) -> torch.Tensor:
+    """归一化功率谱形状 L1（相位不变）。
+
+    中心化 rFFT 功率去 DC、逐 ROI 归一化后比较形状，口径与
+    forecast_metrics 的 psd_shape_pcc 一致但用 L1；供长程分段损失约束
+    频谱形状而不约束逐点波形。
+    """
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'psd_shape_l1 expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p, t = pred.float(), target.float()
+        p = torch.fft.rfft(p - p.mean(-1, keepdim=True), dim=-1, norm='ortho').abs().square()[..., 1:]
+        t = torch.fft.rfft(t - t.mean(-1, keepdim=True), dim=-1, norm='ortho').abs().square()[..., 1:]
+        p = p / p.sum(-1, keepdim=True).clamp_min(eps)
+        t = t / t.sum(-1, keepdim=True).clamp_min(eps)
+        return (p - t).abs().mean()
+
+
 def fc_pattern_pcc(pred: torch.Tensor, target: torch.Tensor,
                    eps: float = 1e-8) -> torch.Tensor:
     """Per-sample Pearson correlation between upper-triangle FC edges ``[B]``."""
@@ -213,12 +234,15 @@ def _huber_elementwise(pred: torch.Tensor, target: torch.Tensor,
     return torch.where(e <= delta, 0.5 * e ** 2, delta * (e - 0.5 * delta))
 
 
-def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
-                              mask: torch.Tensor = None,
-                              context_last: torch.Tensor = None,
-                              huber_delta: float = 1.0,
-                              eps: float = 1e-8) -> torch.Tensor:
-    """一阶时间差分 Huber（P0「时间动力学」约束）。
+def _temporal_difference_elements(pred: torch.Tensor, target: torch.Tensor,
+                                  mask: torch.Tensor = None,
+                                  context_last: torch.Tensor = None,
+                                  huber_delta: float = 1.0) -> tuple:
+    """一阶时间差分 Huber 的逐元素值与有效性权重（全窗与分段归约共用）。
+
+    返回 ``(hub, w3)``：hub [B,F,H] 逐元素 Huber 值，w3 [B,1,H] 相邻有效性权重。
+    差分锚定：h=1 用 context_last（x_t），h≥2 用轨迹自身前一帧——分段归约时
+    必须在全 H 上算 prev 再切段，否则段首差分会错锚到 x_t。
 
     Args:
         pred/target: [B, F, H] 预测与真值（同一空间，H 为预测步数）。
@@ -269,23 +293,59 @@ def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
     w3 = (m * prev_valid).view(b, 1, h)
 
     hub = _huber_elementwise(pred - prev_p, target - prev_t, huber_delta)
-    return (hub * w3).sum() / (w3.sum().clamp_min(eps) * f)
+    return hub, w3
+
+
+def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
+                              mask: torch.Tensor = None,
+                              context_last: torch.Tensor = None,
+                              huber_delta: float = 1.0,
+                              eps: float = 1e-8) -> torch.Tensor:
+    """一阶时间差分 Huber（P0「时间动力学」约束），全窗按有效元素归一。
+
+    差分定义：Δŷ_1 = ŷ_1 − x_t，Δŷ_h = ŷ_h − ŷ_(h−1)（h≥2）；真值同理。
+    相邻有效性：horizon h 与其前一帧真值须同时存在才计入（h=1 只需自身有效）。
+    所有真值缺失时整项为零（按元素数归一，不引入常数项）。
+    """
+    hub, w3 = _temporal_difference_elements(pred, target, mask, context_last, huber_delta)
+    return (hub * w3).sum() / (w3.sum().clamp_min(eps) * pred.shape[1])
+
+
+# 时距分段损失 profile（长程预测逐项优化方案 P0-A 表）：倍数相对基础 λ。
+# H1–8 波形可预测保持 L1；H9–16 过渡；H17–32 去 L1、只约束相位不变统计量。
+# corr/local_corr 本身是统计量，保持全 H32 不变。
+SEGMENT_BOUNDS = ((0, 8), (8, 16), (16, 32))
+SEGMENT_PROFILES = {
+    'rec': (1.0, 0.3, 0.0),
+    'freq': (1.0, 5.0, 10.0),
+    'fc': (1.0, 2.5, 5.0),
+    'delta': (1.0, 2.0 / 3.0, 1.0 / 3.0),
+}
 
 
 class ForecastFidelityLoss(nn.Module):
-    """V2重建、FC、FFT、差分及全局/局部时间PCC损失。"""
+    """六项预测损失，使用可学习同方差对数方差进行自适应加权。
+
+    ``segmented=True`` 启用 P0-A 时距分段（SEGMENT_PROFILES）：长程去 L1、
+    提升谱/FC 约束，H17–32 的 freq 项并入 PSD 形状 L1。log_variances 六键
+    不变，分段倍数 fold 进各项标量；默认 False 与原版逐位一致。
+    """
 
     def __init__(self, lambda_rec: float, lambda_fc: float, lambda_freq: float,
                  lambda_delta: float, lambda_corr: float, lambda_local_corr: float,
                  huber_delta: float = 1.0, horizon_weight_start: float = 1.,
                  horizon_weight_end: float = 1.5, local_corr_window: int = 16,
-                 local_corr_stride: int = 8):
+                 local_corr_stride: int = 8, segmented: bool = False):
         super().__init__()
+        self.segmented = bool(segmented)
         self.weights = dict(rec=lambda_rec, fc=lambda_fc, freq=lambda_freq,
                             delta=lambda_delta, corr=lambda_corr,
                             local_corr=lambda_local_corr)
-        if any(not math.isfinite(v) or v < 0 for v in self.weights.values()):
-            raise ValueError('损失权重必须非负且有限')
+        if any(not math.isfinite(v) or v <= 0 for v in self.weights.values()):
+            raise ValueError('不确定性权重的初始值必须为正且有限')
+        self.log_variances = nn.ParameterDict({
+            name: nn.Parameter(torch.tensor(-math.log(2 * weight), dtype=torch.float32))
+            for name, weight in self.weights.items()})
         if not math.isfinite(huber_delta) or huber_delta <= 0:
             raise ValueError('huber_delta 必须为正且有限')
         self.huber_delta = float(huber_delta)
@@ -297,7 +357,23 @@ class ForecastFidelityLoss(nn.Module):
         self.local_corr_window, self.local_corr_stride = local_corr_window, local_corr_stride
 
     def get_loss_weights(self) -> dict:
-        return {name: float(weight) for name, weight in self.weights.items()}
+        return {name: float((0.5 * torch.exp(-value.detach())).cpu())
+                for name, value in self.log_variances.items()}
+
+    def _segmented_freq(self, pred: torch.Tensor, target: torch.Tensor,
+                        mask: torch.Tensor) -> torch.Tensor:
+        """分段谱约束：H1–16 rFFT 幅值 L1，H17–32 幅值 L1 + PSD 形状 L1。
+
+        PSD 形状 L1 是相位不变统计量（口径同 forecast_metrics.psd_shape_pcc），
+        替代长程逐点波形约束；倍数 10 来自 SEGMENT_PROFILES['freq'] 长程档。
+        """
+        terms = []
+        for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['freq']):
+            term = frequency_l1(pred[..., a:b], target[..., a:b], mask[:, a:b])
+            if a == SEGMENT_BOUNDS[-1][0]:
+                term = term + psd_shape_l1(pred[..., a:b], target[..., a:b])
+            terms.append(mult * term)
+        return torch.stack(terms).sum()
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor,
                 mask: torch.Tensor, context_last: torch.Tensor) -> tuple:
@@ -305,35 +381,62 @@ class ForecastFidelityLoss(nn.Module):
             raise ValueError('预测和目标必须同为 [B,F,H]')
         if mask.shape != (pred.shape[0], pred.shape[-1]):
             raise ValueError('future mask 必须为 [B,H]')
-        weights = None
-        if (self.horizon_weight_start, self.horizon_weight_end) != (1., 1.):
-            weights = torch.linspace(self.horizon_weight_start, self.horizon_weight_end,
-                                     pred.shape[-1], device=pred.device, dtype=pred.dtype)
-        raw = dict(rec=masked_l1(pred, target, mask, horizon_weights=weights),
-                   fc=fc_mse(pred, target, mask),
-                   freq=frequency_l1(pred, target, mask))
+        if self.segmented:
+            if pred.shape[-1] != 32:
+                raise ValueError('分段损失需要 H32')
+            seg_w = torch.cat([
+                torch.full((b - a,), mult, device=pred.device, dtype=pred.dtype)
+                for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['rec'])])
+            raw = dict(
+                rec=masked_l1(pred, target, mask, horizon_weights=seg_w),
+                fc=torch.stack([
+                    mult * fc_mse(pred[..., a:b], target[..., a:b], mask[:, a:b])
+                    for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['fc'])]).sum(),
+                freq=self._segmented_freq(pred, target, mask))
+        else:
+            weights = None
+            if (self.horizon_weight_start, self.horizon_weight_end) != (1., 1.):
+                weights = torch.linspace(self.horizon_weight_start, self.horizon_weight_end,
+                                         pred.shape[-1], device=pred.device, dtype=pred.dtype)
+            raw = dict(rec=masked_l1(pred, target, mask, horizon_weights=weights),
+                       fc=fc_mse(pred, target, mask),
+                       freq=frequency_l1(pred, target, mask))
         valid = (mask > 0).any().to(pred.dtype)
         complete = complete_sequence_mask(mask, pred.shape[-1]).any().to(pred.dtype)
         total = pred.sum() * 0.0
-        for name, active in (('rec', valid), ('fc', complete), ('freq', complete)):
-            if self.weights[name] > 0 and bool(active):
-                total = total + self.weights[name] * raw[name]
-        if self.weights['delta'] > 0:
+        if self.segmented:
+            hub, w3 = _temporal_difference_elements(
+                pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
+            f = pred.shape[1]
+            raw['delta'] = torch.stack([
+                mult * (hub[..., a:b] * w3[..., a:b]).sum()
+                / (w3[..., a:b].sum().clamp_min(1e-8) * f)
+                for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['delta'])]).sum()
+        else:
             raw['delta'] = temporal_difference_huber(
                 pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
-            total = total + self.weights['delta'] * raw['delta']
-        if self.weights['corr'] > 0:
-            raw['corr'] = temporal_pcc_loss(pred, target, mask)
-            total = total + self.weights['corr'] * raw['corr']
-        if self.weights['local_corr'] > 0:
-            if pred.shape[-1] != 32:
-                raise ValueError('局部时间 PCC 需要 H32')
-            raw['local_corr'] = torch.stack([
-                temporal_pcc_loss(pred[..., s:s+self.local_corr_window],
-                                  target[..., s:s+self.local_corr_window],
-                                  mask[:, s:s+self.local_corr_window])
-                for s in range(0, 33-self.local_corr_window, self.local_corr_stride)]).mean()
-            total = total + self.weights['local_corr'] * raw['local_corr']
+        raw['corr'] = temporal_pcc_loss(pred, target, mask)
+        if pred.shape[-1] != 32:
+            raise ValueError('局部时间 PCC 需要 H32')
+        raw['local_corr'] = torch.stack([
+            temporal_pcc_loss(pred[..., s:s+self.local_corr_window],
+                              target[..., s:s+self.local_corr_window],
+                              mask[:, s:s+self.local_corr_window])
+            for s in range(0, 33-self.local_corr_window, self.local_corr_stride)]).mean()
+        def corr_valid(y, m):
+            w = m.float()[:, None, :]
+            count = w.sum(-1).clamp_min(1)
+            centered = (y.float() - (y.float() * w).sum(-1, keepdim=True) / count[..., None]) * w
+            return bool(((w.sum(-1) >= 3) & (centered.square().sum(-1) / count > 1e-8)).any())
+        active = {'rec': bool(valid), 'fc': bool(complete), 'freq': bool(complete),
+                  'delta': bool(valid), 'corr': corr_valid(target, mask),
+                  'local_corr': any(corr_valid(target[..., s:s+self.local_corr_window],
+                                               mask[:, s:s+self.local_corr_window])
+                                    for s in range(0, 33-self.local_corr_window, self.local_corr_stride))}
+        for name, value in raw.items():
+            if active[name]:
+                s = self.log_variances[name]
+                total = total + .5 * (torch.exp(-s) * value + s)
         stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
         stats['loss_total'] = total.detach()
         return total, stats
