@@ -38,6 +38,7 @@ def main():
     parser.add_argument('--exp_root', default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument('--device', default='cuda:1')
     parser.add_argument('--skip_eval', action='store_true', help='复用已有评价 JSON，不重跑推理')
+    parser.add_argument('--scale', default='10% 子集从头试点', help='规模描述（用于图题/总结标题）')
     args = parser.parse_args()
     root = Path(args.exp_root)
     for sub in ('表格', '图片', '说明'):
@@ -91,13 +92,13 @@ def main():
         ax.set_xlabel('预测时距 h (TR)'); ax.set_ylabel('平均区间宽度')
         ax.set_title(f'{cohort} 区间宽度随时距变化')
         ax.grid(alpha=0.3); ax.legend(fontsize=8)
-    fig.suptitle('概率预测（分位数回归）区间校准：10% 子集从头试点（测试集）')
+    fig.suptitle(f'概率预测（分位数回归）区间校准：{args.scale}（测试集）')
     fig.tight_layout()
     fig.savefig(root / '图片' / '概率校准.pdf')
     plt.close(fig)
     print(f'[图片] {root / "图片" / "概率校准.pdf"}')
 
-    _write_summary(root, data, series, hs)
+    _write_summary(root, data, series, hs, args.scale)
 
 
 def _stage(series_fn, cohort, metric, lo, hi):
@@ -106,13 +107,13 @@ def _stage(series_fn, cohort, metric, lo, hi):
     return sum(vals) / len(vals) if vals else float('nan')
 
 
-def _write_summary(root, data, series, hs):
-    lines = ['# 概率预测（分位数回归）：小规模从头试点总结', '',
+def _write_summary(root, data, series, hs, scale='10% 子集从头试点'):
+    lines = [f'# 概率预测（分位数回归）：{scale}总结', '',
              '## 设计', '',
              '- 变体：`--probabilistic True --long_phase_primary False`，分位数 (0.1,0.5,0.9)，QuantileLoss（pinball，无学习权重）。',
              '- 关闭主路径混合：避免 alpha(h) 压缩长程区间造成"区间随时距增宽"假阴性；振荡广播到所有分位数仅作共同平移。',
-             '- out_proj 形状 [1,256]→[3,256] 无法热启动正式 P0，故 10% 子集从头 HC→MDD 150 轮，batch32，GPU1，seed2024；划分复用 P1-B（逐位一致）。',
-             '- 核心判定：区间覆盖率≈名义 0.8 且宽度随 H1→H32 增宽（诚实表达长程不可预测性）。点参照=P1-B 对照（long_phase_primary 混淆，仅粗略参照）。', '',
+             f'- out_proj 形状 [1,256]→[3,256] 无法热启动正式 P0，故从头 HC→MDD 150 轮，GPU1，seed2024（{scale}）。',
+             '- 核心判定：区间覆盖率≈名义 0.8 且宽度随 H1→H32 增宽（诚实表达长程不可预测性）。点参照仅作粗略参照（long_phase_primary 混淆）。', '',
              '## 逐时距校准（测试集，被试等权）', '']
     header = ['队列', 'cov H1', 'cov H8', 'cov H16', 'cov H32', 'cov H17–32',
               'width H1', 'width H32', 'width增宽倍数', 'medianMAE H1–8', 'medianMAE H17–32']
