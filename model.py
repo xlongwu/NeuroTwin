@@ -34,7 +34,8 @@ TRAINING_CONTRACT = ('seed','sampling_seed','cond_dropout_seed','batch_size','tr
                     'lr_init','lr_peak','lr_final','warmup_epochs','weight_decay','grad_clip',
                     'patience','freeze_backbone_epochs','backbone_lr_scale',
                     'ema_decay','amp','selection_corr_weight','train_samples_per_subject',
-                    'random_context','random_cutoff','eval_context_length','eval_anchors_per_subject')
+                    'random_context','random_cutoff','eval_context_length','eval_anchors_per_subject',
+                    'loss_segmented','selection_protocol')
 
 
 def contract_fields(cfg):

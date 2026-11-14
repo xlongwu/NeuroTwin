@@ -257,7 +257,8 @@ def test_variant_checkpoint_roundtrip(tmp_path):
     torch.manual_seed(0)
     model = NeuroTwinTFM(features=4, context_max=64, patch_len=8, dim=16,
                          num_layers=1, num_heads=2,
-                         patch_scheme=args.patch_scheme, patch_encoder=args.patch_encoder)
+                         patch_scheme=args.patch_scheme, patch_encoder=args.patch_encoder,
+                         long_phase_primary=args.long_phase_primary)
     model.eval()
     x = torch.randn(2, 4, 1, 64)
     with torch.no_grad():

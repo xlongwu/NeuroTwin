@@ -191,6 +191,17 @@ def load_initial_weights(model, path, args) -> dict:
             'copied': sorted(source), 'new_initialized': new}
 
 
+def reset_query_scales(model, value: float) -> None:
+    """P1-A：把 CPM 动态查询缩放重置为 value（保持可训练）。
+
+    热启动下 strict 加载会覆盖初始化，故"去除 query_scales 缩放瓶颈"须在
+    加载后显式干预；一次性调用，续训不应重复。
+    """
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError('query_scales_reset 必须为正且有限')
+    model.cpm_head.dynamic_adapter.query_scales.data.fill_(value)
+
+
 def set_trainability(model, mode: str, encoder_unfrozen: bool,
                      unfreeze_last_layers: int = 2) -> None:
     """V2仅解冻末尾TFM层及输出模块；条件和预测适配器始终训练。"""

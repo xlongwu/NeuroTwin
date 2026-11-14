@@ -47,7 +47,7 @@ def test_actual_v2_best_strict_load_and_forward(role):
     assert info['phase_features'].shape == (1, 116, 32, 256)
     assert isinstance(model.phase_forecast, LocalGlobalPhaseForecast)
     assert model.cpm_head.future_temporal is not None
-    assert cfg['weights'][role]['epoch'] == 149
+    assert cfg['weights'][role]['epoch'] == (150 if role == 'pretrain' else 2)
 
 
 def test_hc_mdd_transfer_rejects_missing_shared_condition_weight(monkeypatch):

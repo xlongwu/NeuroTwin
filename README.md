@@ -1,14 +1,15 @@
 # NeuroTwin
 
-当前唯一模型为 **多尺度相位协同预测方案（原 V2）**：历史功能图引导的时空 Transformer、多尺度历史状态、局部—全局频率状态和带未来时距交互的条件 CPM。输入为116 ROI、64 TR可见历史，一次输出未来32 TR。
+当前唯一模型为 **长程P0分段损失与主路径方案**（基于原 V2 多尺度相位协同架构）：历史功能图引导的时空 Transformer、多尺度历史状态、局部—全局频率状态和带未来时距交互的条件 CPM；长程采用时距分段损失（去 L1、相位不变谱约束）与振荡主路径。输入为116 ROI、64 TR可见历史，一次输出未来32 TR。
 
-固定流程：扫描前32 TR校准 → 历史RevIN → 历史功能图与四层TFM编码，同时提取多尺度历史及16/32/64 TR复数状态 → 动态查询和额外历史记忆 → 条件CPM → 未来时距因果卷积 → 振荡残差校正 → 一次反RevIN。
+固定流程：扫描前32 TR校准 → 历史RevIN → 历史功能图与四层TFM编码（CausalTemporalAttention），同时提取多尺度历史及16/32/64 TR复数状态 → 动态查询和额外历史记忆 → 条件CPM → 未来时距因果卷积 → 时距依赖振荡主路径混合（长程以FFT锚定振荡为主、CPM为辅）→ 一次反RevIN。
 
-唯一配置为 [configs/neurotwin.json](configs/neurotwin.json)。代码不再提供B/V0/V1结构、旧权重初始化或方案选择开关。现有V2参数键及权重文件保持不变。
+唯一配置为 [configs/neurotwin.json](configs/neurotwin.json)，P0 三开关（`loss_segmented`/`long_phase_primary`/`selection_protocol=staged`）已写入默认配方。代码不再提供B/V0/V1结构、旧权重初始化或方案选择开关。
 
 - [模型结构](docs/复现说明/多尺度相位模型结构.md)
 - [训练、权重与运行说明](docs/复现说明/多尺度相位预测实施说明.md)
-- [训练结果与验证边界](results/模型优化/长程相位预测V1与V2_20261109/说明/训练结果总结.md)
+- [P0 实验总结](results/模型优化/长程P0分段损失与主路径_20261113/说明/实验总结.md)
+- [正式模型测试集评价](results/模型优化/正式模型_测试集评价_20261114/说明/测试集评价总结.md)
 - [模块索引](models/README.md)
 
 ## 使用已有权重
@@ -20,7 +21,7 @@ python model.py --mode pretrain --device cpu
 python model.py --mode finetune --device cpu
 ```
 
-权重目录为 `checkpoints/多尺度相位协同预测方案_1108/`，沿用训练开始日期1108。默认严格加载该方案的HC/MDD EMA best，并核对SHA256、配置及全部参数键。两阶段best均为第149轮；last及完整续训状态也保留。当前只完成训练与验证，尚未评价测试集。
+权重目录为 `checkpoints/长程P0正式模型_20261114/`。默认严格加载该方案的HC/MDD EMA best，并核对SHA256、配置及全部参数键。HC best 为第150轮、MDD best 为第2轮（staged 选模，MDD 22轮早停）。已完成测试集评价（见上方链接）。
 
 ```python
 import torch
@@ -49,7 +50,7 @@ python -m analysis.evaluate --mode finetune --splits val --device cuda:0 \
   --out_dir results/模型优化/当前V2验证评价 --save_arrays
 ```
 
-算法配置只读取 `configs/neurotwin.json`，没有 `MODEL_CONFIG`、`--model_config` 或结构开关。两阶段默认使用 `data/subject_split_pretrain.json`、`data/subject_split_finetune.json` 固定划分。训练默认EMA=0.995并记录原始权重/EMA两遍验证，按EMA验证分数选择best，训练结束不自动运行测试集。
+算法配置只读取 `configs/neurotwin.json`，没有 `MODEL_CONFIG`、`--model_config` 或结构开关。两阶段默认使用 `data/subject_split_pretrain.json`、`data/subject_split_finetune.json` 固定划分。训练默认EMA=0.995并记录原始权重/EMA两遍验证，按EMA验证的 staged 分段指标（0.5·MAE_h1_8+0.3·MAE_h9_16+0.2·(1−PSD_h17_32)+0.15·(1−PCC_h1_8)）选择best，训练结束不自动运行测试集。
 
 ## 基础检查
 

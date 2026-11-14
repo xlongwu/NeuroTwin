@@ -14,7 +14,7 @@ from models.conditioning import ConditioningConfig
 from train.losses import ForecastFidelityLoss
 from train.forecast_metrics import H32_STAGE_LABELS, h32_stage_metrics, horizon_metrics
 from train.optim import (ModelEMA, build_optimizer, build_scheduler, load_initial_weights,
-                         read_checkpoint, save_checkpoint, set_trainability,
+                         read_checkpoint, reset_query_scales, save_checkpoint, set_trainability,
                          set_training_mode, unfreeze_while_preserving_state)
 from train.training_state import (TrainingState, load_training_state,
                                   read_training_state_metadata, restore_rng_state,
@@ -265,15 +265,15 @@ def parse_args(argv=None):
                         help='多尺度近端patch长度TR（默认4）')
     parser.add_argument('--patch_encoder', choices=['linear', 'conv'], default=None,
                         help='conv=两层卷积非线性patch编码（方案C）')
-    # P0 长程优化（CLI-only，不进 configs/neurotwin.json；默认 None=原版行为）
-    parser.add_argument('--loss_segmented', type=str2bool, default=None,
-                        help='P0-A 时距分段损失：长程去L1、提升谱/FC约束')
-    parser.add_argument('--long_phase_primary', type=str2bool, default=None,
-                        help='P0-B 长程主路径切换：PhaseForecast振荡为主、CPM为辅')
-    parser.add_argument('--selection_protocol', choices=['original', 'staged'], default=None,
-                        help='staged=P2-B分段选模（短程MAE+长程谱形状），与original分数不可跨比')
+    # P0 三开关（loss_segmented/long_phase_primary/selection_protocol）已写入 json 默认配方，
+    # 由上方节循环自动提供；此处仅保留 CLI-only 的 P1-A 干预旗标。
+    parser.add_argument('--query_scales_reset', type=float, default=None,
+                        help='P1-A 加载后把CPM query_scales重置为该正值（保持可训练，续训不重复）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
+    if args.selection_protocol not in ('original', 'staged'):
+        raise ValueError(
+            f"selection_protocol 仅支持 original/staged，收到 {args.selection_protocol!r}")
     args.name = args.name or f'neurotwin_{args.mode}'
     args.condition_group = args.condition_group or condition[args.mode]['condition_group']
     args.condition_arm = args.condition_arm or condition[args.mode]['condition_arm']
@@ -332,6 +332,9 @@ def main(args):
     migration = (progress['study']['initialization'] if progress else
                  {'source': 'random_initialization'} if args.from_scratch else
                  load_initial_weights(model, source, args))
+    if args.query_scales_reset is not None and not progress:
+        reset_query_scales(model, args.query_scales_reset)
+        migration['query_scales_reset'] = float(args.query_scales_reset)
     criterion = ForecastFidelityLoss(
         **{k:getattr(args,k) for k in load_model_config()['loss']},
         segmented=bool(args.loss_segmented)).to(device)
