@@ -114,6 +114,28 @@ class FutureTemporalAdapter(nn.Module):
         return x + self.out_proj(z).reshape(b, f, h, d)
 
 
+class ChunkFeedbackAdapter(nn.Module):
+    """P1-B：把前段预测波形投影为反馈 token，供后段交叉注意力读取。
+
+    仅在 ``semi_autoregressive=True`` 时创建，保证关闭时 CPM 头键集与正式
+    模型逐位一致。小门控残差起步（sigmoid(-2)≈0.12），可训练。
+    """
+    is_prediction_adapter = True
+
+    def __init__(self, dim: int, chunk_len: int = 8):
+        super().__init__()
+        self.chunk_len = int(chunk_len)
+        self.chunk_proj = nn.Linear(self.chunk_len, dim)
+        self.feedback_logit = nn.Parameter(torch.tensor(-2.))
+        nn.init.normal_(self.chunk_proj.weight, std=.02)
+        nn.init.zeros_(self.chunk_proj.bias)
+
+    def forward(self, chunk_wave: torch.Tensor, roi_embed: torch.Tensor) -> torch.Tensor:
+        """chunk_wave [B,F,chunk_len] → 反馈 token [B,F,D]（叠加 ROI 嵌入）。"""
+        token = self.chunk_proj(chunk_wave)
+        return self.feedback_logit.sigmoid() * token + roi_embed[None]
+
+
 class CPMHorizonHead(nn.Module):
     """CPM 全 horizon 预测头：非自回归一次输出 ``x̂_(t+1:t+H)``。
 
@@ -134,12 +156,17 @@ class CPMHorizonHead(nn.Module):
                  num_layers: int = 2, dropout: float = 0.1,
                  cond_dim: Optional[int] = None,
                  cond_lambda: float = 1.0,
-                 cond_rng_isolated: bool = False):
+                 cond_rng_isolated: bool = False,
+                 semi_autoregressive: bool = False,
+                 teacher_forcing_prob: float = 0.5):
         super().__init__()
         if horizon < 1:
             raise ValueError(f"cpm_horizon 必须 >= 1，收到 {horizon}")
         self.dim = int(dim)
         self.horizon = int(horizon)
+        self.semi_autoregressive = bool(semi_autoregressive)
+        self.teacher_forcing_prob = float(teacher_forcing_prob)
+        self.chunk_len = 8
         self.horizon_embed = nn.Parameter(torch.zeros(self.horizon, self.dim))
         nn.init.trunc_normal_(self.horizon_embed, std=0.02)
 
@@ -162,10 +189,17 @@ class CPMHorizonHead(nn.Module):
                          if cond_dim else None)
         self.dynamic_adapter = DynamicForecastAdapter(dim)
         self.future_temporal = FutureTemporalAdapter(dim)
+        if self.semi_autoregressive:
+            if self.horizon % self.chunk_len != 0:
+                raise ValueError(
+                    f"semi_autoregressive 要求 horizon 能被 chunk_len={self.chunk_len} 整除")
+            self.chunk_feedback = ChunkFeedbackAdapter(dim, self.chunk_len)
+
     def forward(self, context: torch.Tensor, roi_embed: torch.Tensor,
                 cond: Optional[torch.Tensor] = None,
                 multiscale_state: Optional[torch.Tensor] = None,
-                phase_features: Optional[torch.Tensor] = None) -> torch.Tensor:
+                phase_features: Optional[torch.Tensor] = None,
+                teacher_target: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Args:
             context: [B, F, P, D] backbone 上下文 token
@@ -187,17 +221,51 @@ class CPMHorizonHead(nn.Module):
             queries = queries * (1.0 + scale.view(b, 1, 1, d)) \
                 + shift.view(b, 1, 1, d)
         # 额外记忆以小门控残差读取；两组记忆都只来自可见历史。
-        q_flat = queries.reshape(b, f * h_out, d)
-        m_flat = context.reshape(b, -1, d)
-        m_flat = torch.cat((m_flat, extra_memory), 1)
-        for layer in self.layers:
-            attn_out = layer['attn'](layer['norm_q'](q_flat),
-                                     layer['norm_m'](m_flat), memory_scale,
-                                     f)
-            q_flat = q_flat + layer['drop'](attn_out)
-            q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
-        q_flat = self.future_temporal(q_flat.reshape(b, f, h_out, d)).reshape(b, f*h_out, d)
-        out = self.out_proj(q_flat)                            # [B, F*H, 1]
+        m_base = torch.cat((context.reshape(b, -1, d), extra_memory), 1)
+        if not self.semi_autoregressive:
+            q_flat = queries.reshape(b, f * h_out, d)
+            for layer in self.layers:
+                attn_out = layer['attn'](layer['norm_q'](q_flat),
+                                         layer['norm_m'](m_base), memory_scale,
+                                         f)
+                q_flat = q_flat + layer['drop'](attn_out)
+                q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
+            q_flat = self.future_temporal(q_flat.reshape(b, f, h_out, d)).reshape(b, f*h_out, d)
+            out = self.out_proj(q_flat)                        # [B, F*H, 1]
+            return out.view(b, f, h_out)
+        # P1-B 受限反馈分段解码：H9–16/H17–24 读取前段预测，H1–8/H25–32 独立解码。
+        # 交叉注意力查询相互独立，故无反馈段（H1–8）与并行解码逐位一致；
+        # future_temporal 仍在组装后的完整 H32 潜状态上施加一次（保持原时间混合）。
+        n_chunks = h_out // self.chunk_len
+        feedback_tokens: list = []
+        chunk_latents: list = []
+        for c in range(n_chunks):
+            s = c * self.chunk_len
+            q_flat = queries[:, :, s:s + self.chunk_len, :].reshape(b, f * self.chunk_len, d)
+            if 1 <= c <= n_chunks - 2 and feedback_tokens:
+                mem = torch.cat((m_base, torch.cat(feedback_tokens, 1)), 1)
+                extra_count = f * (1 + len(feedback_tokens))
+            else:
+                mem = m_base
+                extra_count = f
+            for layer in self.layers:
+                attn_out = layer['attn'](layer['norm_q'](q_flat),
+                                         layer['norm_m'](mem), memory_scale,
+                                         extra_count)
+                q_flat = q_flat + layer['drop'](attn_out)
+                q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
+            chunk_latents.append(q_flat.reshape(b, f, self.chunk_len, d))
+            if c <= n_chunks - 3:
+                # 反馈波形取 future_temporal 前的段预测（辅助 context，近似最终输出）。
+                chunk_wave = self.out_proj(q_flat).view(b, f, self.chunk_len)
+                if (self.training and teacher_target is not None
+                        and self.teacher_forcing_prob > 0.0
+                        and torch.rand(1, device=queries.device).item() < self.teacher_forcing_prob):
+                    chunk_wave = teacher_target[:, :, s:s + self.chunk_len]
+                feedback_tokens.append(self.chunk_feedback(chunk_wave, roi_embed))
+        latent = torch.cat(chunk_latents, dim=2)               # [B, F, H, D]
+        latent = self.future_temporal(latent).reshape(b, f * h_out, d)
+        out = self.out_proj(latent)
         return out.view(b, f, h_out)
 
 
@@ -254,7 +322,8 @@ class NeuroTwinTFM(nn.Module):
                  patch_stride: Optional[int] = None, patch_scheme: Optional[str] = None,
                  recent_length: Optional[int] = None, recent_patch: Optional[int] = None,
                  patch_encoder: Optional[str] = None,
-                 long_phase_primary: Optional[bool] = None):
+                 long_phase_primary: Optional[bool] = None,
+                 semi_autoregressive: Optional[bool] = None):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -304,7 +373,8 @@ class NeuroTwinTFM(nn.Module):
         self.cpm_head = CPMHorizonHead(
             dim=dim, horizon=cpm_horizon, num_heads=num_heads,
             num_layers=cpm_layers, dropout=dropout, cond_dim=cond_dim or None,
-            cond_rng_isolated=self.conditioning_on)
+            cond_rng_isolated=self.conditioning_on,
+            semi_autoregressive=semi_autoregressive)
         self.multiscale_encoder = MultiScaleTemporalEncoder(multiscale_channels, dim)
         self.phase_forecast = LocalGlobalPhaseForecast(context_max, cpm_horizon, dim, phase_modes, tr_seconds)
 
@@ -338,7 +408,8 @@ class NeuroTwinTFM(nn.Module):
 
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,
-                return_tokens: bool = False) -> tuple:
+                return_tokens: bool = False,
+                teacher_target: Optional[torch.Tensor] = None) -> tuple:
         """输出完整 [B,F,H] 预测及图、条件表示等辅助信息；不读取未来。"""
         x_grid, _ = build_context_grid(x)
         norm_stats = None
@@ -349,7 +420,8 @@ class NeuroTwinTFM(nn.Module):
         tokens, graph = self._encode(x_grid)
         state = self.multiscale_encoder(x_grid)
         phase_features, oscillation = self.phase_forecast(x_grid, state)
-        prediction = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features)
+        prediction = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features,
+                                   teacher_target=teacher_target)
         gate = self.phase_forecast.correction_gate(state, phase_features)
         if self.long_phase_primary:
             # P0-B：时距依赖的无参混合 alpha(h)，长程以 FFT 锚定振荡为主、

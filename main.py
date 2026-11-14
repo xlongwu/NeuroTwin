@@ -269,6 +269,12 @@ def parse_args(argv=None):
     # 由上方节循环自动提供；此处仅保留 CLI-only 的 P1-A 干预旗标。
     parser.add_argument('--query_scales_reset', type=float, default=None,
                         help='P1-A 加载后把CPM query_scales重置为该正值（保持可训练，续训不重复）')
+    # P1-B 半自回归分段解码（CLI-only，不进 configs/neurotwin.json；默认 None=原版
+    # 非自回归行为，键集与正式模型一致，保证旧权重重建与续训参数比对兼容）
+    parser.add_argument('--semi_autoregressive', type=str2bool, default=None,
+                        help='P1-B 启用受限反馈分段解码（H9–24 读取前段预测）')
+    parser.add_argument('--teacher_forcing_prob', type=float, default=None,
+                        help='P1-B scheduled sampling 教师比例（默认0.5，仅 semi_autoregressive 时生效）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     if args.selection_protocol not in ('original', 'staged'):
@@ -335,6 +341,9 @@ def main(args):
     if args.query_scales_reset is not None and not progress:
         reset_query_scales(model, args.query_scales_reset)
         migration['query_scales_reset'] = float(args.query_scales_reset)
+    if args.semi_autoregressive:
+        model.cpm_head.teacher_forcing_prob = float(
+            args.teacher_forcing_prob if args.teacher_forcing_prob is not None else 0.5)
     criterion = ForecastFidelityLoss(
         **{k:getattr(args,k) for k in load_model_config()['loss']},
         segmented=bool(args.loss_segmented)).to(device)
@@ -400,7 +409,7 @@ def main(args):
             optimizer.zero_grad(set_to_none=True)
             x,target,mask,anchor,cond=forecast_batch(batch,device)
             with torch.amp.autocast('cuda',enabled=amp):
-                pred,_=model(x,condition=cond,condition_epoch=epoch)
+                pred,_=model(x,condition=cond,condition_epoch=epoch,teacher_target=target)
                 loss,terms=criterion(pred,target,mask,anchor)
             scaler.scale(loss).backward()
             if args.grad_clip>0:

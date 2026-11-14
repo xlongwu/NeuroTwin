@@ -19,6 +19,8 @@
 
 时间 patch 化支持可选变体（`docs/方案计划/时间Token化方案对比与选型.md`），仅经 CLI 传入、不写入 `configs/neurotwin.json`，默认全部关闭且行为与原版逐位一致：`--patch_stride`（重叠 patch，A）、`--patch_scheme multiscale --recent_length --recent_patch`（远端粗/近端细双投影，B）、`--patch_encoder conv`（两层卷积非线性编码，C）。变体改变 token 数 P（A=15、B=10）或 `patch_embed` 参数键，权重与默认结构互不兼容；`return_tokens=True` 的历史 token 形状随 P 变化。
 
+P1-B 半自回归分段解码为研究变体（`docs/方案计划/长程预测逐项优化方案.md` §P1-B），`--semi_autoregressive True` 启用受限反馈 H9–24（新增 `cpm_head.chunk_feedback` 参数，`--teacher_forcing_prob` 控制 scheduled sampling），默认 None=关闭、键集与正式模型一致。新增参数键与默认结构互不兼容，无法从正式 P0 严格热启动；2026-11-14 小规模试点收益边际、未采纳，正式模型仍为 P0。
+
 `forecast_horizon(history, condition)` 接收 `[B,64,116]`，返回 `[B,32,116]`。`predict_next_state` 截取同一H32前向的H1，用于观测刷新预测。
 
 V2始终创建多尺度编码、局部—全局相位模块、动态查询/记忆及未来时距卷积；没有可选的旧预测路径。P0 长程主路径（`long_phase_primary=true`）以无参 alpha(h) 混合 CPM 预测与 FFT 锚定振荡（长程以振荡为主），在同一RevIN空间相加后统一反归一化。所有模块只读取可见历史、字段条件和已知时距，不输入真实未来。
