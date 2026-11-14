@@ -11,7 +11,7 @@ from tqdm import tqdm
 
 from model import build_model_from_args, load_model_config
 from models.conditioning import ConditioningConfig
-from train.losses import ForecastFidelityLoss
+from train.losses import ForecastFidelityLoss, QuantileLoss
 from train.forecast_metrics import H32_STAGE_LABELS, h32_stage_metrics, horizon_metrics
 from train.optim import (ModelEMA, build_optimizer, build_scheduler, load_initial_weights,
                          read_checkpoint, reset_query_scales, save_checkpoint, set_trainability,
@@ -178,8 +178,9 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         loss, stats = criterion(pred, target, mask, anchor)
         for name, val in {**stats, 'metric_total': loss.detach()}.items():
             losses[name].append(float(val))
-        stages = h32_stage_metrics(pred, target, mask, anchor, include_local=True)
-        steps = horizon_metrics(pred, target, mask, anchor)
+        point = pred[..., 1] if pred.ndim == 4 else pred
+        stages = h32_stage_metrics(point, target, mask, anchor, include_local=True)
+        steps = horizon_metrics(point, target, mask, anchor)
         # 小批量搬到 CPU，避免逐指标触发设备同步。
         stages = {k:v.cpu().tolist() for k,v in stages.items()}
         steps = {k:v.cpu().tolist() for k,v in steps.items()}
@@ -275,6 +276,10 @@ def parse_args(argv=None):
                         help='P1-B 启用受限反馈分段解码（H9–24 读取前段预测）')
     parser.add_argument('--teacher_forcing_prob', type=float, default=None,
                         help='P1-B scheduled sampling 教师比例（默认0.5，仅 semi_autoregressive 时生效）')
+    # 概率预测变体（CLI-only，不进 configs/neurotwin.json；默认 None=点预测，
+    # 键集与正式模型一致；out_proj 形状变化无法热启动正式权重，须从头训练）
+    parser.add_argument('--probabilistic', type=str2bool, default=None,
+                        help='启用分位数回归概率预测（输出 [B,F,H,Q]，QuantileLoss）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     if args.selection_protocol not in ('original', 'staged'):
@@ -344,9 +349,12 @@ def main(args):
     if args.semi_autoregressive:
         model.cpm_head.teacher_forcing_prob = float(
             args.teacher_forcing_prob if args.teacher_forcing_prob is not None else 0.5)
-    criterion = ForecastFidelityLoss(
-        **{k:getattr(args,k) for k in load_model_config()['loss']},
-        segmented=bool(args.loss_segmented)).to(device)
+    if args.probabilistic:
+        criterion = QuantileLoss().to(device)
+    else:
+        criterion = ForecastFidelityLoss(
+            **{k:getattr(args,k) for k in load_model_config()['loss']},
+            segmented=bool(args.loss_segmented)).to(device)
     unfrozen = args.freeze_backbone_epochs == 0
     last_layers = args.unfreeze_last_layers
     set_trainability(model,args.mode,unfrozen,last_layers)
@@ -469,7 +477,7 @@ def main(args):
         if stopped:break
     if writer:writer.close()
     print(f'[done] best={run_dir/best_name}',flush=True)
-    if args.mode=='finetune' and args.eval_after_train and start<epoch_limit:
+    if args.mode=='finetune' and args.eval_after_train and start<epoch_limit and not args.probabilistic:
         from analysis.evaluate import evaluate
         evaluate(run_dir/best_name,run_dir/'评估',device=device)
     return run_dir

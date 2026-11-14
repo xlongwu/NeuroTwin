@@ -440,3 +440,47 @@ class ForecastFidelityLoss(nn.Module):
         stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
         stats['loss_total'] = total.detach()
         return total, stats
+
+
+class QuantileLoss(nn.Module):
+    """概率预测变体的分位数（pinball）损失，替代 ForecastFidelityLoss。
+
+    ``pred [B,F,H,Q]``、``target [B,F,H]``、``mask [B,H]``。无学习权重
+    （``state_dict()`` 为空），中位数 0.5 须在 quantiles 中。按 mask 有效元素
+    归一（口径同 masked_l1），再在 Q 上平均。``context_last`` 仅为接口兼容。
+    """
+
+    def __init__(self, quantiles=(0.1, 0.5, 0.9)):
+        super().__init__()
+        qs = tuple(float(q) for q in quantiles)
+        if not all(0.0 < q < 1.0 for q in qs):
+            raise ValueError('quantiles 必须位于 (0,1)')
+        if 0.5 not in qs:
+            raise ValueError('quantiles 必须包含中位数 0.5')
+        self.quantiles = qs
+        self.register_buffer('levels', torch.tensor(qs), persistent=False)
+
+    def get_loss_weights(self) -> dict:
+        return {}
+
+    def forward(self, pred, target, mask, context_last) -> tuple:
+        qn = len(self.quantiles)
+        if pred.ndim != 4 or pred.shape[-1] != qn:
+            raise ValueError(f'QuantileLoss 期望 pred [B,F,H,{qn}]，收到 {tuple(pred.shape)}')
+        if tuple(target.shape) != tuple(pred.shape[:3]):
+            raise ValueError('target 须与 pred 的 [B,F,H] 一致')
+        pred = pred.float()
+        target = target.float()
+        e = target.unsqueeze(-1) - pred                       # [B,F,H,Q]
+        levels = self.levels.to(pred.device).view(1, 1, 1, qn)
+        pinball = torch.maximum(levels * e, (levels - 1.0) * e)
+        w = (pred.new_ones(pred.shape[0], 1, pred.shape[2], 1) if mask is None
+             else mask.to(pred.dtype)[:, None, :, None])
+        denom = w.sum().clamp_min(1e-8) * pred.shape[1]
+        per_q = (pinball * w).sum(dim=(0, 1, 2)) / denom      # [Q]
+        total = per_q.mean()
+        stats = {f'loss_pinball_q{int(round(q * 100))}': per_q[i].detach()
+                 for i, q in enumerate(self.quantiles)}
+        stats['loss_pinball'] = total.detach()
+        stats['loss_total'] = total.detach()
+        return total, stats

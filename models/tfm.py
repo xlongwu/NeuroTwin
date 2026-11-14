@@ -14,6 +14,9 @@ from models.temporal_multiscale import MultiScaleTemporalEncoder, CausalTemporal
 from models.phase_forecast import LocalGlobalPhaseForecast
 from models.tfm_backbone import RMSNorm, TFMEncoderBlock, TemporalPatchEmbed, build_context_grid
 
+# 概率预测变体的分位数水平（中位数索引 1）；仅 probabilistic=True 时启用。
+QUANTILES = (0.1, 0.5, 0.9)
+
 @contextmanager
 def isolated_global_rng():
     """条件模块初始化不推进外部 RNG，沿用已训练 B 的随机流隔离。"""
@@ -158,7 +161,8 @@ class CPMHorizonHead(nn.Module):
                  cond_lambda: float = 1.0,
                  cond_rng_isolated: bool = False,
                  semi_autoregressive: bool = False,
-                 teacher_forcing_prob: float = 0.5):
+                 teacher_forcing_prob: float = 0.5,
+                 num_quantiles: Optional[int] = None):
         super().__init__()
         if horizon < 1:
             raise ValueError(f"cpm_horizon 必须 >= 1，收到 {horizon}")
@@ -166,6 +170,9 @@ class CPMHorizonHead(nn.Module):
         self.horizon = int(horizon)
         self.semi_autoregressive = bool(semi_autoregressive)
         self.teacher_forcing_prob = float(teacher_forcing_prob)
+        self.num_quantiles = None if num_quantiles is None else int(num_quantiles)
+        if self.num_quantiles is not None and self.semi_autoregressive:
+            raise ValueError("probabilistic 与 semi_autoregressive 暂不支持组合")
         self.chunk_len = 8
         self.horizon_embed = nn.Parameter(torch.zeros(self.horizon, self.dim))
         nn.init.trunc_normal_(self.horizon_embed, std=0.02)
@@ -182,7 +189,7 @@ class CPMHorizonHead(nn.Module):
                     nn.Dropout(dropout), nn.Linear(4 * self.dim, self.dim)),
                 'drop': nn.Dropout(dropout),
             }))
-        self.out_proj = nn.Linear(self.dim, 1)
+        self.out_proj = nn.Linear(self.dim, 1 if self.num_quantiles is None else self.num_quantiles)
         # 条件 FiLM 的构造不推进全局 RNG（条件注入实验下 H0/H1 非条件参数逐位一致）
         with _rng_scope(cond_rng_isolated):
             self.film = (ConditionFiLM(cond_dim, self.dim, lam=cond_lambda)
@@ -231,8 +238,10 @@ class CPMHorizonHead(nn.Module):
                 q_flat = q_flat + layer['drop'](attn_out)
                 q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
             q_flat = self.future_temporal(q_flat.reshape(b, f, h_out, d)).reshape(b, f*h_out, d)
-            out = self.out_proj(q_flat)                        # [B, F*H, 1]
-            return out.view(b, f, h_out)
+            out = self.out_proj(q_flat)                        # [B, F*H, Q]
+            if self.num_quantiles is None:
+                return out.view(b, f, h_out)
+            return out.view(b, f, h_out, self.num_quantiles)
         # P1-B 受限反馈分段解码：H9–16/H17–24 读取前段预测，H1–8/H25–32 独立解码。
         # 交叉注意力查询相互独立，故无反馈段（H1–8）与并行解码逐位一致；
         # future_temporal 仍在组装后的完整 H32 潜状态上施加一次（保持原时间混合）。
@@ -323,7 +332,8 @@ class NeuroTwinTFM(nn.Module):
                  recent_length: Optional[int] = None, recent_patch: Optional[int] = None,
                  patch_encoder: Optional[str] = None,
                  long_phase_primary: Optional[bool] = None,
-                 semi_autoregressive: Optional[bool] = None):
+                 semi_autoregressive: Optional[bool] = None,
+                 probabilistic: Optional[bool] = None):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -374,7 +384,10 @@ class NeuroTwinTFM(nn.Module):
             dim=dim, horizon=cpm_horizon, num_heads=num_heads,
             num_layers=cpm_layers, dropout=dropout, cond_dim=cond_dim or None,
             cond_rng_isolated=self.conditioning_on,
-            semi_autoregressive=semi_autoregressive)
+            semi_autoregressive=semi_autoregressive,
+            num_quantiles=len(QUANTILES) if probabilistic else None)
+        self.probabilistic = bool(probabilistic)
+        self.quantiles = QUANTILES if probabilistic else None
         self.multiscale_encoder = MultiScaleTemporalEncoder(multiscale_channels, dim)
         self.phase_forecast = LocalGlobalPhaseForecast(context_max, cpm_horizon, dim, phase_modes, tr_seconds)
 
@@ -423,7 +436,18 @@ class NeuroTwinTFM(nn.Module):
         prediction = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features,
                                    teacher_target=teacher_target)
         gate = self.phase_forecast.correction_gate(state, phase_features)
-        if self.long_phase_primary:
+        if prediction.ndim == 4:
+            # 概率变体：振荡/门控广播到所有分位数（共同平移，保持区间宽度）。
+            osc = oscillation.unsqueeze(-1)
+            g = gate.unsqueeze(-1)
+            if self.long_phase_primary:
+                h_norm = torch.arange(1, self.cpm_horizon + 1, device=prediction.device,
+                                      dtype=prediction.dtype) / self.cpm_horizon
+                alpha = (1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)).view(1, 1, -1, 1)
+                prediction = alpha * prediction + (1 - alpha) * osc + g * osc
+            else:
+                prediction = prediction + g * osc
+        elif self.long_phase_primary:
             # P0-B：时距依赖的无参混合 alpha(h)，长程以 FFT 锚定振荡为主、
             # CPM 为辅（方案 §P0-B）；H1≈0.98 / H8≈0.854 / H32≈0.202。
             h_norm = torch.arange(1, self.cpm_horizon + 1, device=prediction.device,
@@ -435,8 +459,15 @@ class NeuroTwinTFM(nn.Module):
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
         if self.rev_norm is not None:
-            prediction = self.rev_norm(
-                prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
+            if prediction.ndim == 4:
+                # 逐分位数 denorm（RevIN 仅支持 4-D 输入），再排序修复仿射权重为负时的交叉。
+                prediction = torch.stack([
+                    self.rev_norm(prediction[..., q].unsqueeze(-1), 'denorm',
+                                  stats=norm_stats).squeeze(-1)
+                    for q in range(prediction.shape[-1])], dim=-1).sort(dim=-1).values
+            else:
+                prediction = self.rev_norm(
+                    prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
         aux = {'sc_prior': graph, 'norm_stats': norm_stats}
         if cond is not None:
             aux['condition_embedding'] = cond
