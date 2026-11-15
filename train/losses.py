@@ -448,9 +448,18 @@ class QuantileLoss(nn.Module):
     ``pred [B,F,H,Q]``、``target [B,F,H]``、``mask [B,H]``。无学习权重
     （``state_dict()`` 为空），中位数 0.5 须在 quantiles 中。按 mask 有效元素
     归一（口径同 masked_l1），再在 Q 上平均。``context_last`` 仅为接口兼容。
+
+    ``segmented_fidelity=True`` 启用治本口径（默认 False 逐位等价）：长程
+    H17–32 去掉拉平中位数的 q50 pinball，改在中位数上加 P0-A 长程剖面的
+    谱/FC/差分/相关保真项（固定系数，无参数，保旧训练状态续训兼容）；
+    H1–16 三分位 pinball 保持，端点 q10/q90 全 H32 保持以维持区间校准。
     """
 
-    def __init__(self, quantiles=(0.1, 0.5, 0.9)):
+    def __init__(self, quantiles=(0.1, 0.5, 0.9), segmented_fidelity: bool = False,
+                 lambda_freq: float = 0.02, lambda_fc: float = 0.02,
+                 lambda_delta: float = 0.3, lambda_corr: float = 0.2,
+                 lambda_local_corr: float = 0.03, huber_delta: float = 1.0,
+                 local_corr_window: int = 16, local_corr_stride: int = 8):
         super().__init__()
         qs = tuple(float(q) for q in quantiles)
         if not all(0.0 < q < 1.0 for q in qs):
@@ -459,9 +468,71 @@ class QuantileLoss(nn.Module):
             raise ValueError('quantiles 必须包含中位数 0.5')
         self.quantiles = qs
         self.register_buffer('levels', torch.tensor(qs), persistent=False)
+        self.segmented_fidelity = bool(segmented_fidelity)
+        self.fidelity_weights = dict(freq=lambda_freq, fc=lambda_fc, delta=lambda_delta,
+                                     corr=lambda_corr, local_corr=lambda_local_corr)
+        if any(not math.isfinite(v) or v < 0 for v in self.fidelity_weights.values()):
+            raise ValueError('分段保真系数必须非负且有限（0 供消融）')
+        if not math.isfinite(huber_delta) or huber_delta <= 0:
+            raise ValueError('huber_delta 必须为正且有限')
+        if not 3 <= local_corr_window <= 32 or not 1 <= local_corr_stride <= local_corr_window:
+            raise ValueError('local_corr_window/stride 必须形成有效的H32时间相关窗口')
+        self.huber_delta = float(huber_delta)
+        self.local_corr_window = int(local_corr_window)
+        self.local_corr_stride = int(local_corr_stride)
 
     def get_loss_weights(self) -> dict:
         return {}
+
+    def _segmented_fidelity(self, pred, target, mask, context_last, pinball, w,
+                            per_q, stats) -> torch.Tensor:
+        """长程去 q50 pinball + 中位数谱/FC 保真；边界门控复刻 ForecastFidelityLoss。"""
+        i50 = self.quantiles.index(0.5)
+        outer = [i for i in range(len(self.quantiles)) if i != i50]
+        f = pred.shape[1]
+
+        def seg_pb(idx, a, b):
+            ww = w[..., a:b, 0]
+            return (pinball[..., a:b, idx] * ww).sum() / (ww.sum().clamp_min(1e-8) * f)
+
+        used = per_q[outer].mean() + 0.5 * seg_pb(i50, 0, 16)
+        m = pred[..., i50]
+        a, b = SEGMENT_BOUNDS[-1]
+        raw = dict(
+            freq=frequency_l1(m[..., a:b], target[..., a:b], mask[:, a:b])
+            + psd_shape_l1(m[..., a:b], target[..., a:b]),
+            fc=fc_mse(m[..., a:b], target[..., a:b], mask[:, a:b]))
+        hub, w3 = _temporal_difference_elements(m, target, mask, context_last, self.huber_delta)
+        raw['delta'] = (hub[..., a:b] * w3[..., a:b]).sum() / (
+            w3[..., a:b].sum().clamp_min(1e-8) * f)
+        raw['corr'] = temporal_pcc_loss(m, target, mask)
+        win, stride = self.local_corr_window, self.local_corr_stride
+        raw['local_corr'] = torch.stack([
+            temporal_pcc_loss(m[..., s:s+win], target[..., s:s+win], mask[:, s:s+win])
+            for s in range(0, 33-win, stride)]).mean()
+
+        def corr_valid(y, mk):
+            ww = mk.float()[:, None, :]
+            count = ww.sum(-1).clamp_min(1)
+            centered = (y.float() - (y.float() * ww).sum(-1, keepdim=True) / count[..., None]) * ww
+            return bool(((ww.sum(-1) >= 3) & (centered.square().sum(-1) / count > 1e-8)).any())
+
+        valid = bool((mask > 0).any())
+        complete = bool(complete_sequence_mask(mask, 32).any())
+        active = {'freq': complete, 'fc': complete, 'delta': valid,
+                  'corr': corr_valid(target, mask),
+                  'local_corr': any(corr_valid(target[..., s:s+win], mask[:, s:s+win])
+                                    for s in range(0, 33-win, stride))}
+        mult = {'freq': SEGMENT_PROFILES['freq'][-1], 'fc': SEGMENT_PROFILES['fc'][-1],
+                'delta': SEGMENT_PROFILES['delta'][-1], 'corr': 1.0, 'local_corr': 1.0}
+        fid = pred.sum() * 0.0
+        for name, value in raw.items():
+            if active[name]:
+                fid = fid + self.fidelity_weights[name] * mult[name] * value
+        stats['loss_pinball_used'] = used.detach()
+        stats.update({f'loss_fid_{k}': v.detach() for k, v in raw.items()})
+        stats['loss_fid'] = fid.detach()
+        return used + fid
 
     def forward(self, pred, target, mask, context_last) -> tuple:
         qn = len(self.quantiles)
@@ -482,5 +553,14 @@ class QuantileLoss(nn.Module):
         stats = {f'loss_pinball_q{int(round(q * 100))}': per_q[i].detach()
                  for i, q in enumerate(self.quantiles)}
         stats['loss_pinball'] = total.detach()
+        if self.segmented_fidelity:
+            if pred.shape[2] != 32:
+                raise ValueError('分段保真需要 H32')
+            if mask is None:
+                mask = pred.new_ones(pred.shape[0], pred.shape[2])
+            if context_last is not None:
+                context_last = context_last.float()
+            total = self._segmented_fidelity(pred, target, mask, context_last,
+                                             pinball, w, per_q, stats)
         stats['loss_total'] = total.detach()
         return total, stats
