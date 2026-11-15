@@ -473,17 +473,22 @@ class NeuroTwinTFM(nn.Module):
             prediction = prediction + gate * oscillation
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
+        unsorted = prediction if prediction.ndim == 4 else None
         if self.rev_norm is not None:
             if prediction.ndim == 4:
                 # 逐分位数 denorm（RevIN 仅支持 4-D 输入），再排序修复仿射权重为负时的交叉。
-                prediction = torch.stack([
+                unsorted = torch.stack([
                     self.rev_norm(prediction[..., q].unsqueeze(-1), 'denorm',
                                   stats=norm_stats).squeeze(-1)
-                    for q in range(prediction.shape[-1])], dim=-1).sort(dim=-1).values
+                    for q in range(prediction.shape[-1])], dim=-1)
+                prediction = unsorted.sort(dim=-1).values
             else:
                 prediction = self.rev_norm(
                     prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
         aux = {'sc_prior': graph, 'norm_stats': norm_stats}
+        if unsorted is not None:
+            # 排序使 head 各索引的分位角色可被训练置换，逸出度量须用排序前的通道顺序。
+            aux['quantiles_unsorted'] = unsorted
         if cond is not None:
             aux['condition_embedding'] = cond
         if return_tokens:

@@ -1,9 +1,14 @@
 # coding=utf-8
-"""概率分段保真损失：off 逐位等价、长程去 q50 pinball、无参数、门控边界。"""
+"""概率分段保真损失：off 逐位等价、长程去 q50 pinball、无参数、门控边界、aux/CLI 集成。"""
+import numpy as np
 import pytest
 import torch
 
+import main as main_mod
+from analysis.probabilistic_eval import quantile_permutation
+from main import _resume_argument_mismatches, parse_args
 from model import load_model_config
+from models.tfm import QUANTILES, NeuroTwinTFM
 from train.losses import (QuantileLoss, _temporal_difference_elements, fc_mse,
                           frequency_l1, psd_shape_l1, temporal_difference_huber,
                           temporal_pcc_loss)
@@ -241,3 +246,110 @@ def test_long_segment_delta_anchors_to_h16_not_context():
 def test_invalid_coefficients_raise(kwargs):
     with pytest.raises(ValueError):
         QuantileLoss(segmented_fidelity=True, **kwargs)
+
+
+def prob_model(use_revin=True, **kw):
+    return NeuroTwinTFM(features=4, context_max=64, patch_len=8, dim=16,
+                        num_layers=1, num_heads=2, cpm_horizon=32, dropout=0.0,
+                        use_revin=use_revin, probabilistic=True, **kw).eval()
+
+
+def test_aux_unsorted_is_pre_sort_denorm_output():
+    model = prob_model()
+    with torch.no_grad():
+        pred, aux = model(torch.randn(2, 4, 1, 64))
+    unsorted = aux['quantiles_unsorted']
+    assert unsorted.shape == (2, 4, 32, len(QUANTILES))
+    assert torch.equal(pred, unsorted.sort(dim=-1).values)
+    assert torch.isfinite(unsorted).all()
+
+
+def test_aux_unsorted_equals_prediction_without_revin():
+    model = prob_model(use_revin=False)
+    with torch.no_grad():
+        pred, aux = model(torch.randn(2, 4, 1, 64))
+    assert torch.equal(pred, aux['quantiles_unsorted'])
+
+
+def test_aux_key_absent_for_point_model():
+    model = NeuroTwinTFM(features=4, context_max=64, patch_len=8, dim=16,
+                         num_layers=1, num_heads=2, cpm_horizon=32, dropout=0.0).eval()
+    with torch.no_grad():
+        pred, aux = model(torch.randn(2, 4, 1, 64))
+    assert pred.ndim == 3 and 'quantiles_unsorted' not in aux
+
+
+def test_aux_addition_keeps_keyset_and_forward_bit_identical():
+    torch.manual_seed(0); a = prob_model()
+    torch.manual_seed(0); b = prob_model()
+    assert set(a.state_dict()) == set(b.state_dict())
+    b.load_state_dict(a.state_dict(), strict=True)
+    x = torch.randn(2, 4, 1, 64)
+    with torch.no_grad():
+        pa, auxa = a(x); pb, auxb = b(x)
+    assert torch.equal(pa, pb)
+    assert torch.equal(auxa['quantiles_unsorted'], auxb['quantiles_unsorted'])
+
+
+def test_aux_unsorted_available_in_all_mixing_modes():
+    for kw in ({}, {'probabilistic_oscillation': True}, {'long_phase_primary': True}):
+        with torch.no_grad():
+            pred, aux = prob_model(**kw)(torch.randn(2, 4, 1, 64))
+        assert torch.equal(pred, aux['quantiles_unsorted'].sort(dim=-1).values)
+
+
+def test_fidelity_cli_default_none_and_coefficients_from_config():
+    assert parse_args([]).probabilistic_fidelity is None
+    on = parse_args(['--probabilistic_fidelity', 'True'])
+    assert on.probabilistic_fidelity is True
+    for key in FID_KEYS:
+        assert getattr(on, f'lambda_{key}') == LOSS_CFG[f'lambda_{key}']
+    assert on.huber_delta == LOSS_CFG['huber_delta']
+
+
+def test_fidelity_resume_compatible_with_legacy_state():
+    saved = {'seed': 2024, 'train_epochs': 150, 'probabilistic': True}
+    current = {**saved, 'probabilistic_fidelity': None}
+    assert _resume_argument_mismatches(saved, current) == {}
+    current['probabilistic_fidelity'] = True
+    assert 'probabilistic_fidelity' in _resume_argument_mismatches(saved, current)
+    current['lambda_freq'] = LOSS_CFG['lambda_freq'] * 2
+    assert 'lambda_freq' in _resume_argument_mismatches(saved, current)
+
+
+@pytest.mark.parametrize('extra', [
+    [],
+    ['--probabilistic_oscillation', 'True'],
+    ['--long_phase_primary', 'True'],
+])
+def test_fidelity_cli_rejects_invalid_combinations(extra):
+    args = parse_args(['--probabilistic_fidelity', 'True'] + extra)
+    with pytest.raises(ValueError, match='probabilistic_fidelity'):
+        main_mod.main(args)
+
+
+def test_quantile_permutation_recovers_known_order():
+    # 构造已知置换：head 通道顺序为 (q90, q10, q50) → 排序置换 [1,2,0]，中位数通道 2。
+    base = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4, 1)
+    unsorted = np.concatenate([base + 20, base, base + 10], axis=-1)
+    got = quantile_permutation(unsorted)
+    assert got['modal_permutation'] == [1, 2, 0]
+    assert got['median_channel'] == 2
+    assert got['escape'] == 0.0
+    assert got['n_elements'] == 2 * 3 * 4
+
+
+def test_quantile_permutation_escape_fraction():
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=(4, 5, 6, 3)).astype(np.float32)
+    a = np.sort(a, axis=-1)                     # 全部元素已是 head 顺序 (q10,q50,q90)
+    a[0, 0, 0] = a[0, 0, 0][[2, 0, 1]]          # 单个元素置换 → 逸出 1/120
+    got = quantile_permutation(a)
+    assert got['modal_permutation'] == [0, 1, 2]
+    assert got['median_channel'] == 1
+    assert got['escape'] == pytest.approx(1 / 120)
+
+
+def test_quantile_permutation_rejects_wrong_shape():
+    with pytest.raises(ValueError, match='quantile_permutation'):
+        quantile_permutation(np.zeros((2, 3, 4)))

@@ -284,6 +284,11 @@ def parse_args(argv=None):
     # 可从概率权重热启动）：median 走 P0 的 alpha(h) 振荡锚定，q10/q90 共同平移保持宽度。
     parser.add_argument('--probabilistic_oscillation', type=str2bool, default=None,
                         help='概率区间融合振荡统计保真（需 --probabilistic True；共同平移不压缩区间宽度）')
+    # 概率分段保真损失（CLI-only，默认 None=原 pinball 口径逐位等价；无学习权重，
+    # 键集与概率变体一致）：长程 H17–32 去 q50 pinball，改在中位数上加 P0-A 长程
+    # 剖面的谱/FC/差分/相关保真项（固定系数取自 json loss 节）。
+    parser.add_argument('--probabilistic_fidelity', type=str2bool, default=None,
+                        help='概率长程分段保真损失（需 --probabilistic True，且禁与振荡融合/long_phase_primary 组合）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     if args.selection_protocol not in ('original', 'staged'):
@@ -309,6 +314,12 @@ def main(args):
         args.unfreeze_last_layers = args.tfm_layers
     if args.cpm_horizon != 32 or args.context_min != 64 or args.context_max != 64 or args.random_context:
         raise ValueError('V2使用固定K64 / H32')
+    if args.probabilistic_fidelity:
+        if not args.probabilistic:
+            raise ValueError('--probabilistic_fidelity 需要 --probabilistic True 组合')
+        if args.probabilistic_oscillation or args.long_phase_primary:
+            raise ValueError('--probabilistic_fidelity 禁止与 probabilistic_oscillation/'
+                             'long_phase_primary 组合（避免混淆振荡来源）')
     torch.set_num_threads(args.num_threads)
     torch.multiprocessing.set_sharing_strategy('file_system')
     set_seed(args.seed)
@@ -354,7 +365,12 @@ def main(args):
         model.cpm_head.teacher_forcing_prob = float(
             args.teacher_forcing_prob if args.teacher_forcing_prob is not None else 0.5)
     if args.probabilistic:
-        criterion = QuantileLoss().to(device)
+        criterion = QuantileLoss(
+            segmented_fidelity=bool(args.probabilistic_fidelity),
+            **{k: getattr(args, k) for k in (
+                'lambda_freq', 'lambda_fc', 'lambda_delta', 'lambda_corr',
+                'lambda_local_corr', 'huber_delta', 'local_corr_window',
+                'local_corr_stride')}).to(device)
     else:
         criterion = ForecastFidelityLoss(
             **{k:getattr(args,k) for k in load_model_config()['loss']},

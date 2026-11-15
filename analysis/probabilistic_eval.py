@@ -52,6 +52,33 @@ def interval_metrics(pred_q, target, mask, levels=LEVELS):
     return arrays
 
 
+def quantile_permutation(unsorted):
+    """排序前分位通道 [N,F,H,Q] → 众数置换、逸出占比与真中位数通道。
+
+    forward 末尾的 sort 让 head 各索引的分位角色可被训练置换（实测纯概率臂
+    排序中位数 100% 来自 head 索引2），故逸出度量不能用固定索引：以
+    ``argsort(unsorted,-1)`` 的众数置换定位真中位数通道，escape=1−众数占比。
+    """
+    a = np.asarray(unsorted)
+    if a.ndim != 4 or a.shape[-1] < 2:
+        raise ValueError(f'quantile_permutation 期望 [N,F,H,Q>=2]，收到 {a.shape}')
+    q = a.shape[-1]
+    order = np.argsort(a, axis=-1, kind='stable')
+    codes = np.zeros(order.shape[:-1], dtype=np.int64)
+    for i in range(q):
+        codes = codes * q + order[..., i]
+    counts = np.bincount(codes.ravel(), minlength=q ** q)
+    code = int(counts.argmax())
+    perm = []
+    for _ in range(q):
+        perm.append(code % q)
+        code //= q
+    perm = perm[::-1]
+    total = int(codes.size)
+    return dict(modal_permutation=perm, escape=1.0 - float(counts.max()) / total,
+                median_channel=int(perm[q // 2]), n_elements=total)
+
+
 def evaluate_probabilistic(ckpt_path, out_dir, splits=('test',), seed=2024, device=None):
     from analysis import next_point_eval as npe
     from main import split_hash
