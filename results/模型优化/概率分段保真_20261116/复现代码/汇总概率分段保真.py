@@ -1,10 +1,15 @@
 # coding=utf-8
-"""汇总概率分段保真损失小规模试点：三臂同划分对照 + 双口径 + 逸出占比 + 四门槛判定。
+"""汇总概率分段保真损失试点/全量验证：三臂同划分对照 + 双口径 + 逸出占比 + 四门槛判定。
 
-三臂均为 10% 子集、P1-B 划分、batch32、150轮、seed2024、staged 选模 EMA best：
+`--profile subset`（默认）三臂均为 10% 子集、P1-B 划分、batch32、150轮、seed2024：
   P0对照   = 长程P1半自回归_20261114/对照_{HC,MDD}   点预测，long_phase_primary=True
   纯概率   = 长程概率预测_20261114/概率_{HC,MDD}     probabilistic=True，原 pinball 口径
   概率保真 = 本目录/概率保真_{HC,MDD}                纯概率 + --probabilistic_fidelity True
+
+`--profile full` 为全量验证，对照取登记正式权重（纯概率与全量臂 sha 一致）：
+  P0对照   = checkpoints/长程P0正式模型_20261114/neurotwin_{pretrain,finetune}
+  纯概率   = checkpoints/概率预测正式模型_20261115/neurotwin_{pretrain,finetune}
+  概率保真 = 概率分段保真_全量_20261116/概率保真_{HC,MDD}（官方全量划分、batch64、150轮）
 
 治本口径：长程 H17–32 去掉拉平中位数的 q50 pinball，改在中位数上加 P0-A 长程剖面的
 谱/FC/差分/相关保真项（固定系数、无学习权重）；H1–16 三分位与端点全 H32 pinball 保持。
@@ -17,6 +22,8 @@
 
 用法（仓库根目录，训练完成后）：
     python results/模型优化/概率分段保真_20261116/复现代码/汇总概率分段保真.py --device cuda:1
+    python results/模型优化/概率分段保真_20261116/复现代码/汇总概率分段保真.py \
+        --profile full --device cuda:1
 """
 import argparse
 import csv
@@ -34,12 +41,33 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 
 EXP = Path(__file__).resolve().parents[1]
+FULL_EXP = ROOT / 'results/模型优化/概率分段保真_全量_20261116'
 NOMINAL = 0.8
-ARMS = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
-        ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率'),
-        ('概率保真', EXP, '概率保真')]
 NEW_ARM = '概率保真'
+ARMS = ['P0对照', '纯概率', NEW_ARM]
 COHORTS = [('HC', 'base_best.pt'), ('MDD', 'finetuned_best.pt')]
+PROFILE = 'subset'
+
+
+def arm_checkpoints(profile, exp_root):
+    """{臂: {队列: 权重路径}}。subset=三臂子集对照；full=官方全量权重对照。
+
+    全量对照直接取登记权重（与全量臂 sha 一致）：P0=长程P0正式模型_20261114、
+    纯概率=概率预测正式模型_20261115，故与既有全量结论同口径可比。
+    """
+    if profile == 'full':
+        refs = {'P0对照': ROOT / 'checkpoints/长程P0正式模型_20261114',
+                '纯概率': ROOT / 'checkpoints/概率预测正式模型_20261115'}
+        ck = {name: {'HC': root / 'neurotwin_pretrain/base_best.pt',
+                     'MDD': root / 'neurotwin_finetune/finetuned_best.pt'}
+              for name, root in refs.items()}
+    else:
+        refs = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
+                ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率')]
+        ck = {name: {c: root / f'{prefix}_{c}' / best for c, best in COHORTS}
+              for name, root, prefix in refs}
+    ck[NEW_ARM] = {c: exp_root / f'{NEW_ARM}_{c}' / best for c, best in COHORTS}
+    return ck
 INTERVAL_KEYS = ['coverage', 'width', 'pinball', 'median_mae', 'median_spatial_pcc']
 STAGE_KEYS = ['mae', 'temporal_pcc', 'std_ratio', 'psd_shape_pcc', 'fc_pcc', 'fc_mse', 'freq_l1']
 STAGES = ['H1_8', 'H9_16', 'H17_32', 'H1_32']
@@ -223,7 +251,7 @@ def write_tables(root, data):
     with path.open('w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow(['臂', '队列', '点口径', '预测范围'] + INTERVAL_KEYS + ['width_ratio_h1'])
-        for arm, _, _ in ARMS:
+        for arm in ARMS:
             for cohort, _ in COHORTS:
                 payload = data[arm][cohort]
                 views = [(SORTED, 'interval_metrics')] if arm == 'P0对照' else \
@@ -243,7 +271,7 @@ def write_tables(root, data):
     with path.open('w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow(['臂', '队列', '点口径', '预测范围'] + STAGE_KEYS)
-        for arm, _, _ in ARMS:
+        for arm in ARMS:
             for cohort, _ in COHORTS:
                 payload = data[arm][cohort]
                 views = [SORTED] if arm == 'P0对照' else [SORTED, TRUE_MEDIAN]
@@ -257,7 +285,7 @@ def write_tables(root, data):
     with path.open('w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow(['臂', '队列', '众数置换', '真中位数通道', '逸出占比', '元素数'])
-        for arm, _, _ in ARMS:
+        for arm in ARMS:
             for cohort, _ in COHORTS:
                 perm = data[arm][cohort].get('quantile_permutation')
                 if perm:
@@ -289,7 +317,7 @@ def write_figure(root, data, scale):
     fig, axes = plt.subplots(4, 2, figsize=(13, 17))
     for col, (cohort, _) in enumerate(COHORTS):
         ax = axes[0][col]
-        for arm, _, _ in ARMS:
+        for arm in ARMS:
             block = data[arm][cohort].get('interval_metrics')
             if block:
                 ax.plot(hs, [_mean(block, 'coverage', l) for l in labels], 'o-', ms=3,
@@ -300,7 +328,7 @@ def write_figure(root, data, scale):
         ax.grid(alpha=0.3); ax.legend(fontsize=8)
 
         ax = axes[1][col]
-        for arm, _, _ in ARMS:
+        for arm in ARMS:
             block = data[arm][cohort].get('interval_metrics')
             if block:
                 ax.plot(hs, [_mean(block, 'width', l) for l in labels], 'o-', ms=3,
@@ -312,7 +340,7 @@ def write_figure(root, data, scale):
         names = ['幅值比 std_ratio', 'PSD形状 PCC', 'FC模式 PCC']
         ax = axes[2][col]
         width = 0.25
-        for i, (arm, _, _) in enumerate(ARMS):
+        for i, arm in enumerate(ARMS):
             block = data[arm][cohort]['trajectory_metrics']
             ax.bar(np.arange(len(metrics)) + (i - 1) * width,
                    [_mean(block, m, 'H17_32') for m in metrics], width,
@@ -369,7 +397,7 @@ def write_diagnostic_section(root, lines):
               'head 通道为**排序前**的各分位角色通道。脚本见 `复现代码/诊断_逸出与振荡.py`，'
               '明细见 `表格/逸出与振荡诊断.csv`。', '']
     rows = []
-    for arm, _, _ in ARMS:
+    for arm in ARMS:
         for cohort, _ in COHORTS:
             osc, point = pick(arm, cohort, '振荡'), pick(arm, cohort, '点输出sorted')
             if not osc:
@@ -413,19 +441,23 @@ def write_summary(root, data, scale):
              '  倍数取 P0-A `SEGMENT_PROFILES` 长程档、基值取 json loss 节 λ，**固定不自适应、无学习参数**'
              '（保旧概率 training_state 续训兼容）；边界门控复刻 P0（complete/valid/corr 方差）。',
              '- 不改 forward 混合逻辑：振荡来源与纯概率臂一致，唯一差异是损失口径，构成干净消融。',
-             '- 三臂同数据/划分/batch/轮数/seed（10% 子集、P1-B 划分、batch32、150轮、seed2024、staged 选模 EMA best）；'
-             'P0对照与纯概率臂复用既有同划分权重，未重训。',
+             '- 三臂同数据/划分/batch/轮数/seed（' + (
+                 '10% 子集、P1-B 划分、batch32、150轮、seed2024' if PROFILE == 'subset' else
+                 '全量 AAL116、官方全量划分、batch64/eval128、150轮、8样本/被试、seed2024/sampling20261009')
+             + '、staged 选模 EMA best）；P0对照与纯概率臂' + (
+                 '复用既有同划分权重' if PROFILE == 'subset' else
+                 '取登记正式权重（纯概率与全量臂 sha 一致）') + '，未重训。',
              '- 双口径：`sorted`=排序后 median（与历史臂可比）；`真中位数通道`=排序前 head 中由众数置换定位的 '
              'q50 角色通道（未被逸出元素污染）。逸出占比 = 1 − `argsort(unsorted,-1)` 众数置换占比。', '',
              '## 权重与选模轮次', '']
     _table(lines, ['臂', '队列', 'best轮次(1-based)', 'SHA256前12位'],
            [[arm, cohort, str(data[arm][cohort]['checkpoint'].get('epoch_1based')),
              str(data[arm][cohort]['checkpoint'].get('sha256', ''))[:12]]
-            for arm, _, _ in ARMS for cohort, _ in COHORTS])
+            for arm in ARMS for cohort, _ in COHORTS])
 
     lines += ['', '## 区间校准（测试集，被试等权，sorted 口径）', '']
     rows = []
-    for arm, _, _ in ARMS:
+    for arm in ARMS:
         for cohort, _ in COHORTS:
             block = data[arm][cohort].get('interval_metrics')
             if not block:
@@ -442,7 +474,7 @@ def write_summary(root, data, scale):
 
     lines += ['', '## 长程统计保真（H17–32，双口径）', '']
     rows = []
-    for arm, _, _ in ARMS:
+    for arm in ARMS:
         for cohort, _ in COHORTS:
             for view in ([SORTED] if arm == 'P0对照' else [SORTED, TRUE_MEDIAN]):
                 block = _block(data[arm][cohort], view)
@@ -456,11 +488,11 @@ def write_summary(root, data, scale):
     _table(lines, ['臂', '队列', 'MAE', 'TemporalPCC', 'std_ratio', 'PSD形状PCC'],
            [[arm, cohort] + [f'{_mean(data[arm][cohort]["trajectory_metrics"],m,"H1_8"):.3f}'
                              for m in ['mae', 'temporal_pcc', 'std_ratio', 'psd_shape_pcc']]
-            for arm, _, _ in ARMS for cohort, _ in COHORTS])
+            for arm in ARMS for cohort, _ in COHORTS])
 
     lines += ['', '## 逸出与分位置换（概率臂）', '']
     rows = []
-    for arm, _, _ in ARMS:
+    for arm in ARMS:
         for cohort, _ in COHORTS:
             perm = data[arm][cohort].get('quantile_permutation')
             if perm:
@@ -543,20 +575,28 @@ def write_summary(root, data, scale):
 
 
 def main():
+    global PROFILE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--exp_root', default=str(EXP))
+    parser.add_argument('--profile', choices=['subset', 'full'], default='subset',
+                        help='subset=10%%子集三臂对照；full=官方全量权重对照')
+    parser.add_argument('--exp_root', default='',
+                        help='新臂实验目录（默认按 profile 取子集/全量目录）')
     parser.add_argument('--device', default='cuda:1')
     parser.add_argument('--skip_eval', action='store_true', help='复用已有评价 JSON，不重跑推理')
-    parser.add_argument('--scale', default='10% 子集从头试点')
+    parser.add_argument('--scale', default='',
+                        help='图/总结标题用的规模描述（默认按 profile 生成）')
     args = parser.parse_args()
-    root = Path(args.exp_root)
+    PROFILE = args.profile
+    root = Path(args.exp_root) if args.exp_root else (EXP if PROFILE == 'subset' else FULL_EXP)
+    scale = args.scale or ('10% 子集从头试点' if PROFILE == 'subset' else '全量从头验证')
+    ckpts = arm_checkpoints(PROFILE, root)
     for sub in ('表格', '图片', '说明', '评价'):
         (root / sub).mkdir(parents=True, exist_ok=True)
     data = {}
-    for arm, arm_root, prefix in ARMS:
+    for arm in ARMS:
         data[arm] = {}
-        for cohort, best in COHORTS:
-            ckpt = arm_root / f'{prefix}_{cohort}' / best
+        for cohort, _ in COHORTS:
+            ckpt = ckpts[arm][cohort]
             out_dir = root / '评价' / f'{arm}_{cohort}'
             json_path = out_dir / '指标_测试集.json'
             if args.skip_eval and json_path.is_file():
@@ -568,8 +608,8 @@ def main():
             print(f'=== 评价 {arm}_{cohort}: {ckpt}', flush=True)
             data[arm][cohort] = evaluate_arm(ckpt, out_dir, args.device)
     write_tables(root, data)
-    write_figure(root, data, args.scale)
-    write_summary(root, data, args.scale)
+    write_figure(root, data, scale)
+    write_summary(root, data, scale)
 
 
 if __name__ == '__main__':

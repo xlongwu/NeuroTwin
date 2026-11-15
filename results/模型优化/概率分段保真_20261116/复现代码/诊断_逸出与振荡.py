@@ -11,6 +11,7 @@
 
 用法（仓库根目录，三臂训练完成后）：
     python results/模型优化/概率分段保真_20261116/复现代码/诊断_逸出与振荡.py --device cuda:1
+    python results/模型优化/概率分段保真_20261116/复现代码/诊断_逸出与振荡.py --profile full --device cuda:1
 """
 import argparse
 import csv
@@ -23,12 +24,28 @@ import torch
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 EXP = Path(__file__).resolve().parents[1]
-
-ARMS = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
-        ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率'),
-        ('概率保真', EXP, '概率保真')]
+FULL_EXP = ROOT / 'results/模型优化/概率分段保真_全量_20261116'
+NEW_ARM = '概率保真'
+ARMS = ['P0对照', '纯概率', NEW_ARM]
 COHORTS = [('HC', 'base_best.pt'), ('MDD', 'finetuned_best.pt')]
 KEYS = ('std_ratio', 'psd_shape_pcc', 'fc_pcc', 'mae', 'temporal_pcc')
+
+
+def arm_checkpoints(profile, exp_root):
+    """{臂: {队列: 权重路径}}；与汇总脚本同一对照口径。"""
+    if profile == 'full':
+        refs = {'P0对照': ROOT / 'checkpoints/长程P0正式模型_20261114',
+                '纯概率': ROOT / 'checkpoints/概率预测正式模型_20261115'}
+        ck = {name: {'HC': root / 'neurotwin_pretrain/base_best.pt',
+                     'MDD': root / 'neurotwin_finetune/finetuned_best.pt'}
+              for name, root in refs.items()}
+    else:
+        refs = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
+                ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率')]
+        ck = {name: {c: root / f'{prefix}_{c}' / best for c, best in COHORTS}
+              for name, root, prefix in refs}
+    ck[NEW_ARM] = {c: exp_root / f'{NEW_ARM}_{c}' / best for c, best in COHORTS}
+    return ck
 
 
 def main():
@@ -41,6 +58,9 @@ def main():
     from utils.common import set_seed
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile', choices=['subset', 'full'], default='subset',
+                        help='subset=10%%子集三臂对照；full=官方全量权重对照')
+    parser.add_argument('--exp_root', default='', help='新臂实验目录（默认按 profile 取）')
     parser.add_argument('--device', default='cuda:1')
     parser.add_argument('--stage', default='H17_32', choices=list(H32_STAGE_LABELS))
     ns = parser.parse_args()
@@ -48,12 +68,14 @@ def main():
     lo, hi = (17, 32) if ns.stage == 'H17_32' else (1, 8)
     device = torch.device(ns.device)
     torch.set_num_threads(4)
-    (EXP / '表格').mkdir(parents=True, exist_ok=True)
+    root = Path(ns.exp_root) if ns.exp_root else (EXP if ns.profile == 'subset' else FULL_EXP)
+    ckpts = arm_checkpoints(ns.profile, root)
+    (root / '表格').mkdir(parents=True, exist_ok=True)
     rows = []
     q = len(QUANTILES)
-    for arm, arm_root, prefix in ARMS:
-        for cohort, best in COHORTS:
-            ckpt = arm_root / f'{prefix}_{cohort}' / best
+    for arm in ARMS:
+        for cohort, _ in COHORTS:
+            ckpt = ckpts[arm][cohort]
             if not ckpt.is_file():
                 raise SystemExit(f'缺少权重 {ckpt}（请先完成训练）')
             set_seed(2024)
@@ -104,7 +126,7 @@ def main():
             extra = (f' | 置换={perm["modal_permutation"]} 真中位数通道={perm["median_channel"]} '
                      f'逸出={perm["escape"]:.4f}') if perm else ''
             print(f'[{arm}/{cohort}] {msg} | gate={gate:.4f}{extra}', flush=True)
-    path = EXP / '表格' / '逸出与振荡诊断.csv'
+    path = root / '表格' / '逸出与振荡诊断.csv'
     with path.open('w', encoding='utf-8-sig', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader(); w.writerows(rows)
