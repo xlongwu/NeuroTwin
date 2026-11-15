@@ -10,6 +10,8 @@
 
 用法（仓库根目录）：
     python -m analysis.probabilistic_eval --ckpt <概率权重.pt> --out_dir <dir> --splits test --device cuda:1
+    python -m analysis.probabilistic_eval --config configs/neurotwin_probabilistic.json \
+        --mode finetune --out_dir <dir> --splits test --device cuda:1
 """
 import argparse
 import csv
@@ -102,13 +104,16 @@ def evaluate_probabilistic(ckpt_path, out_dir, splits=('test',), seed=2024, devi
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ckpt', default='')
+    parser.add_argument('--config', default='',
+                        help='正式配置json（默认 configs/neurotwin.json；概率正式模型用 '
+                             'configs/neurotwin_probabilistic.json）')
     parser.add_argument('--mode', choices=['pretrain', 'finetune'], default='finetune')
     parser.add_argument('--out_dir', required=True)
     parser.add_argument('--splits', default='test')
     parser.add_argument('--device', default='')
     parser.add_argument('--seed', type=int, default=2024)
     ns = parser.parse_args()
-    checkpoint = ns.ckpt or str(ROOT / load_model_config()['weights'][ns.mode]['path'])
+    checkpoint = ns.ckpt or str(ROOT / load_model_config(ns.config or None)['weights'][ns.mode]['path'])
     result = evaluate_probabilistic(checkpoint, ns.out_dir, tuple(ns.splits.split(',')),
                                     ns.seed, ns.device)
     print(json.dumps({s: {m: b.get('H32', {}) for m, b in r.items()} for s, r in result.items()},

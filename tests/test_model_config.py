@@ -1,4 +1,4 @@
-"""唯一V2配置、实际权重身份及HC→MDD迁移。"""
+"""正式配置（P0点预测/概率不确定性）、实际权重身份及HC→MDD迁移。"""
 from types import SimpleNamespace
 
 import pytest
@@ -10,9 +10,14 @@ from models.phase_forecast import LocalGlobalPhaseForecast
 from train import optim
 
 
-def test_only_v2_configuration_and_training_recipe_are_active():
+def test_official_configs_and_p0_training_recipe_are_active():
     cfg = load_model_config()
-    assert [p.name for p in MODEL_CONFIG.parent.glob('*.json')] == ['neurotwin.json']
+    # 默认配置仍是 P0 点预测；概率不确定性模型是并存的第二份正式配置。
+    assert MODEL_CONFIG.name == 'neurotwin.json'
+    assert sorted(p.name for p in MODEL_CONFIG.parent.glob('*.json')) == [
+        'neurotwin.json', 'neurotwin_probabilistic.json']
+    assert 'probabilistic' not in cfg['architecture']
+    assert cfg['architecture']['long_phase_primary'] is True
     assert cfg['architecture']['context_min'] == cfg['architecture']['context_max'] == 64
     assert cfg['architecture']['cpm_horizon'] == 32
     assert not {'multiscale_phase', 'active_dynamic_init', 'local_global_phase', 'future_temporal'} & cfg['architecture'].keys()

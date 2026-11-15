@@ -1,5 +1,5 @@
 # coding=utf-8
-"""唯一V2配置的权重身份核对与严格模型加载。"""
+"""正式配置（P0点预测 / 概率不确定性）的权重身份核对与严格模型加载。"""
 import argparse
 import hashlib
 import inspect
@@ -18,9 +18,17 @@ MODEL_ALIASES = dict(features='num_rois',patch_len='tfm_patch_len',dim='tfm_dim'
                      use_revin='norm')
 
 
-def load_model_config() -> dict:
-    with open(MODEL_CONFIG,encoding='utf-8') as f:
+def load_model_config(path=None) -> dict:
+    with open(path or MODEL_CONFIG,encoding='utf-8') as f:
         return json.load(f)
+
+
+def config_for_mode(cfg: dict, mode: str) -> dict:
+    """展开 training_by_mode：同一配置下各角色的有效训练配方可以不同
+    （概率臂 HC 从头训练全层可训练，MDD 微调冻结主干后解冻末2层）。"""
+    overrides=cfg.get('training_by_mode',{}).get(mode)
+    if not overrides:return cfg
+    return {**cfg,'training':{**cfg['training'],**overrides}}
 
 
 def config_value(cfg: dict, path):
@@ -47,6 +55,7 @@ def contract_fields(cfg):
 
 
 def verify_checkpoint_contract(args,cfg) -> None:
+    cfg=config_for_mode(cfg,args.mode)
     mismatches=[]
     for path,key in contract_fields(cfg):
         expected=config_value(cfg,path)
@@ -93,8 +102,8 @@ def load_model_checkpoint(path,device='cpu'):
     return model.eval(),args,bundle
 
 
-def build_model(device='cpu',verify_hash=True,mode='finetune',checkpoint_path=None):
-    cfg=load_model_config()
+def build_model(device='cpu',verify_hash=True,mode='finetune',checkpoint_path=None,config_path=None):
+    cfg=load_model_config(config_path)
     weight=cfg['weights'][mode]
     path=Path(checkpoint_path) if checkpoint_path is not None else ROOT/weight['path']
     if verify_hash:verify_checkpoint_hash(path,weight['sha256'])
@@ -108,8 +117,11 @@ def main():
     parser.add_argument('--mode',choices=['pretrain','finetune'],default='finetune')
     parser.add_argument('--device',default='cpu')
     parser.add_argument('--ckpt',default='',help='显式指定已移动的权重，仍按所选配置核对SHA256和结构')
+    parser.add_argument('--config',default='',help='正式配置json（默认 configs/neurotwin.json 点预测P0；'
+                        '长程不确定性模型用 configs/neurotwin_probabilistic.json）')
     args=parser.parse_args()
-    model,cfg=build_model(args.device,mode=args.mode,checkpoint_path=args.ckpt or None)
+    model,cfg=build_model(args.device,mode=args.mode,checkpoint_path=args.ckpt or None,
+                          config_path=args.config or None)
     label=cfg['_meta']['display_name']
     print(f'[{label}] {args.mode}: {args.ckpt or cfg["weights"][args.mode]["path"]}')
     print(f'[{label}] strict load + SHA256 通过；参数量={sum(p.numel() for p in model.parameters())}；H={model.cpm_horizon}')
