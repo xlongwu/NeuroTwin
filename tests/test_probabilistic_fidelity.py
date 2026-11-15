@@ -5,7 +5,8 @@ import pytest
 import torch
 
 import main as main_mod
-from analysis.probabilistic_eval import quantile_permutation
+from analysis.probabilistic_eval import (decode_permutation, permutation_counts,
+                                         quantile_permutation, summarize_permutation_counts)
 from main import _resume_argument_mismatches, parse_args
 from model import load_model_config
 from models.tfm import QUANTILES, NeuroTwinTFM
@@ -353,3 +354,21 @@ def test_quantile_permutation_escape_fraction():
 def test_quantile_permutation_rejects_wrong_shape():
     with pytest.raises(ValueError, match='quantile_permutation'):
         quantile_permutation(np.zeros((2, 3, 4)))
+
+
+def test_permutation_counts_accumulate_across_batches():
+    """诊断脚本按批累加计数，结果须与一次性整表计算一致。"""
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=(6, 4, 5, 3)).astype(np.float32)
+    whole = quantile_permutation(a)
+    counts = np.zeros(3 ** 3, dtype=np.int64)
+    for chunk in np.split(a, 3):
+        counts += permutation_counts(chunk)
+    assert counts.sum() == whole['n_elements']
+    assert summarize_permutation_counts(counts, 3) == whole
+
+
+def test_decode_permutation_roundtrip():
+    for code, expected in [(5, [0, 1, 2]), (7, [0, 2, 1]), (11, [1, 0, 2]),
+                           (15, [1, 2, 0]), (19, [2, 0, 1]), (21, [2, 1, 0])]:
+        assert decode_permutation(code, 3) == expected

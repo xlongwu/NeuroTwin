@@ -52,6 +52,28 @@ def interval_metrics(pred_q, target, mask, levels=LEVELS):
     return arrays
 
 
+def permutation_counts(unsorted):
+    """排序前分位通道 [N,F,H,Q] → 各置换的元素计数（长度 Q**Q，可跨批累加）。"""
+    a = np.asarray(unsorted)
+    if a.ndim != 4 or a.shape[-1] < 2:
+        raise ValueError(f'permutation_counts 期望 [N,F,H,Q>=2]，收到 {a.shape}')
+    q = a.shape[-1]
+    order = np.argsort(a, axis=-1, kind='stable')
+    codes = np.zeros(order.shape[:-1], dtype=np.int64)
+    for i in range(q):
+        codes = codes * q + order[..., i]
+    return np.bincount(codes.ravel(), minlength=q ** q)
+
+
+def decode_permutation(code, q):
+    """置换编码 → argsort 置换列表（perm[rank]=head 通道索引）。"""
+    perm = []
+    for _ in range(q):
+        perm.append(int(code % q))
+        code //= q
+    return perm[::-1]
+
+
 def quantile_permutation(unsorted):
     """排序前分位通道 [N,F,H,Q] → 众数置换、逸出占比与真中位数通道。
 
@@ -62,19 +84,15 @@ def quantile_permutation(unsorted):
     a = np.asarray(unsorted)
     if a.ndim != 4 or a.shape[-1] < 2:
         raise ValueError(f'quantile_permutation 期望 [N,F,H,Q>=2]，收到 {a.shape}')
-    q = a.shape[-1]
-    order = np.argsort(a, axis=-1, kind='stable')
-    codes = np.zeros(order.shape[:-1], dtype=np.int64)
-    for i in range(q):
-        codes = codes * q + order[..., i]
-    counts = np.bincount(codes.ravel(), minlength=q ** q)
+    return summarize_permutation_counts(permutation_counts(a), a.shape[-1])
+
+
+def summarize_permutation_counts(counts, q):
+    """由（可跨批累加的）置换计数给出众数置换、逸出占比与真中位数通道。"""
+    counts = np.asarray(counts)
     code = int(counts.argmax())
-    perm = []
-    for _ in range(q):
-        perm.append(code % q)
-        code //= q
-    perm = perm[::-1]
-    total = int(codes.size)
+    perm = decode_permutation(code, q)
+    total = int(counts.sum())
     return dict(modal_permutation=perm, escape=1.0 - float(counts.max()) / total,
                 median_channel=int(perm[q // 2]), n_elements=total)
 
