@@ -280,6 +280,10 @@ def parse_args(argv=None):
     # 键集与正式模型一致；out_proj 形状变化无法热启动正式权重，须从头训练）
     parser.add_argument('--probabilistic', type=str2bool, default=None,
                         help='启用分位数回归概率预测（输出 [B,F,H,Q]，QuantileLoss）')
+    # 概率+振荡融合（CLI-only，默认 None=关闭；无新增参数，键集与概率变体一致，
+    # 可从概率权重热启动）：median 走 P0 的 alpha(h) 振荡锚定，q10/q90 共同平移保持宽度。
+    parser.add_argument('--probabilistic_oscillation', type=str2bool, default=None,
+                        help='概率区间融合振荡统计保真（需 --probabilistic True；共同平移不压缩区间宽度）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     if args.selection_protocol not in ('original', 'staged'):

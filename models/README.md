@@ -23,6 +23,8 @@ P1-B 半自回归分段解码为研究变体（`docs/方案计划/长程预测�
 
 概率预测分位数回归于 2026-11-15 转正为**官方长程不确定性模型**（与 P0 并存，不替换 P0）：`--probabilistic True` 把 `cpm_head.out_proj` 改为 `[3,256]` 输出三分位数，损失换为 QuantileLoss（pinball，无学习权重），正式配置 `configs/neurotwin_probabilistic.json`、权重 `checkpoints/概率预测正式模型_20261115`。该臂 `long_phase_primary=false`：振荡与门控只作为**共同平移**广播到所有分位数（`pred_q + gate*osc`），保持区间宽度随时距增宽；若沿用 P0 的 alpha(h) 混合，分位数 spread 会被乘以 alpha 而压缩长程区间（长程覆盖假阴性的根因），故概率臂不启用主路径混合。`out_proj` 形状变化无法热启动 P0，须从头训练；与 `--semi_autoregressive` 不支持组合。概率配置的 `training_by_mode.pretrain` 记录 HC 从头训练的有效配方（`freeze_backbone_epochs=0`、`unfreeze_last_layers=4`），加载时按角色参与契约核对。
 
+概率区间融合振荡统计保真为**研究变体**（2026-11-15 起，CLI 门控、默认关闭、尚未转正）：`--probabilistic_oscillation True`（需 `--probabilistic True`）把振荡作为**共同平移**加到所有分位数——`pred_q + (1-alpha(h))*(osc - median) + gate*osc`，alpha(h) 与 P0 主路径同一公式，median 取**排序后的中位数**并 detach。因此 median 与 P0 的 alpha 混合逐点一致（获得 FFT 振荡锚定），而 q10/q90 同步平移使**区间宽度不被压缩**（长程宽度实测为 alpha 压缩变体的约 4.1×）。无新增参数、键集与概率变体一致，可从概率权重热启动；关闭时与纯概率变体逐位一致。锚定参考不能直接用 head 索引1：forward 的 sort 允许各索引的分位角色被训练置换（实测正式概率权重 100% 元素的排序中位数来自 head 索引2）。
+
 `forecast_horizon(history, condition)` 接收 `[B,64,116]`，返回 `[B,32,116]`。`predict_next_state` 截取同一H32前向的H1，用于观测刷新预测。
 
 V2始终创建多尺度编码、局部—全局相位模块、动态查询/记忆及未来时距卷积；没有可选的旧预测路径。P0 长程主路径（`long_phase_primary=true`）以无参 alpha(h) 混合 CPM 预测与 FFT 锚定振荡（长程以振荡为主），在同一RevIN空间相加后统一反归一化。所有模块只读取可见历史、字段条件和已知时距，不输入真实未来。

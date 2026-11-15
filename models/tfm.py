@@ -333,7 +333,8 @@ class NeuroTwinTFM(nn.Module):
                  patch_encoder: Optional[str] = None,
                  long_phase_primary: Optional[bool] = None,
                  semi_autoregressive: Optional[bool] = None,
-                 probabilistic: Optional[bool] = None):
+                 probabilistic: Optional[bool] = None,
+                 probabilistic_oscillation: Optional[bool] = None):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -388,6 +389,10 @@ class NeuroTwinTFM(nn.Module):
             num_quantiles=len(QUANTILES) if probabilistic else None)
         self.probabilistic = bool(probabilistic)
         self.quantiles = QUANTILES if probabilistic else None
+        # 概率+振荡融合：纯属性（非参数/缓冲），不进 state_dict，旧权重反射重建缺省 None→False。
+        self.probabilistic_oscillation = bool(probabilistic_oscillation)
+        if self.probabilistic_oscillation and not self.probabilistic:
+            raise ValueError('probabilistic_oscillation 需要 probabilistic=True 组合')
         self.multiscale_encoder = MultiScaleTemporalEncoder(multiscale_channels, dim)
         self.phase_forecast = LocalGlobalPhaseForecast(context_max, cpm_horizon, dim, phase_modes, tr_seconds)
 
@@ -419,6 +424,12 @@ class NeuroTwinTFM(nn.Module):
             tokens = block(tokens, graph['A_eff'])
         return self.final_norm(tokens), graph
 
+    def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
+        """P0-B 无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
+        h_norm = torch.arange(1, self.cpm_horizon + 1, device=reference.device,
+                              dtype=reference.dtype) / self.cpm_horizon
+        return 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)
+
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,
                 return_tokens: bool = False,
@@ -440,19 +451,23 @@ class NeuroTwinTFM(nn.Module):
             # 概率变体：振荡/门控广播到所有分位数（共同平移，保持区间宽度）。
             osc = oscillation.unsqueeze(-1)
             g = gate.unsqueeze(-1)
-            if self.long_phase_primary:
-                h_norm = torch.arange(1, self.cpm_horizon + 1, device=prediction.device,
-                                      dtype=prediction.dtype) / self.cpm_horizon
-                alpha = (1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)).view(1, 1, -1, 1)
+            if self.probabilistic_oscillation:
+                # 融合：median 走 P0 的 alpha(h) 振荡锚定，q10/q90 加同一平移量，
+                # 故宽度不被 alpha 压缩。锚定参考必须取排序后的中位数——forward 末尾
+                # 的 sort 使 head 各索引的分位角色可被训练置换，索引1未必是 q50。
+                # detach 避免两侧分位数的 pinball 梯度耦合进中位数。
+                alpha = self._horizon_alpha(prediction).view(1, 1, -1, 1)
+                median = prediction.median(dim=-1, keepdim=True).values.detach()
+                prediction = prediction + (1 - alpha) * (osc - median) + g * osc
+            elif self.long_phase_primary:
+                alpha = self._horizon_alpha(prediction).view(1, 1, -1, 1)
                 prediction = alpha * prediction + (1 - alpha) * osc + g * osc
             else:
                 prediction = prediction + g * osc
         elif self.long_phase_primary:
             # P0-B：时距依赖的无参混合 alpha(h)，长程以 FFT 锚定振荡为主、
-            # CPM 为辅（方案 §P0-B）；H1≈0.98 / H8≈0.854 / H32≈0.202。
-            h_norm = torch.arange(1, self.cpm_horizon + 1, device=prediction.device,
-                                  dtype=prediction.dtype) / self.cpm_horizon
-            alpha = 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)
+            # CPM 为辅（方案 §P0-B）。
+            alpha = self._horizon_alpha(prediction)
             prediction = alpha * prediction + (1 - alpha) * oscillation + gate * oscillation
         else:
             prediction = prediction + gate * oscillation

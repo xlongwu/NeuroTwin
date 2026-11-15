@@ -121,3 +121,80 @@ def test_resume_compatible_with_legacy_state():
     assert _resume_argument_mismatches(saved, current) == {}
     current['probabilistic'] = True
     assert 'probabilistic' in _resume_argument_mismatches(saved, current)
+
+
+def _fusion_variants(use_revin):
+    """同一权重下的三种振荡混合模式：纯概率 / alpha 压缩 / 共同平移融合。"""
+    common = dict(features=4, context_max=64, patch_len=8, dim=16, num_layers=1,
+                  num_heads=2, cpm_horizon=32, dropout=0.0, use_revin=use_revin,
+                  probabilistic=True)
+    torch.manual_seed(0)
+    fusion = NeuroTwinTFM(**common, probabilistic_oscillation=True).eval()
+    pure = NeuroTwinTFM(**common, long_phase_primary=False).eval()
+    compress = NeuroTwinTFM(**common, long_phase_primary=True).eval()
+    pure.load_state_dict(fusion.state_dict(), strict=True)
+    compress.load_state_dict(fusion.state_dict(), strict=True)
+    torch.manual_seed(1)
+    x = torch.randn(2, 4, 1, 64)
+    with torch.no_grad():
+        return (fusion(x)[0], pure(x)[0], compress(x)[0])
+
+
+def test_fusion_median_gets_p0_anchoring_and_width_is_not_compressed():
+    # 关闭 RevIN 时 forward 不排序，故按排序后的分位语义比较（评价口径）。
+    fusion, pure, compress = (p.sort(dim=-1).values for p in _fusion_variants(use_revin=False))
+    width = lambda p: p[..., 2] - p[..., 0]
+    # median 与 alpha 混合逐点一致（获得 P0 振荡锚定），宽度与纯概率一致（不被压缩）。
+    assert torch.allclose(fusion[..., 1], compress[..., 1], atol=1e-5)
+    assert torch.allclose(width(fusion), width(pure), atol=1e-5)
+    assert (width(fusion)[..., 16:] >= width(compress)[..., 16:]).all()
+    assert width(fusion)[..., 16:].mean() > width(compress)[..., 16:].mean()
+
+
+def test_fusion_with_revin_keeps_order_and_width():
+    fusion, pure, compress = _fusion_variants(use_revin=True)
+    width = lambda p: p[..., 2] - p[..., 0]
+    assert torch.isfinite(fusion).all()
+    assert (fusion[..., 0] <= fusion[..., 1]).all()
+    assert (fusion[..., 1] <= fusion[..., 2]).all()
+    assert torch.allclose(width(fusion), width(pure), atol=1e-4)
+    assert torch.allclose(fusion[..., 1], compress[..., 1], atol=1e-4)
+    assert width(fusion)[..., 16:].mean() > width(compress)[..., 16:].mean()
+
+
+def test_fusion_default_off_is_bit_identical_to_pure_probabilistic():
+    torch.manual_seed(0)
+    off = small_model(True).eval()
+    torch.manual_seed(0)
+    explicit = small_model(True, probabilistic_oscillation=False).eval()
+    x = torch.randn(2, 4, 1, 64)
+    with torch.no_grad():
+        a, _ = off(x); b, _ = explicit(x)
+    assert torch.equal(a, b)
+    assert off.probabilistic_oscillation is False
+
+
+def test_fusion_keyset_unchanged_allows_warm_start():
+    torch.manual_seed(0); plain = small_model(True)
+    torch.manual_seed(0); fusion = small_model(True, probabilistic_oscillation=True)
+    assert set(plain.state_dict()) == set(fusion.state_dict())
+    fusion.load_state_dict(plain.state_dict(), strict=True)
+
+
+def test_fusion_requires_probabilistic():
+    with pytest.raises(ValueError, match='probabilistic'):
+        small_model(False, probabilistic_oscillation=True)
+
+
+def test_fusion_cli_default_none_and_parse():
+    assert parse_args([]).probabilistic_oscillation is None
+    assert parse_args(['--probabilistic_oscillation', 'True']).probabilistic_oscillation is True
+
+
+def test_fusion_resume_compatible_with_legacy_state():
+    saved = {'seed': 2024, 'train_epochs': 150, 'probabilistic': True}
+    current = {'seed': 2024, 'train_epochs': 150, 'probabilistic': True,
+               'probabilistic_oscillation': None}
+    assert _resume_argument_mismatches(saved, current) == {}
+    current['probabilistic_oscillation'] = True
+    assert 'probabilistic_oscillation' in _resume_argument_mismatches(saved, current)
