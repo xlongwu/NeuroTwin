@@ -254,41 +254,19 @@ def parse_args(argv=None):
     parser.add_argument('--augmentation', type=json.loads, default=cfg.get('augmentation'))
     parser.add_argument('--save_training_state', action='store_true')
     parser.add_argument('--no_eval_after_train', dest='eval_after_train', action='store_false')
-    # 时间Token化变体（CLI-only，不进 configs/neurotwin.json；默认 None=原版行为，
-    # 保证旧权重重建与旧训练状态续训的参数比对兼容）
-    parser.add_argument('--patch_stride', type=int, default=None,
-                        help='重叠patch步幅（方案A），1<=stride<=tfm_patch_len')
-    parser.add_argument('--patch_scheme', choices=['uniform', 'multiscale'], default=None,
-                        help='multiscale=远端粗/近端细双投影（方案B）')
-    parser.add_argument('--recent_length', type=int, default=None,
-                        help='多尺度近端长度TR（默认16）')
-    parser.add_argument('--recent_patch', type=int, default=None,
-                        help='多尺度近端patch长度TR（默认4）')
-    parser.add_argument('--patch_encoder', choices=['linear', 'conv'], default=None,
-                        help='conv=两层卷积非线性patch编码（方案C）')
     # P0 三开关（loss_segmented/long_phase_primary/selection_protocol）已写入 json 默认配方，
     # 由上方节循环自动提供；此处仅保留 CLI-only 的 P1-A 干预旗标。
     parser.add_argument('--query_scales_reset', type=float, default=None,
                         help='P1-A 加载后把CPM query_scales重置为该正值（保持可训练，续训不重复）')
-    # P1-B 半自回归分段解码（CLI-only，不进 configs/neurotwin.json；默认 None=原版
-    # 非自回归行为，键集与正式模型一致，保证旧权重重建与续训参数比对兼容）
-    parser.add_argument('--semi_autoregressive', type=str2bool, default=None,
-                        help='P1-B 启用受限反馈分段解码（H9–24 读取前段预测）')
-    parser.add_argument('--teacher_forcing_prob', type=float, default=None,
-                        help='P1-B scheduled sampling 教师比例（默认0.5，仅 semi_autoregressive 时生效）')
     # 概率预测变体（CLI-only，不进 configs/neurotwin.json；默认 None=点预测，
     # 键集与正式模型一致；out_proj 形状变化无法热启动正式权重，须从头训练）
     parser.add_argument('--probabilistic', type=str2bool, default=None,
                         help='启用分位数回归概率预测（输出 [B,F,H,Q]，QuantileLoss）')
-    # 概率+振荡融合（CLI-only，默认 None=关闭；无新增参数，键集与概率变体一致，
-    # 可从概率权重热启动）：median 走 P0 的 alpha(h) 振荡锚定，q10/q90 共同平移保持宽度。
-    parser.add_argument('--probabilistic_oscillation', type=str2bool, default=None,
-                        help='概率区间融合振荡统计保真（需 --probabilistic True；共同平移不压缩区间宽度）')
     # 概率分段保真损失（CLI-only，默认 None=原 pinball 口径逐位等价；无学习权重，
     # 键集与概率变体一致）：长程 H17–32 去 q50 pinball，改在中位数上加 P0-A 长程
     # 剖面的谱/FC/差分/相关保真项（固定系数取自 json loss 节）。
     parser.add_argument('--probabilistic_fidelity', type=str2bool, default=None,
-                        help='概率长程分段保真损失（需 --probabilistic True，且禁与振荡融合/long_phase_primary 组合）')
+                        help='概率长程分段保真损失（需 --probabilistic True，且禁与 long_phase_primary 组合）')
     parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
     args = parser.parse_args(argv)
     if args.selection_protocol not in ('original', 'staged'):
@@ -317,9 +295,9 @@ def main(args):
     if args.probabilistic_fidelity:
         if not args.probabilistic:
             raise ValueError('--probabilistic_fidelity 需要 --probabilistic True 组合')
-        if args.probabilistic_oscillation or args.long_phase_primary:
-            raise ValueError('--probabilistic_fidelity 禁止与 probabilistic_oscillation/'
-                             'long_phase_primary 组合（避免混淆振荡来源）')
+        if args.long_phase_primary:
+            raise ValueError('--probabilistic_fidelity 禁止与 long_phase_primary 组合'
+                             '（避免混淆振荡来源）')
     torch.set_num_threads(args.num_threads)
     torch.multiprocessing.set_sharing_strategy('file_system')
     set_seed(args.seed)
@@ -361,9 +339,6 @@ def main(args):
     if args.query_scales_reset is not None and not progress:
         reset_query_scales(model, args.query_scales_reset)
         migration['query_scales_reset'] = float(args.query_scales_reset)
-    if args.semi_autoregressive:
-        model.cpm_head.teacher_forcing_prob = float(
-            args.teacher_forcing_prob if args.teacher_forcing_prob is not None else 0.5)
     if args.probabilistic:
         criterion = QuantileLoss(
             segmented_fidelity=bool(args.probabilistic_fidelity),
@@ -437,7 +412,7 @@ def main(args):
             optimizer.zero_grad(set_to_none=True)
             x,target,mask,anchor,cond=forecast_batch(batch,device)
             with torch.amp.autocast('cuda',enabled=amp):
-                pred,_=model(x,condition=cond,condition_epoch=epoch,teacher_target=target)
+                pred,_=model(x,condition=cond,condition_epoch=epoch)
                 loss,terms=criterion(pred,target,mask,anchor)
             scaler.scale(loss).backward()
             if args.grad_clip>0:

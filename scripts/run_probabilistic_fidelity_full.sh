@@ -1,6 +1,6 @@
 #!/bin/bash
 # 概率分段保真损失全量从头验证（治本路线全量）
-# 镜像 scripts/run_probabilistic_full.sh 的正式概率全量配方：
+# 镜像 废弃方案与文件/scripts/run_probabilistic_full.sh 的正式概率全量配方：
 #   data_root=/home/user/Neurotwin_data，官方全量划分，batch64/eval128，150轮，
 #   8样本/被试，seed2024/sampling20261009，GPU1。
 # 与纯概率全量臂（长程概率预测_全量_20261114）唯一差异就是 --probabilistic_fidelity True：

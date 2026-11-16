@@ -8,7 +8,7 @@
 
 `--profile full` 为全量验证，对照取登记正式权重（纯概率与全量臂 sha 一致）：
   P0对照   = checkpoints/长程P0正式模型_20261114/neurotwin_{pretrain,finetune}
-  纯概率   = checkpoints/概率预测正式模型_20261115/neurotwin_{pretrain,finetune}
+  纯概率   = 废弃方案与文件/checkpoints/概率预测正式模型_20261115/neurotwin_{pretrain,finetune}
   概率保真 = 概率分段保真_全量_20261116/概率保真_{HC,MDD}（官方全量划分、batch64、150轮）
 
 治本口径：长程 H17–32 去掉拉平中位数的 q50 pinball，改在中位数上加 P0-A 长程剖面的
@@ -57,13 +57,13 @@ def arm_checkpoints(profile, exp_root):
     """
     if profile == 'full':
         refs = {'P0对照': ROOT / 'checkpoints/长程P0正式模型_20261114',
-                '纯概率': ROOT / 'checkpoints/概率预测正式模型_20261115'}
+                '纯概率': ROOT / '废弃方案与文件/checkpoints/概率预测正式模型_20261115'}
         ck = {name: {'HC': root / 'neurotwin_pretrain/base_best.pt',
                      'MDD': root / 'neurotwin_finetune/finetuned_best.pt'}
               for name, root in refs.items()}
     else:
-        refs = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
-                ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率')]
+        refs = [('P0对照', ROOT / '废弃方案与文件/results/模型优化/长程P1半自回归_20261114', '对照'),
+                ('纯概率', ROOT / '废弃方案与文件/results/模型优化/长程概率预测_20261114', '概率')]
         ck = {name: {c: root / f'{prefix}_{c}' / best for c, best in COHORTS}
               for name, root, prefix in refs}
     ck[NEW_ARM] = {c: exp_root / f'{NEW_ARM}_{c}' / best for c, best in COHORTS}

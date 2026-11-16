@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 EXP = Path(__file__).resolve().parents[1]
 
-PROB_CONFIG = ROOT / 'configs/neurotwin_probabilistic.json'
+PROB_CONFIG = ROOT / '废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json'
 NOMINAL = 0.8
 COHORTS = [('HC', 'pretrain'), ('MDD', 'finetune')]
 LABELS = [f'H{i}' for i in range(1, 33)]
@@ -146,9 +146,11 @@ def main():
     rows, payloads = [], {}
     for cohort, mode in COHORTS:
         p0_model, p0_cfg = build_model(device=ns.device, mode=mode)
-        q_model, q_cfg = build_model(device=ns.device, mode=mode, config_path=PROB_CONFIG)
+        q_path = ROOT / '废弃方案与文件' / json.loads(PROB_CONFIG.read_text())['weights'][mode]['path']
+        q_model, q_cfg = build_model(device=ns.device, mode=mode, config_path=PROB_CONFIG,
+                                     checkpoint_path=q_path)
         p0_args, p0_bundle = load_meta(ROOT / p0_cfg['weights'][mode]['path'])
-        q_args, q_bundle = load_meta(ROOT / q_cfg['weights'][mode]['path'])
+        q_args, q_bundle = load_meta(q_path)
         torch.set_num_threads(q_args.num_threads)
         p0_args.data_root = str(ROOT / p0_args.data_root)
         q_args.data_root = str(ROOT / q_args.data_root)

@@ -293,7 +293,7 @@ def test_aux_addition_keeps_keyset_and_forward_bit_identical():
 
 
 def test_aux_unsorted_available_in_all_mixing_modes():
-    for kw in ({}, {'probabilistic_oscillation': True}, {'long_phase_primary': True}):
+    for kw in ({}, {'long_phase_primary': True}):
         with torch.no_grad():
             pred, aux = prob_model(**kw)(torch.randn(2, 4, 1, 64))
         assert torch.equal(pred, aux['quantiles_unsorted'].sort(dim=-1).values)
@@ -320,7 +320,6 @@ def test_fidelity_resume_compatible_with_legacy_state():
 
 @pytest.mark.parametrize('extra', [
     [],
-    ['--probabilistic_oscillation', 'True'],
     ['--long_phase_primary', 'True'],
 ])
 def test_fidelity_cli_rejects_invalid_combinations(extra):

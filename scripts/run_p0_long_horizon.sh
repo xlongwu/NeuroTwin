@@ -17,7 +17,7 @@ EXP_ROOT=${EXP_ROOT:-results/模型优化/长程P0分段损失与主路径_20261
 EPOCHS=${EPOCHS:-150}
 BATCH=${BATCH:-64}
 EVAL_BATCH=${EVAL_BATCH:-128}
-INIT_WEIGHT=${INIT_WEIGHT:-checkpoints/多尺度相位协同预测方案_1108/neurotwin_pretrain/base_best.pt}
+INIT_WEIGHT=${INIT_WEIGHT:-废弃方案与文件/checkpoints/多尺度相位协同预测方案_1108/neurotwin_pretrain/base_best.pt}
 
 P0_FLAGS=(--loss_segmented True --long_phase_primary True --selection_protocol staged)
 

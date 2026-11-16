@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[4]
 STAGES = ('h1_8', 'h9_16', 'h17_32')
 METRICS = ('mae', 'temporal_pcc', 'std_ratio', 'psd_shape_pcc', 'fc_pcc')
 OFFICIAL = {
-    'HC': ROOT / 'checkpoints/多尺度相位协同预测方案_1108/neurotwin_pretrain/验证训练记录.jsonl',
-    'MDD': ROOT / 'checkpoints/多尺度相位协同预测方案_1108/neurotwin_finetune/验证训练记录.jsonl',
+    'HC': ROOT / '废弃方案与文件/checkpoints/多尺度相位协同预测方案_1108/neurotwin_pretrain/验证训练记录.jsonl',
+    'MDD': ROOT / '废弃方案与文件/checkpoints/多尺度相位协同预测方案_1108/neurotwin_finetune/验证训练记录.jsonl',
 }
 
 

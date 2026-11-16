@@ -14,7 +14,6 @@ import torch
 
 from models.tfm_backbone import (
     CausalTemporalAttention,
-    GatedDeltaNet,
     RMSNorm,
     SCGuidedROIAttention,
     TFMEncoderBlock,
@@ -107,34 +106,8 @@ def test_temporal_attention_grad_flow():
 
 
 # ---------------------------------------------------- SCGuidedROIAttention
-def test_gated_delta_causality_roi_independence_and_gradients():
-    torch.manual_seed(0)
-    layer = GatedDeltaNet(dim=8, num_heads=2)
-    x = torch.randn(2, 3, 5, 8, requires_grad=True)
-    out = layer(x)
-    changed = x.detach().clone()
-    changed[:, 0, -1] += 3
-    other = layer(changed)
-    torch.testing.assert_close(out[:, :, :-1], other[:, :, :-1])
-    torch.testing.assert_close(out[:, 1:], other[:, 1:])
-    assert not torch.allclose(out[:, 0, -1], other[:, 0, -1])
-    assert out.shape == x.shape
-    out.square().mean().backward()
-    for name, param in layer.named_parameters():
-        assert param.grad is not None and torch.isfinite(param.grad).all(), name
 
 
-def test_gated_delta_one_step_update():
-    torch.manual_seed(1)
-    layer = GatedDeltaNet(dim=4, num_heads=2)
-    x = torch.randn(1, 1, 1, 4)
-    q, k, v = layer.qkv(x).reshape(1, 1, 1, 3, 2, 2).unbind(3)
-    q, k = torch.nn.functional.normalize(q, dim=-1), torch.nn.functional.normalize(k, dim=-1)
-    beta = torch.sigmoid(layer.beta(x)).unsqueeze(-1)
-    expected = (q * k).sum(-1, keepdim=True) * beta * v
-    expected = layer.out_norm(expected).reshape_as(x)
-    expected = layer.out_proj(expected * torch.nn.functional.silu(layer.output_gate(x)))
-    torch.testing.assert_close(layer(x), expected)
 
 
 def _roi_attention_reference(attn: SCGuidedROIAttention, x, adj, use_bias):

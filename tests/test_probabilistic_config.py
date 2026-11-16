@@ -29,8 +29,16 @@ def test_probabilistic_config_is_official_and_coexists_with_p0():
     assert p0['architecture']['long_phase_primary'] is True
     assert cfg['loss'] == p0['loss'] and cfg['augmentation'] == p0['augmentation']
     assert cfg['training']['checkpoint_dir'] == 'checkpoints/概率分段保真正式模型_20261116'
-    archived = load_model_config(PROB_CONFIG.parent / 'archive' /
-                                 'neurotwin_probabilistic_superseded_20261115.json')
+
+
+ARCHIVED_CONFIG = (MODEL_CONFIG.parent.parent / '废弃方案与文件/configs/archive' /
+                   'neurotwin_probabilistic_superseded_20261115.json')
+
+
+@pytest.mark.skipif(not ARCHIVED_CONFIG.is_file(),
+                    reason='纯概率存档配置在本地归档目录（不入库），新克隆环境跳过')
+def test_superseded_pure_probabilistic_config_is_archived():
+    archived = load_model_config(ARCHIVED_CONFIG)
     assert archived['_meta']['status'] == 'superseded'
     assert archived['_meta']['superseded_by'] == 'configs/neurotwin_probabilistic.json'
     assert archived['weights']['pretrain']['sha256'] == (

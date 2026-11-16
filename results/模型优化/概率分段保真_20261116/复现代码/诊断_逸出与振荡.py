@@ -35,13 +35,13 @@ def arm_checkpoints(profile, exp_root):
     """{臂: {队列: 权重路径}}；与汇总脚本同一对照口径。"""
     if profile == 'full':
         refs = {'P0对照': ROOT / 'checkpoints/长程P0正式模型_20261114',
-                '纯概率': ROOT / 'checkpoints/概率预测正式模型_20261115'}
+                '纯概率': ROOT / '废弃方案与文件/checkpoints/概率预测正式模型_20261115'}
         ck = {name: {'HC': root / 'neurotwin_pretrain/base_best.pt',
                      'MDD': root / 'neurotwin_finetune/finetuned_best.pt'}
               for name, root in refs.items()}
     else:
-        refs = [('P0对照', ROOT / 'results/模型优化/长程P1半自回归_20261114', '对照'),
-                ('纯概率', ROOT / 'results/模型优化/长程概率预测_20261114', '概率')]
+        refs = [('P0对照', ROOT / '废弃方案与文件/results/模型优化/长程P1半自回归_20261114', '对照'),
+                ('纯概率', ROOT / '废弃方案与文件/results/模型优化/长程概率预测_20261114', '概率')]
         ck = {name: {c: root / f'{prefix}_{c}' / best for c, best in COHORTS}
               for name, root, prefix in refs}
     ck[NEW_ARM] = {c: exp_root / f'{NEW_ARM}_{c}' / best for c, best in COHORTS}
