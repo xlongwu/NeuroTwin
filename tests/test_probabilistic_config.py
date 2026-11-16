@@ -11,8 +11,8 @@ from model import (MODEL_CONFIG, build_model, config_for_mode, config_value,
 
 PROB_CONFIG = MODEL_CONFIG.parent / 'neurotwin_probabilistic.json'
 REGISTERED_SHA256 = {
-    'pretrain': '7e962cedc6656ef39e5411c9ba0e10e61ce5762a7524e6c671f0041c45fc1ecd',
-    'finetune': 'fd87dd9383b23af76a5686b1c4600e623df24327bcc0911ac0bdf8ed0b339a59',
+    'pretrain': '23635d61dc57ad0cb5ebeccab33808b47b9c28b983fdc0ad0a3943648e9dbf33',
+    'finetune': 'ed2e24b38c5b94cc67da7c0106421fd59cd0803a0abdf319a48bd95f21b6cca4',
 }
 
 
@@ -23,11 +23,18 @@ def test_probabilistic_config_is_official_and_coexists_with_p0():
     assert cfg['_meta']['companion_config'] == 'configs/neurotwin.json'
     assert cfg['architecture']['probabilistic'] is True
     assert cfg['architecture']['long_phase_primary'] is False
+    assert cfg['architecture']['probabilistic_fidelity'] is True
     # 概率转正不改动 P0 点预测默认身份；损失/增强配方两模型一致。
     assert 'probabilistic' not in p0['architecture']
     assert p0['architecture']['long_phase_primary'] is True
     assert cfg['loss'] == p0['loss'] and cfg['augmentation'] == p0['augmentation']
-    assert cfg['training']['checkpoint_dir'] == 'checkpoints/概率预测正式模型_20261115'
+    assert cfg['training']['checkpoint_dir'] == 'checkpoints/概率分段保真正式模型_20261116'
+    archived = load_model_config(PROB_CONFIG.parent / 'archive' /
+                                 'neurotwin_probabilistic_superseded_20261115.json')
+    assert archived['_meta']['status'] == 'superseded'
+    assert archived['_meta']['superseded_by'] == 'configs/neurotwin_probabilistic.json'
+    assert archived['weights']['pretrain']['sha256'] == (
+        '7e962cedc6656ef39e5411c9ba0e10e61ce5762a7524e6c671f0041c45fc1ecd')
 
 
 def test_registered_weight_sha256_is_pinned():
@@ -83,6 +90,10 @@ def test_contract_rejects_probabilistic_identity_drift():
     args.long_phase_primary = True
     with pytest.raises(ValueError, match='long_phase_primary'):
         verify_checkpoint_contract(args, cfg)
+    args.long_phase_primary = False
+    args.probabilistic_fidelity = False
+    with pytest.raises(ValueError, match='probabilistic_fidelity'):
+        verify_checkpoint_contract(args, cfg)
 
 
 @pytest.mark.parametrize('role', ['pretrain', 'finetune'])
@@ -98,4 +109,4 @@ def test_registered_probabilistic_best_strict_load_and_forward(role):
     assert (prediction[..., 1] <= prediction[..., 2]).all()
     assert (prediction[..., 2] > prediction[..., 0]).all()
     assert info['oscillation_pred'].shape == (1, 116, 32)
-    assert cfg['weights'][role]['path'].startswith('checkpoints/概率预测正式模型_20261115/')
+    assert cfg['weights'][role]['path'].startswith('checkpoints/概率分段保真正式模型_20261116/')

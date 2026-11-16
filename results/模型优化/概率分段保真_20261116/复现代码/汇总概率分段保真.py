@@ -551,11 +551,16 @@ def write_summary(root, data, scale):
                             ('G3', g['G3_通过']), ('G4', g['G4_通过'])) if not ok])
               for g in grows if not g['全部通过']]
     if passed and not failed:
-        lines.append(f'- **判定：四门槛在 {"、".join(passed)} 全部通过**，支持向用户提请全量验证；'
-                     '是否全量、是否登记为官方长程不确定性协议由用户决定，本脚本不自动改动正式配置与权重。')
+        if PROFILE == 'subset':
+            lines.append(f'- **判定：四门槛在 {"、".join(passed)} 全部通过**，支持向用户提请全量验证；'
+                         '是否全量、是否登记为官方长程不确定性协议由用户决定，本脚本不自动改动正式配置与权重。')
+        else:
+            lines.append(f'- **判定：四门槛在 {"、".join(passed)} 全部通过**，全量验证成立；'
+                         '是否登记为官方长程不确定性协议由用户决定，本脚本不自动改动正式配置与权重。')
     else:
         for cohort, names in failed:
-            lines.append(f'- **判定：{cohort} 未达门槛（{"、".join(names)} 未通过）**，不建议据此全量。')
+            tail = '不建议据此全量。' if PROFILE == 'subset' else '不建议据此登记为官方协议。'
+            lines.append(f'- **判定：{cohort} 未达门槛（{"、".join(names)} 未通过）**，{tail}')
         if any('G3' in names for _, names in failed):
             lines.append('- G3 不足的机制解读（推断，需诊断佐证）：端点 q10/q90 的全H pinball 仍经共享 '
                          'trunk/振荡路径间接压平振荡（与融合失败同机制但更弱）；可考虑放大谱/FC 系数或'
@@ -564,11 +569,14 @@ def write_summary(root, data, scale):
             lines.append('- G4 不足说明 head 分位角色在元素间频繁置换，sorted 口径点指标受污染；'
                          '应以真中位数通道口径复核保真，并考虑固定分位角色（如取消 sort 或加分位单调约束）。')
     lines += [
-        '- caveat：10% 子集弱模型、单 seed（2024）；选模为 staged 点口径（概率臂以 sorted median 参与选模），'
+        ('- caveat：10% 子集弱模型、单 seed（2024）；' if PROFILE == 'subset'
+         else '- caveat：全量数据、单 seed（2024）；') +
+        '选模为 staged 点口径（概率臂以 sorted median 参与选模），'
         '并非按区间校准或长程保真选模；各臂 best 轮次见上表；P0对照 MAE 与概率臂 median MAE 口径不同'
         '（振荡以统计保真换逐点精度），不可直接判优劣；固定系数不复现 P0 的自适应加权平衡；'
         '真中位数通道口径按全测试集众数置换定位，若逸出高则该口径本身也含少量污染。',
-        '- 待决：是否全量、是否调整系数、是否登记为官方协议，均由用户决定。', '']
+        ('- 待决：是否全量、是否调整系数、是否登记为官方协议，均由用户决定。' if PROFILE == 'subset'
+         else '- 待决：是否调整系数、是否登记为官方协议，均由用户决定。'), '']
     path = root / '说明' / '实验总结.md'
     path.write_text('\n'.join(lines), encoding='utf-8')
     print(f'[说明] {path}')
