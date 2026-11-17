@@ -2,7 +2,7 @@
   "_meta": {
     "name": "neurotwin_probabilistic",
     "status": "official",
-    "description": "官方长程不确定性模型（与长程P0点预测并存）：分位数回归 (0.1,0.5,0.9) + 分段保真 QuantileLoss（长程 H17–32 去拉平中位数的 q50 pinball，改加谱/FC/差分/相关保真项，固定系数无学习参数），关闭振荡主路径混合。2026-11-16 全量验证四门槛全过，取代纯概率臂（存档 废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json）。全量测试集长程 H17–32 覆盖率 HC 0.810 / MDD 0.797（名义 0.8），宽度 H1→H32 增宽 11.16× / 13.87×，std_ratio 0.662 / 0.652（P0 0.673 / 0.663），PSD形状PCC 0.743 / 0.753。损失口径见 docs/方案计划/概率分段保真损失方案.md，评价见 results/模型优化/概率分段保真_全量_20261116/。",
+    "description": "官方长程不确定性模型（与长程P0点预测并存）：分位数回归 (0.1,0.5,0.9) + 分段保真 QuantileLoss（长程 H17–32 去拉平中位数的 q50 pinball，改加谱/FC/差分/相关保真项，固定系数无学习参数），关闭振荡主路径混合。2026-11-16 全量验证四门槛全过，取代纯概率臂（存档 废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json）。全量测试集长程 H17–32 覆盖率 HC 0.810 / MDD 0.797（名义 0.8），宽度 H1→H32 增宽 11.16× / 13.87×，std_ratio 0.662 / 0.652（P0 0.673 / 0.663），PSD形状PCC 0.743 / 0.753。损失口径见 results/模型优化/概率分段保真_全量_20261116/说明/实验总结.md（方案文档已归档），评价见 results/模型优化/概率分段保真_全量_20261116/。",
     "display_name": "概率分段保真分位数回归方案（长程不确定性）",
     "companion_config": "configs/neurotwin.json"
   },
