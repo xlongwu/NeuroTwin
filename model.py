@@ -102,6 +102,21 @@ def load_model_checkpoint(path,device='cpu'):
     return model.eval(),args,bundle
 
 
+def load_joint_checkpoint(path, device='cpu'):
+    """Load the analysis candidate and its shared HC conditioning contract."""
+    from models.joint_forecast import NeuroTwinJoint
+    payload = torch.load(path, map_location='cpu', weights_only=True)
+    if payload.get('version') != 1 or 'backbone_args' not in payload:
+        raise ValueError('联合模型权重格式不受支持')
+    args = SimpleNamespace(**payload['backbone_args'])
+    condition = payload['condition']
+    backbone = build_model_from_args(args, 'cpu', condition)
+    state = payload['state_dict']
+    model = NeuroTwinJoint(backbone, state['sketch'], state['dynamics.basis'])
+    model.load_state_dict(state, strict=True)
+    return model.to(device).eval(), args, condition
+
+
 def build_model(device='cpu',verify_hash=True,mode='finetune',checkpoint_path=None,config_path=None):
     cfg=load_model_config(config_path)
     weight=cfg['weights'][mode]

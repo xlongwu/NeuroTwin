@@ -120,13 +120,13 @@ def _read_payload(path: os.PathLike | str) -> tuple[dict, dict]:
         payload = torch.load(p, map_location='cpu', weights_only=True)
     except Exception as exc:
         raise ValueError(
-            f'{p} 无法作为完整训练状态读取。旧 base_best.pt/finetuned_best.pt '
+            f'{p} 无法作为完整训练状态读取。旧 pretrain_best.pt/finetune_best.pt '
             '只有推理权重，请用 --pretrained_weight 初始化一个新训练；'
             f'原始读取错误：{type(exc).__name__}: {exc}') from exc
     if not isinstance(payload, dict) or payload.get('version') != TRAINING_STATE_VERSION:
         raise ValueError(
             f'{p} 不是当前格式的完整训练状态（需要 {TRAINING_STATE_VERSION}）。'
-            '旧 base_best.pt/finetuned_best.pt 仅含推理权重，无法恢复 optimizer、'
+            '旧 pretrain_best.pt/finetune_best.pt 仅含推理权重，无法恢复 optimizer、'
             'scheduler、EMA 与随机状态；请将它通过 --pretrained_weight 用作新训练初始化。')
     missing = _REQUIRED_PAYLOAD_KEYS - set(payload)
     if missing:

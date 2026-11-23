@@ -383,8 +383,13 @@ def main(args):
             run_dir=Path(f'{run_dir}{index}')
         run_dir.mkdir(parents=True)
         start,global_step=0,0
-    best_name = 'base_best.pt' if args.mode=='pretrain' else 'finetuned_best.pt'
+    stage_key = 'pretrain' if args.mode=='pretrain' else 'finetune'
+    best_name = f'{stage_key}_best.pt'
     if progress and not (run_dir/best_name).is_file():
+        legacy = run_dir/('base_best.pt' if args.mode=='pretrain' else 'finetuned_best.pt')
+        if legacy.is_file():
+            raise FileNotFoundError(
+                f'续训目录仍使用旧权重名 {legacy.name}；请按 docs/复现说明/权重命名规范.md 改名后再续训')
         raise FileNotFoundError('续训目录缺少原最佳权重')
     try:
         from torch.utils.tensorboard import SummaryWriter
@@ -438,7 +443,7 @@ def main(args):
         if is_best:save_checkpoint(run_dir/best_name,eval_model,meta)
         stopped=selector.should_stop
         if stopped or epoch==args.train_epochs-1:
-            save_checkpoint(run_dir/('base_last.pt' if args.mode=='pretrain' else 'finetuned_last.pt'),eval_model,meta)
+            save_checkpoint(run_dir/f'{stage_key}_last.pt',eval_model,meta)
         with (run_dir/'验证训练记录.jsonl').open('a',encoding='utf-8') as f:
             record = dict(epoch=epoch+1,train=train_metrics,val=metrics,
                           loss_weights=criterion.get_loss_weights())
@@ -466,7 +471,7 @@ def main(args):
                 backbone_unfrozen=unfrozen,early_stopped=stopped,
                 study=dict(args=vars(args),mode=args.mode,condition_stats=stats,
                            split_hash=bundle['split_hash'],initialization=migration))
-            save_training_state(run_dir/'training_state.pt',model=model,criterion=criterion,
+            save_training_state(run_dir/f'{stage_key}_state.pt',model=model,criterion=criterion,
                 optimizer=optimizer,scheduler=scheduler,scaler=scaler,ema=ema,
                 loader_generator=loader.loader_generator,progress=state)
         if stopped:break

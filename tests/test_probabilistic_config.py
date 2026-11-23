@@ -28,7 +28,7 @@ def test_probabilistic_config_is_official_and_coexists_with_p0():
     assert 'probabilistic' not in p0['architecture']
     assert p0['architecture']['long_phase_primary'] is True
     assert cfg['loss'] == p0['loss'] and cfg['augmentation'] == p0['augmentation']
-    assert cfg['training']['checkpoint_dir'] == 'checkpoints/概率分段保真正式模型_20261116'
+    assert cfg['training']['checkpoint_dir'] == 'checkpoints/概率分段保真正式_20261116'
 
 
 ARCHIVED_CONFIG = (MODEL_CONFIG.parent.parent / '废弃方案与文件/configs/archive' /
@@ -117,4 +117,4 @@ def test_registered_probabilistic_best_strict_load_and_forward(role):
     assert (prediction[..., 1] <= prediction[..., 2]).all()
     assert (prediction[..., 2] > prediction[..., 0]).all()
     assert info['oscillation_pred'].shape == (1, 116, 32)
-    assert cfg['weights'][role]['path'].startswith('checkpoints/概率分段保真正式模型_20261116/')
+    assert cfg['weights'][role]['path'].startswith('checkpoints/概率分段保真正式_20261116/')

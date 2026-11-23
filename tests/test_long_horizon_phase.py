@@ -151,18 +151,18 @@ def test_temporary_training_logs_raw_and_ema_and_strictly_rebuilds_v2(tmp_path, 
     records = [json.loads(line) for line in (run_dir/'验证训练记录.jsonl').read_text().splitlines()]
     assert len(records) == 3
     assert all(r['val'] == r['val_ema'] and 'metric_selection_h32' in r['val_raw'] for r in records)
-    assert (run_dir/'training_state.pt').exists()
-    rebuilt, saved_args, _ = load_model_checkpoint(run_dir/'base_best.pt')
+    assert (run_dir/'pretrain_state.pt').exists()
+    rebuilt, saved_args, _ = load_model_checkpoint(run_dir/'pretrain_best.pt')
     assert isinstance(rebuilt.phase_forecast, LocalGlobalPhaseForecast)
     assert rebuilt.cpm_head.future_temporal is not None
     with torch.no_grad():
         assert torch.isfinite(rebuilt(x)[0]).all()
     # 相同动态结构再次初始化时，不允许静默遗漏新增模块参数。
     clone = build_model_from_args(saved_args, 'cpu', bundle)
-    report = load_initial_weights(clone, run_dir/'base_best.pt', saved_args)
+    report = load_initial_weights(clone, run_dir/'pretrain_best.pt', saved_args)
     assert report['new_initialized'] == []
     args.train_epochs = 4
-    args.resume_training_state = str(run_dir/'training_state.pt')
+    args.resume_training_state = str(run_dir/'pretrain_state.pt')
     assert training.main(args) == run_dir
     records = [json.loads(line) for line in (run_dir/'验证训练记录.jsonl').read_text().splitlines()]
     assert [r['epoch'] for r in records] == [1, 2, 3, 4]

@@ -171,7 +171,8 @@ class CPMHorizonHead(nn.Module):
     def forward(self, context: torch.Tensor, roi_embed: torch.Tensor,
                 cond: Optional[torch.Tensor] = None,
                 multiscale_state: Optional[torch.Tensor] = None,
-                phase_features: Optional[torch.Tensor] = None) -> torch.Tensor:
+                phase_features: Optional[torch.Tensor] = None,
+                *, return_features: bool = False):
         """
         Args:
             context: [B, F, P, D] backbone 上下文 token
@@ -201,11 +202,13 @@ class CPMHorizonHead(nn.Module):
                                      f)
             q_flat = q_flat + layer['drop'](attn_out)
             q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
-        q_flat = self.future_temporal(q_flat.reshape(b, f, h_out, d)).reshape(b, f*h_out, d)
-        out = self.out_proj(q_flat)                        # [B, F*H, Q]
+        features = self.future_temporal(q_flat.reshape(b, f, h_out, d))
+        out = self.out_proj(features.reshape(b, f*h_out, d))
         if self.num_quantiles is None:
-            return out.view(b, f, h_out)
-        return out.view(b, f, h_out, self.num_quantiles)
+            out = out.view(b, f, h_out)
+        else:
+            out = out.view(b, f, h_out, self.num_quantiles)
+        return (out, features) if return_features else out
 
 
 class _CrossAttention(nn.Module):
@@ -351,7 +354,7 @@ class NeuroTwinTFM(nn.Module):
 
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,
-                return_tokens: bool = False) -> tuple:
+                return_tokens: bool = False, *, return_future_features: bool = False) -> tuple:
         """输出完整 [B,F,H] 预测及图、条件表示等辅助信息；不读取未来。"""
         x_grid, _ = build_context_grid(x)
         norm_stats = None
@@ -362,7 +365,13 @@ class NeuroTwinTFM(nn.Module):
         tokens, graph = self._encode(x_grid)
         state = self.multiscale_encoder(x_grid)
         phase_features, oscillation = self.phase_forecast(x_grid, state)
-        prediction = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features)
+        decoded = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features,
+                                return_features=return_future_features)
+        if return_future_features:
+            prediction, future_features = decoded
+            cpm_prediction = prediction
+        else:
+            prediction = decoded
         gate = self.phase_forecast.correction_gate(state, phase_features)
         if prediction.ndim == 4:
             # 概率变体：振荡/门控广播到所有分位数（共同平移，保持区间宽度）。
@@ -395,6 +404,8 @@ class NeuroTwinTFM(nn.Module):
                 prediction = self.rev_norm(
                     prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
         aux = {'sc_prior': graph, 'norm_stats': norm_stats}
+        if return_future_features:
+            aux.update(future_features=future_features, cpm_prediction=cpm_prediction)
         if unsorted is not None:
             # 排序使 head 各索引的分位角色可被训练置换，逸出度量须用排序前的通道顺序。
             aux['quantiles_unsorted'] = unsorted

@@ -7,7 +7,7 @@ from typing import Dict,Optional,Tuple
 import numpy as np
 import torch
 
-from model import ROOT,load_model_checkpoint,load_model_config
+from model import ROOT,load_joint_checkpoint,load_model_checkpoint,load_model_config
 
 def load_raw_series(path, num_rois: int) -> np.ndarray:
     """Raw ROI 序列 → ``[T,F]``（原始尺度，float64）。
@@ -54,9 +54,12 @@ def load_raw_series(path, num_rois: int) -> np.ndarray:
 class TwinSession:
     """同一扫描固定校准尺度；每次从真实历史直接预测，不构造 ODE 状态。"""
 
-    def __init__(self,checkpoint:str,device:str='',condition_file:Optional[str]=None):
+    def __init__(self,checkpoint:str,device:str='',condition_file:Optional[str]=None,
+                 *, joint: bool = False):
         self.device=torch.device(device or ('cuda:0' if torch.cuda.is_available() else 'cpu'))
-        self.model,self.args,self.bundle=load_model_checkpoint(checkpoint,self.device)
+        loader = load_joint_checkpoint if joint else load_model_checkpoint
+        self.model,self.args,self.bundle=loader(checkpoint,self.device)
+        self.joint = joint
         self.num_rois=self.args.num_rois
         self.calibration_length=self.args.calibration_length
         self.context_min,self.context_max=self.args.context_min,self.args.context_max
@@ -76,7 +79,8 @@ class TwinSession:
 
     def condition_for(self, subject_id: Optional[str]) -> Optional[dict]:
         """subject_id → cond dict（字段编码一次后缓存）；无 conditioner 返回 None。"""
-        if self.model.conditioner is None:
+        point_model = self.model.backbone if self.joint else self.model
+        if point_model.conditioner is None:
             return None
         if not subject_id:
             raise ValueError('该 checkpoint 带条件编码器，必须提供 --subject_id'
@@ -151,20 +155,44 @@ class TwinSession:
 
     @torch.no_grad()
     def forecast(self,cutoff:Optional[int]=None,horizon:Optional[int]=None):
+        history, h = self._forecast_history(cutoff, horizon)
+        pred=self.model.forecast_horizon(history,self.condition_for(self.subject_id))
+        return pred[0,:h].cpu().numpy()
+
+    def _forecast_history(self, cutoff, horizon):
         if self.series is None:raise ValueError('请先 calibrate_scan')
         k=self._history_len(None,len(self.series))
         t=k-1 if cutoff is None else int(cutoff)
         if t<k-1 or t>=len(self.series):raise ValueError('cutoff 不在可用历史范围')
-        h=self.model.cpm_horizon if horizon is None else int(horizon)
-        if not 1<=h<=self.model.cpm_horizon:raise ValueError('预测范围须位于 [1,H32]')
+        h=self.args.cpm_horizon if horizon is None else int(horizon)
+        if not 1<=h<=self.args.cpm_horizon:raise ValueError('预测范围须位于 [1,H32]')
         history=torch.from_numpy(self.series[t-k+1:t+1].astype(np.float32))[None].to(self.device)
-        pred=self.model.forecast_horizon(history,self.condition_for(self.subject_id))
-        return pred[0,:h].cpu().numpy()
+        return history, h
+
+    @torch.no_grad()
+    def forecast_distribution(self, cutoff=None, horizon=None, *, samples=0, seed=2024,
+                              personalized=True):
+        if not self.joint or samples < 0:
+            raise ValueError('联合分布推理需要联合权重且 samples 非负')
+        history, h = self._forecast_history(cutoff, horizon)
+        distribution = self.model.forecast_distribution(
+            history, self.condition_for(self.subject_id), personalized=personalized)
+        output = dict(prediction=distribution.center[0, :, :h].T.cpu().numpy(),
+                      quantiles=distribution.quantiles()[0, :, :h].transpose(0, 1).cpu().numpy())
+        if samples:
+            generator = torch.Generator(device=self.device).manual_seed(seed)
+            trajectory = distribution.sample(samples, generator)
+            output['trajectories'] = trajectory[:, 0, :, :h].transpose(1, 2).cpu().numpy()
+        return output
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint',default='')
+    parser.add_argument('--joint', action='store_true', help='加载联合轨迹候选权重')
+    parser.add_argument('--samples', type=int, default=0, help='联合轨迹样本数')
+    parser.add_argument('--seed', type=int, default=2024, help='联合轨迹采样种子')
+    parser.add_argument('--population', action='store_true', help='联合推理关闭个体参数修正')
     parser.add_argument('--mode',choices=['pretrain','finetune'],default='finetune')
     parser.add_argument('--raw',required=True)
     parser.add_argument('--subject_id',required=True)
@@ -175,14 +203,27 @@ def main():
     parser.add_argument('--out_npz',default='')
     parser.add_argument('--output',default='')
     ns=parser.parse_args()
+    if ns.samples < 0 or ((ns.samples or ns.population) and not ns.joint) or (ns.joint and not ns.checkpoint):
+        parser.error('联合推理需 --joint 与 --checkpoint，--samples 仅适用于联合推理且需非负')
     checkpoint=ns.checkpoint or str(ROOT/load_model_config()['weights'][ns.mode]['path'])
-    session=TwinSession(checkpoint,ns.device,ns.condition_file or None)
+    condition_file = ns.condition_file
+    if ns.joint and not condition_file:
+        group = 'HC' if ns.mode == 'pretrain' else 'MDD'
+        condition_file = f'Rest-meta-MDD-V1V2-Merged-{group}.xlsx'
+    session=TwinSession(checkpoint,ns.device,condition_file or None,joint=ns.joint)
     session.subject_id=ns.subject_id
     session.calibrate_scan(load_raw_series(ns.raw,session.num_rois))
-    prediction=session.forecast(ns.cutoff,ns.horizon)
+    arrays = (session.forecast_distribution(ns.cutoff, ns.horizon, samples=ns.samples,
+                                            seed=ns.seed, personalized=not ns.population)
+              if ns.joint else {'prediction': session.forecast(ns.cutoff, ns.horizon)})
+    prediction = arrays['prediction']
     result=dict(checkpoint=checkpoint,subject_id=ns.subject_id,horizon=ns.horizon,
                 prediction_shape=list(prediction.shape),scale='first-32TR calibrated BOLD')
-    if ns.out_npz:np.savez_compressed(ns.out_npz,prediction=prediction)
+    if ns.joint:
+        result['quantile_shape'] = list(arrays['quantiles'].shape)
+        result['samples'] = ns.samples
+        result['personalized'] = not ns.population
+    if ns.out_npz:np.savez_compressed(ns.out_npz,**arrays)
     text=json.dumps(result,ensure_ascii=False,indent=2)
     if ns.output:Path(ns.output).write_text(text+'\n',encoding='utf-8')
     print(text)

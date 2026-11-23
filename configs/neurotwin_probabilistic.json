@@ -2,7 +2,7 @@
   "_meta": {
     "name": "neurotwin_probabilistic",
     "status": "official",
-    "description": "官方长程不确定性模型（与长程P0点预测并存）：分位数回归 (0.1,0.5,0.9) + 分段保真 QuantileLoss（长程 H17–32 去拉平中位数的 q50 pinball，改加谱/FC/差分/相关保真项，固定系数无学习参数），关闭振荡主路径混合。2026-11-16 全量验证四门槛全过，取代纯概率臂（存档 废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json）。全量测试集长程 H17–32 覆盖率 HC 0.810 / MDD 0.797（名义 0.8），宽度 H1→H32 增宽 11.16× / 13.87×，std_ratio 0.662 / 0.652（P0 0.673 / 0.663），PSD形状PCC 0.743 / 0.753。损失口径见 results/模型优化/概率分段保真_全量_20261116/说明/实验总结.md（方案文档已归档），评价见 results/模型优化/概率分段保真_全量_20261116/。",
+    "description": "官方长程不确定性模型（与长程P0点预测并存）：分位数回归 (0.1,0.5,0.9) + 分段保真 QuantileLoss（长程 H17–32 去拉平中位数的 q50 pinball，改加谱/FC/差分/相关保真项，固定系数无学习参数），关闭振荡主路径混合。2026-11-16 全量验证四门槛全过，取代纯概率臂（存档 废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json）。全量测试集长程 H17–32 覆盖率 HC 0.810 / MDD 0.797（名义 0.8），宽度 H1→H32 增宽 11.16× / 13.87×，std_ratio 0.662 / 0.652（P0 0.673 / 0.663），PSD形状PCC 0.743 / 0.753。损失口径见 废弃方案与文件/results/模型优化/概率分段保真_全量_20261116/说明/实验总结.md（方案文档已归档），评价见 废弃方案与文件/results/模型优化/概率分段保真_全量_20261116/。",
     "display_name": "概率分段保真分位数回归方案（长程不确定性）",
     "companion_config": "configs/neurotwin.json"
   },
@@ -88,7 +88,7 @@
     "backbone_lr_scale": 0.1,
     "ema_decay": 0.995,
     "amp": true,
-    "checkpoint_dir": "checkpoints/概率分段保真正式模型_20261116",
+    "checkpoint_dir": "checkpoints/概率分段保真正式_20261116",
     "random_context": false,
     "eval_context_length": 64,
     "eval_anchors_per_subject": 8,
@@ -122,25 +122,25 @@
     "primary": "逐时距区间校准：coverage([q0.1,q0.9]) ≈ 名义 0.8，且 width 随 H1→H32 单调增宽（诚实表达长程不可预测性）；长程统计保真（std_ratio/PSD/FC）由本臂中位数承担，median MAE 仅作点参照。",
     "aggregation": "先按锚点计算，再被试内平均，最后跨被试等权。",
     "selection_note": "训练期仍按 staged metric_selection_h32 选 EMA best（与P0同口径）；本臂 long_phase_primary=false 且长程去 q50 pinball，median 受相位不变统计量约束，其 MAE 升至P0口径（H17–32 0.995/0.973），与纯概率臂 median MAE 不可跨比。四门槛（校准/宽度保持/保真补回/逸出）全量判定见 validation_summary。",
-    "validation_summary": "results/模型优化/概率分段保真_全量_20261116/说明/实验总结.md"
+    "validation_summary": "废弃方案与文件/results/模型优化/概率分段保真_全量_20261116/说明/实验总结.md"
   },
   "weights": {
     "initializer": {
-      "path": "checkpoints/概率分段保真正式模型_20261116/neurotwin_pretrain/base_best.pt",
+      "path": "checkpoints/概率分段保真正式_20261116/HC/pretrain_best.pt",
       "sha256": "23635d61dc57ad0cb5ebeccab33808b47b9c28b983fdc0ad0a3943648e9dbf33",
       "epoch": 150,
       "epoch_indexing": "1-based",
       "note": "概率臂 out_proj 为 [3,256]，无法热启动P0的 [1,256]，故 HC 从头训练（--from_scratch，全层可训练）。"
     },
     "pretrain": {
-      "path": "checkpoints/概率分段保真正式模型_20261116/neurotwin_pretrain/base_best.pt",
+      "path": "checkpoints/概率分段保真正式_20261116/HC/pretrain_best.pt",
       "sha256": "23635d61dc57ad0cb5ebeccab33808b47b9c28b983fdc0ad0a3943648e9dbf33",
       "epoch": 150,
       "epoch_indexing": "1-based",
       "note": "分段保真 HC 从头 150 轮 staged 选模 EMA best（best@150）；--probabilistic_fidelity True，长程 H17–32 去 q50 pinball 加谱/FC/差分/相关保真（固定系数）。"
     },
     "finetune": {
-      "path": "checkpoints/概率分段保真正式模型_20261116/neurotwin_finetune/finetuned_best.pt",
+      "path": "checkpoints/概率分段保真正式_20261116/MDD/finetune_best.pt",
       "sha256": "ed2e24b38c5b94cc67da7c0106421fd59cd0803a0abdf319a48bd95f21b6cca4",
       "epoch": 150,
       "epoch_indexing": "1-based",
