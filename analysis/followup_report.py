@@ -144,7 +144,7 @@ GLHMM依赖安装、版本及真实接口检查记录见[隔离环境检查](../
 
 方法补充来源：[HMM-MAR作者推荐的Python工具](https://github.com/OHBA-analysis/HMM-MAR)、[GLHMM MAR模型](https://glhmm.readthedocs.io/en/latest/key_concepts.html)、[Moran空间随机化](https://pmc.ncbi.nlm.nih.gov/articles/PMC7058611/)、[Nilearn AAL索引说明](https://nilearn.github.io/stable/modules/description/aal.html)。原分析方案及文献仍见[方案](../方案计划/可解释与病理分析方案_20261117.md)。
 '''
-    path=ROOT/'docs/分析结果/可解释与病理分析_后续阶段_20261117.md'
+    path=ROOT/'废弃方案与文件/docs/分析结果/可解释与病理分析_后续阶段_20261117.md'
     temp=path.with_suffix('.tmp.md');temp.write_text(text,encoding='utf-8');temp.replace(path)
     plots(out)
 

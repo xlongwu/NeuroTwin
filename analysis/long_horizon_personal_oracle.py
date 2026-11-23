@@ -20,8 +20,8 @@ from model import ROOT
 from utils.condition_schema import file_sha256
 
 DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性末锚点补充_20261116'
-PLAN = ROOT / 'docs/方案计划/长程可预测性末锚点修订方案.md'
-REPORT = ROOT / 'docs/分析结果/长程可预测性末锚点补充_20261116.md'
+PLAN = ROOT / '废弃方案与文件/docs/方案计划/长程可预测性末锚点修订方案.md'
+REPORT = ROOT / '废弃方案与文件/docs/分析结果/长程可预测性末锚点补充_20261116.md'
 SUBSETS = ('全视图', '保留窗不少于64')
 
 

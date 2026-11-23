@@ -488,7 +488,7 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m analysis.interpretability_rep
 
 仅seed=2024；8锚点可能有历史/未来窗口重叠，split-half和ICC不是独立扫描重测信度。短窗ACW存在右删失及选择偏差，已保留删失表；常量序列不插补。所有结果属于输入重要性、个体化评价或横断面观察性关联；不能推断心境转折、因果机制或真实治疗响应。{'用户已要求继续；第一阶段全量归档后按队列自动接续I2/I3/P1/P2与P4。后续状态见同目录的可解释与病理分析_后续阶段_20261117.md；P5仍不启动。' if continuation else '阶段2需要在第一阶段全量验收后由用户确认推进；不自动启动后续分析。'}
 '''
-    path = ROOT / 'docs/分析结果/可解释与病理分析_阶段一_20261117.md'
+    path = ROOT / '废弃方案与文件/docs/分析结果/可解释与病理分析_阶段一_20261117.md'
     path.write_text(text, encoding='utf-8')
     dump(out / '说明/阶段一运行协议.json', PROTOCOL)
 

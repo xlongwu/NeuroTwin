@@ -216,7 +216,7 @@ def main() -> None:
                '输入敏感度': '个体H1–8 MAE对历史的abs(gradient*input)，仅描述性，不是旧置换重要性复现',
                '未复现': '旧健康参照z评分、HC负控与配对病理检验、旧全ROI置换实验；不据本分析给出病理偏离结论'}
     (out / '下游评价汇总.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    write_report(ROOT / 'docs/分析结果/正式模型下游复核_20261116.md', payload, roi_rows)
+    write_report(ROOT / '废弃方案与文件/docs/分析结果/正式模型下游复核_20261116.md', payload, roi_rows)
     print(f'完成：{out}', flush=True)
 
 

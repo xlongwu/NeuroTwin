@@ -30,4 +30,4 @@ python model.py --mode finetune --device cpu
 python model.py --mode finetune --device cpu --config configs/neurotwin_probabilistic.json
 ```
 
-[完整结构](../docs/复现说明/多尺度相位模型结构.md) · [训练与权重](../docs/复现说明/多尺度相位预测实施说明.md)
+[完整结构（本地归档）](../废弃方案与文件/docs/复现说明/多尺度相位模型结构.md) · [训练与权重（本地归档）](../废弃方案与文件/docs/复现说明/多尺度相位预测实施说明.md)

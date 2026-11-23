@@ -389,7 +389,7 @@ def main(args):
         legacy = run_dir/('base_best.pt' if args.mode=='pretrain' else 'finetuned_best.pt')
         if legacy.is_file():
             raise FileNotFoundError(
-                f'续训目录仍使用旧权重名 {legacy.name}；请按 docs/复现说明/权重命名规范.md 改名后再续训')
+                f'续训目录仍使用旧权重名 {legacy.name}；请按 README.md 的权重与状态命名约定改名后再续训')
         raise FileNotFoundError('续训目录缺少原最佳权重')
     try:
         from torch.utils.tensorboard import SummaryWriter

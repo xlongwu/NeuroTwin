@@ -14,7 +14,7 @@ from model import ROOT
 from utils.condition_schema import file_sha256
 
 OUT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价_20261116'
-REPORT = ROOT / 'docs/分析结果/短程可预测性末锚点评价_20261116.md'
+REPORT = ROOT / '废弃方案与文件/docs/分析结果/短程可预测性末锚点评价_20261116.md'
 METHODS = ('被试内岭回归', '类比top1', '类比top5', 'P0', '概率分段保真排序中位数',
            '概率分段保真真中位数通道', '历史纯概率排序中位数')
 

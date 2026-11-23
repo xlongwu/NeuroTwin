@@ -21,7 +21,7 @@ from utils.condition_schema import file_sha256
 
 DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性上限诊断_20261116'
 SOURCE = ROOT / 'results/模型优化/概率分段保真_全量_20261116/评价'
-PLAN = ROOT / 'docs/方案计划/长程可预测性上限诊断方案.md'
+PLAN = ROOT / '废弃方案与文件/docs/方案计划/长程可预测性上限诊断方案.md'
 ARMS = {'P0': 'P0对照', '概率分段保真': '概率保真', '历史纯概率': '纯概率'}
 LAMBDAS = (0.1, 1., 10., 100.)
 FILTERS = ('原始', '主带0.01至0.1Hz', '敏感带0.01至0.08Hz',
@@ -586,7 +586,7 @@ def main() -> None:
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--atlas', type=Path, help='默认读取权重元数据data_root下的AAL116.xlsx')
-    parser.add_argument('--report', type=Path, default=ROOT / 'docs/分析结果/长程可预测性上限诊断_20261116.md')
+    parser.add_argument('--report', type=Path, default=ROOT / '废弃方案与文件/docs/分析结果/长程可预测性上限诊断_20261116.md')
     ns = parser.parse_args()
     for sub in ('中间产物', '表格', '评价', '图片', '说明'):
         (ns.out_dir / sub).mkdir(parents=True, exist_ok=True)

@@ -73,7 +73,7 @@ def main() -> None:
     parser.add_argument('--device', required=True)
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
-    parser.add_argument('--report', type=Path, default=ROOT / 'docs/分析结果/短程H1区间校准试点_20261116.md')
+    parser.add_argument('--report', type=Path, default=ROOT / '废弃方案与文件/docs/分析结果/短程H1区间校准试点_20261116.md')
     ns = parser.parse_args()
     out = ns.out_dir.resolve()
     for sub in ('中间产物', '表格', '评价'):
