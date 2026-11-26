@@ -18,28 +18,42 @@ class ModelEMA:
         self.decay = decay
         for p in self.ema.parameters():
             p.requires_grad_(False)
+        ema_state = self.ema.state_dict()
+        ema_buffers = dict(self.ema.named_buffers())
+        self._buffer_names = [name for name in ema_buffers if name in ema_state]
+        self._ema_tensors = list(self.ema.parameters()) + [ema_buffers[name] for name in self._buffer_names]
+        self._source_model = None
+        self._float_dst, self._float_src = [], []
+        self._other_dst, self._other_src = [], []
 
     @torch.no_grad()
     def update(self, model):
         # torch.compile 包装后 state_dict 键带 '_orig_mod.' 前缀，取内层原模型对齐 EMA 键
         inner = getattr(model, '_orig_mod', model)
-        msd = inner.state_dict()
-        ema_sd = self.ema.state_dict()
-        # _foreach_ 批量融合：避免逐键 mul_/add_ 产生数百次小 kernel launch
-        float_dst, float_src, other_dst, other_src = [], [], [], []
-        for k, v in ema_sd.items():
-            src = msd[k].detach()
-            if v.dtype.is_floating_point:
-                float_dst.append(v)
-                float_src.append(src)
-            else:
-                other_dst.append(v)
-                other_src.append(src)
-        if float_dst:
-            torch._foreach_mul_(float_dst, self.decay)
-            torch._foreach_add_(float_dst, float_src, alpha=1.0 - self.decay)
-        if other_dst:
-            torch._foreach_copy_(other_dst, other_src)
+        if self._source_model is not inner:
+            self._float_dst.clear()
+            self._float_src.clear()
+            self._other_dst.clear()
+            self._other_src.clear()
+            source_buffers = dict(inner.named_buffers())
+            source = list(inner.parameters()) + [source_buffers[name] for name in self._buffer_names]
+            if len(source) != len(self._ema_tensors):
+                raise ValueError('EMA 与模型参数/缓冲数量不一致')
+            self._source_model = inner
+            for dst, src in zip(self._ema_tensors, source):
+                if dst.shape != src.shape or dst.dtype != src.dtype:
+                    raise ValueError('EMA 与模型参数/缓冲形状或精度不一致')
+                if dst.dtype.is_floating_point:
+                    self._float_dst.append(dst)
+                    self._float_src.append(src.detach())
+                else:
+                    self._other_dst.append(dst)
+                    self._other_src.append(src.detach())
+        if self._float_dst:
+            torch._foreach_mul_(self._float_dst, self.decay)
+            torch._foreach_add_(self._float_dst, self._float_src, alpha=1.0 - self.decay)
+        if self._other_dst:
+            torch._foreach_copy_(self._other_dst, self._other_src)
 
 
 def conditioning_module_prefixes(model) -> set:
@@ -132,8 +146,9 @@ def build_scheduler(optimizer, args):
 
 def save_checkpoint(path, model, meta: dict) -> str:
     inner = getattr(model, '_orig_mod', model)
-    torch.save({'state_dict': deepcopy(inner.state_dict()),
-                'arch_version': ARCH_VERSION, 'config': meta}, path)
+    state = {name: tensor.detach().to(device='cpu', copy=True)
+             for name, tensor in inner.state_dict().items()}
+    torch.save({'state_dict': state, 'arch_version': ARCH_VERSION, 'config': meta}, path)
     return str(path)
 
 
@@ -151,9 +166,13 @@ def read_checkpoint(path) -> dict:
 
 
 def load_initial_weights(model, path, args) -> dict:
-    """显式复制相同键；只允许HC→MDD临床字段为新增键。"""
+    """显式复制相同键；允许HC→MDD临床字段和LoRA作为新增参数。"""
     raw = read_checkpoint(path)
     saved, source = raw['config']['args'], raw['state_dict']
+    target = model.state_dict()
+    legacy_phase_constants = {'phase_forecast.bins', 'phase_forecast.future_steps'}
+    source = {key: value for key, value in source.items()
+              if key not in legacy_phase_constants or key in target}
     if saved['mode'] != 'pretrain':
         raise ValueError('HC 初始化及 MDD 微调起点必须为 HC 权重')
     keys = ('num_rois', 'context_max', 'tfm_dim', 'tfm_layers', 'tfm_heads',
@@ -172,12 +191,14 @@ def load_initial_weights(model, path, args) -> dict:
             raise ValueError('HC 热启动条件布局或训练统计量未逐位继承')
     elif source_layout != layout['demo_layout_hash']:
         raise ValueError('HC→MDD 共享三字段布局不匹配')
-    target = model.state_dict()
     extra = sorted(set(source) - set(target))
     new = sorted(set(target) - set(source))
-    new_prefixes = (() if args.mode == 'pretrain' else ('conditioner.delta.',) + tuple(
+    lora_prefixes = tuple(name + '.' for name, module in model.named_modules()
+                          if getattr(module, 'is_lora_adapter', False))
+    condition_prefixes = (() if args.mode == 'pretrain' else ('conditioner.delta.',) + tuple(
         f'conditioner.features.{kind}.{name}.'
         for name in model.conditioner.new_group for kind in ('continuous', 'categorical')))
+    new_prefixes = lora_prefixes + condition_prefixes
     expected_new = {key for key in target if key.startswith(new_prefixes)}
     if extra or set(new) != expected_new:
         raise ValueError(f'初始化存在未登记参数: extra={extra}, new={new}')
@@ -263,7 +284,8 @@ def build_optimizer(model, criterion, args):
     if uncertainty:
         groups.append({'params': uncertainty, 'lr': args.lr_peak,
                        'name': 'loss_uncertainty', 'weight_decay': 0.0})
-    return AdamW(groups, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    fused = all(param.is_cuda for group in groups for param in group['params'])
+    return AdamW(groups, weight_decay=args.weight_decay, betas=(0.9, 0.95), fused=fused)
 
 
 def unfreeze_while_preserving_state(model, optimizer, args) -> tuple:

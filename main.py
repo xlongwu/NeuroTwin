@@ -171,35 +171,47 @@ def build_data_loader(args, base_stats=None, inherit_all=False):
 def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
     model.eval()
     values = defaultdict(lambda: defaultdict(list))
-    losses = defaultdict(list)
+    loss_totals, loss_batches = {}, 0
+    amp = device.type == 'cuda' and bool(getattr(args, 'amp', False))
     for batch in data_loader:
         x, target, mask, anchor, cond = forecast_batch(batch, device)
-        pred, _ = model(x, condition=cond)
-        loss, stats = criterion(pred, target, mask, anchor)
+        with torch.amp.autocast(device_type=device.type, enabled=amp):
+            pred, _ = model(x, condition=cond)
+            loss, stats = criterion(pred, target, mask, anchor)
         for name, val in {**stats, 'metric_total': loss.detach()}.items():
-            losses[name].append(float(val))
+            val = val.detach()
+            loss_totals[name] = loss_totals[name] + val if name in loss_totals else val
+        loss_batches += 1
         point = pred[..., 1] if pred.ndim == 4 else pred
         stages = h32_stage_metrics(point, target, mask, anchor, include_local=True)
         steps = horizon_metrics(point, target, mask, anchor)
-        # 小批量搬到 CPU，避免逐指标触发设备同步。
-        stages = {k:v.cpu().tolist() for k,v in stages.items()}
-        steps = {k:v.cpu().tolist() for k,v in steps.items()}
         for i, sid in enumerate(batch['subj_id']):
             for metric, rows in stages.items():
                 for j, label in enumerate(H32_STAGE_LABELS):
-                    if label == 'H1':
-                        continue
-                    val = rows[i][j]
-                    if math.isfinite(val):
-                        values[f'metric_{metric}_{label.lower()}'][str(sid)].append(val)
+                    if label != 'H1':
+                        values[f'metric_{metric}_{label.lower()}'][str(sid)].append(rows[i, j])
             for metric, rows in steps.items():
-                for j, val in enumerate(rows[i]):
-                    if math.isfinite(val):
-                        values[f'metric_{metric}_h{j+1}'][str(sid)].append(val)
-    metrics = {key:sum(rows)/len(rows) for key,rows in losses.items()}
+                for j in range(rows.shape[1]):
+                    values[f'metric_{metric}_h{j+1}'][str(sid)].append(rows[i, j])
+    pending = []
     for name, subjects in values.items():
-        means = [sum(rows)/len(rows) for rows in subjects.values()]
-        metrics[name] = sum(means)/len(means)
+        for sid, rows in subjects.items():
+            series = torch.stack(rows)
+            finite = torch.isfinite(series)
+            pending.append((name, sid, torch.where(finite, series, 0.).sum(), finite.sum()))
+    summary = [value / loss_batches for value in loss_totals.values()]
+    for _, _, total, count in pending:
+        summary.extend((total, count))
+    host = torch.stack(summary).cpu().tolist()
+    metrics = {key: value for key, value in zip(loss_totals, host)}
+    subject_means = defaultdict(list)
+    cursor = len(metrics)
+    for name, _, total, count in pending:
+        if host[cursor + 1] > 0:
+            subject_means[name].append(host[cursor] / host[cursor + 1])
+        cursor += 2
+    for name, means in subject_means.items():
+        metrics[name] = sum(means) / len(means)
         metrics[f'{name}_n_subjects'] = len(means)
     if getattr(args, 'selection_protocol', None) == 'staged':
         # P2-B：短程波形精度为主、长程只考核相位不变谱形状；psd/pcc 缺失按
@@ -258,6 +270,13 @@ def parse_args(argv=None):
     # 由上方节循环自动提供；此处仅保留 CLI-only 的 P1-A 干预旗标。
     parser.add_argument('--query_scales_reset', type=float, default=None,
                         help='P1-A 加载后把CPM query_scales重置为该正值（保持可训练，续训不重复）')
+    # 参数高效适配为 CLI-only 研究开关，默认关闭以保持正式模型键集不变。
+    parser.add_argument('--lora_rank', type=int, default=0,
+                        help='注意力Q/K/V/O低秩适配秩；0表示关闭LoRA')
+    parser.add_argument('--lora_alpha', type=float, default=16.0,
+                        help='LoRA缩放系数alpha')
+    parser.add_argument('--lora_dropout', type=float, default=0.0,
+                        help='LoRA输入dropout概率')
     # 概率预测变体（CLI-only，不进 configs/neurotwin.json；默认 None=点预测，
     # 键集与正式模型一致；out_proj 形状变化无法热启动正式权重，须从头训练）
     parser.add_argument('--probabilistic', type=str2bool, default=None,
@@ -401,18 +420,22 @@ def main(args):
     label = load_model_config()['_meta']['display_name']
     print(f'[{label}] {args.mode} | run={run_dir} | K64 H32 | batch={args.batch_size}',flush=True)
     epoch_limit = start if progress and progress['early_stopped'] else args.train_epochs
+    trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters())
+                        if p.requires_grad]
     for epoch in range(start,epoch_limit):
         if not unfrozen and epoch>=args.freeze_backbone_epochs:
             set_trainability(model,args.mode,True,last_layers)
             added,names=unfreeze_while_preserving_state(model,optimizer,args)
             scheduler.sync_param_groups()
             unfrozen=True;selector.counter=0
+            trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters())
+                                if p.requires_grad]
             print(f'[unfreeze] epoch={epoch+1} added={added} groups={names}',flush=True)
         set_training_mode(model,unfrozen,last_layers)
         if args.from_scratch:
             model.train()
         train_data.batch_sampler.set_epoch(epoch)
-        train_values=defaultdict(list)
+        train_values, train_batches = {}, 0
         for batch in tqdm(train_data,desc=f'Epoch {epoch+1}/{args.train_epochs}',leave=False):
             optimizer.zero_grad(set_to_none=True)
             x,target,mask,anchor,cond=forecast_batch(batch,device)
@@ -422,19 +445,22 @@ def main(args):
             scaler.scale(loss).backward()
             if args.grad_clip>0:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in list(model.parameters()) + list(criterion.parameters()) if p.requires_grad],args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
             scaler.step(optimizer);scaler.update()
             ema.update(model)
             global_step+=1
-            for k,v in terms.items():train_values[k].append(float(v))
+            for k, v in terms.items():
+                v = v.detach()
+                train_values[k] = train_values[k] + v if k in train_values else v
+            train_batches += 1
         eval_model=ema.ema
         metrics=evaluate_tfm(eval_model,val_data,criterion,device,args)
         raw_metrics = evaluate_tfm(model,val_data,criterion,device,args)
         scheduler.step()
         is_best,score=selector.step(metrics)
         if not unfrozen:selector.counter=0
-        train_metrics={k:sum(v)/len(v) for k,v in train_values.items()}
+        train_metrics = dict(zip(train_values, torch.stack([
+            value / train_batches for value in train_values.values()]).cpu().tolist()))
         meta=dict(args=vars(args),epoch=epoch,epoch_1based=epoch+1,
                   val_metrics=metrics,val_metric=score,condition=bundle,
                   initialization=migration,backbone_unfrozen=unfrozen,

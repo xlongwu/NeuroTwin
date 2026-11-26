@@ -22,7 +22,7 @@ SC 注入约定（§7）：``A_eff`` 由模型级 SoftAnatomicalPrior **一次�
 位置嵌入按前缀切片（第 i 个 patch 恒对应嵌入表的第 i 个位置）。
 """
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -51,7 +51,34 @@ class RMSNorm(nn.Module):
             raise ValueError(
                 f"输入宽度 {d} 超过 RMSNorm 建模宽度 {self.dim}")
         w = self.weight[:d] if d != self.dim else self.weight
-        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps) * w
+        return F.rms_norm(x, (d,), w.to(dtype=x.dtype), self.eps)
+
+
+class LoRAAdapter(nn.Module):
+    """Zero-initialized low-rank residual for an existing linear projection."""
+
+    is_prediction_adapter = True
+    is_lora_adapter = True
+
+    def __init__(self, in_features: int, out_features: int, rank: int,
+                 alpha: float = 16.0, dropout: float = 0.0):
+        super().__init__()
+        if rank <= 0:
+            raise ValueError(f"LoRA rank 必须 > 0，收到 {rank}")
+        if alpha <= 0:
+            raise ValueError(f"LoRA alpha 必须 > 0，收到 {alpha}")
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError(f"LoRA dropout 必须位于 [0,1)，收到 {dropout}")
+        self.rank = int(rank)
+        self.scale = float(alpha) / self.rank
+        self.A = nn.Parameter(torch.empty(self.rank, in_features))
+        self.B = nn.Parameter(torch.zeros(out_features, self.rank))
+        self.dropout = nn.Dropout(dropout)
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.dropout(x)
+        return F.linear(F.linear(x, self.A), self.B) * self.scale
 
 
 class TemporalPatchEmbed(nn.Module):
@@ -112,8 +139,8 @@ class TemporalPatchEmbed(nn.Module):
             x = F.pad(x, (pad, 0))                # 开头补零（归一化空间 ≈ 均值）
         tokens = x.reshape(b, f, n_patch, self.patch_len)
         h = self.norm(self.patch_proj(tokens))
-        h = h + self.roi_embed.view(1, f, 1, self.dim)
-        h = h + self.pos_embed[:n_patch].view(1, 1, n_patch, self.dim)
+        h = h + self.roi_embed.to(dtype=h.dtype).view(1, f, 1, self.dim)
+        h = h + self.pos_embed[:n_patch].to(dtype=h.dtype).view(1, 1, n_patch, self.dim)
         return self.dropout(h)
 
 
@@ -125,16 +152,26 @@ class CausalTemporalAttention(nn.Module):
     [B,F,P,D] → [B*F,P,D] 的 batch 合并 + ``scaled_dot_product_attention``。
     """
 
-    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1):
+    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1,
+                 lora_rank: int = 0, lora_alpha: float = 16.0,
+                 lora_dropout: float = 0.0):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(
                 f"dim({dim}) 必须能被 num_heads({num_heads}) 整除")
+        if lora_rank < 0:
+            raise ValueError(f"LoRA rank 必须 >= 0，收到 {lora_rank}")
         self.dim = int(dim)
         self.num_heads = int(num_heads)
         self.head_dim = self.dim // self.num_heads
         self.qkv = nn.Linear(self.dim, self.dim * 3)
         self.out_proj = nn.Linear(self.dim, self.dim)
+        self.lora_qkv = (LoRAAdapter(self.dim, self.dim * 3, lora_rank,
+                                     lora_alpha, lora_dropout)
+                         if lora_rank > 0 else None)
+        self.lora_out = (LoRAAdapter(self.dim, self.dim, lora_rank,
+                                     lora_alpha, lora_dropout)
+                         if lora_rank > 0 else None)
         self.dropout = float(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -145,7 +182,10 @@ class CausalTemporalAttention(nn.Module):
             [B, F, P, D]（token 已聚合其因果历史上下文）
         """
         b, f, p, d = x.shape
-        qkv = self.qkv(x).reshape(b * f, p, 3, self.num_heads, self.head_dim)
+        qkv = self.qkv(x)
+        if self.lora_qkv is not None:
+            qkv = qkv + self.lora_qkv(x)
+        qkv = qkv.reshape(b * f, p, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)   # 各 [B*F, h, P, d]
         # 把 ROI 折进 head 维：[B*F,h,P,d] → [B,F*h,P,d]。纯等价变形（SDPA 对每个
         # (batch, head) 对独立计算，逐 ROI 独立注意的语义不变），但 attention 的
@@ -163,6 +203,8 @@ class CausalTemporalAttention(nn.Module):
         out = out.reshape(b, f, self.num_heads, p, self.head_dim) \
                  .permute(0, 1, 3, 2, 4).reshape(b * f, p, self.dim)
         out = self.out_proj(out)
+        if self.lora_out is not None:
+            out = out + self.lora_out(out)
         return out.view(b, f, p, d)
 
 
@@ -184,25 +226,37 @@ class SCGuidedROIAttention(nn.Module):
 
     LOG_EPS = 1e-6
 
-    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1):
+    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1,
+                 lora_rank: int = 0, lora_alpha: float = 16.0,
+                 lora_dropout: float = 0.0):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(
                 f"dim({dim}) 必须能被 num_heads({num_heads}) 整除")
+        if lora_rank < 0:
+            raise ValueError(f"LoRA rank 必须 >= 0，收到 {lora_rank}")
         self.dim = int(dim)
         self.num_heads = int(num_heads)
         self.head_dim = self.dim // self.num_heads
         self.qkv = nn.Linear(self.dim, self.dim * 3)
         self.out_proj = nn.Linear(self.dim, self.dim)
+        self.lora_qkv = (LoRAAdapter(self.dim, self.dim * 3, lora_rank,
+                                     lora_alpha, lora_dropout)
+                         if lora_rank > 0 else None)
+        self.lora_out = (LoRAAdapter(self.dim, self.dim, lora_rank,
+                                     lora_alpha, lora_dropout)
+                         if lora_rank > 0 else None)
         # 逐头结构偏置标量 β（初始 1.0，方案 §6.2 的显式系数）
         self.beta = nn.Parameter(torch.ones(self.num_heads))
         self.attn_drop = float(dropout)
 
-    def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, adj: torch.Tensor,
+                log_adj: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Args:
             x:   [B, F, P, D]
             adj: [B, F, F] 结构先验 A_eff（模型级共享；要求非负）
+            log_adj: 可选的共享 ``log(eps + adj)``，避免各层重复计算。
         Returns:
             [B, F, P, D]
         """
@@ -216,21 +270,32 @@ class SCGuidedROIAttention(nn.Module):
                 f"A_eff 形状 {tuple(adj.shape)} 与输入 {(b, f, f)} 不一致")
         # [B,F,P,D] → [B*P,F,D]：先把 patch 维换到 batch 位再折叠，
         # 直接 reshape 会把 (B,F) 与 P 交错，令 ROI 轴混合串扰不同 patch
-        qkv = self.qkv(x).permute(0, 2, 1, 3).reshape(
+        qkv = self.qkv(x)
+        if self.lora_qkv is not None:
+            qkv = qkv + self.lora_qkv(x)
+        qkv = qkv.permute(0, 2, 1, 3).reshape(
             b * p, f, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)   # 各 [B*P, h, F, d]
-        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
-        # [B*P,h,F,F] ← [B,1,1,F,F] 广播加性结构偏置（逐头独立 β）
-        bias = torch.log((adj + self.LOG_EPS).clamp_min(0.0))
-        scores = scores.view(b, p, self.num_heads, f, f) \
-            + bias.view(b, 1, 1, f, f) \
-            * self.beta.view(1, 1, self.num_heads, 1, 1)
-        attn = F.softmax(scores.flatten(0, 1), dim=-1)   # [(B*P), h, F, F]
-        if self.attn_drop > 0 and self.training:
-            attn = F.dropout(attn, p=self.attn_drop)
-        out = torch.matmul(attn, v)                      # [B*P, h, F, d]
-        out = out.transpose(1, 2).reshape(b * p, f, self.dim)
-        out = self.out_proj(out)                         # [B*P, F, D]
+        q = q.reshape(b, p, self.num_heads, f, self.head_dim).flatten(1, 2)
+        k = k.reshape(b, p, self.num_heads, f, self.head_dim).flatten(1, 2)
+        v = v.reshape(b, p, self.num_heads, f, self.head_dim).flatten(1, 2)
+        if log_adj is None:
+            log_adj = torch.log((adj + self.LOG_EPS).clamp_min(0.0))
+        if tuple(log_adj.shape) != (b, f, f):
+            raise ValueError(
+                f"log_adj 形状 {tuple(log_adj.shape)} 与输入 {(b, f, f)} 不一致")
+        attn_bias = log_adj[:, None, None] * self.beta.to(dtype=q.dtype).view(
+            1, 1, self.num_heads, 1, 1)
+        attn_bias = attn_bias.expand(b, p, self.num_heads, f, f).reshape(
+            b, p * self.num_heads, f, f)
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_bias,
+            dropout_p=(self.attn_drop if self.training else 0.0))
+        out = out.reshape(b, p, self.num_heads, f, self.head_dim) \
+                 .permute(0, 1, 3, 2, 4).reshape(b * p, f, self.dim)
+        out = self.out_proj(out)
+        if self.lora_out is not None:
+            out = out + self.lora_out(out)
         return out.view(b, p, f, self.dim).permute(0, 2, 1, 3)
 
 
@@ -246,12 +311,15 @@ class TFMEncoderBlock(nn.Module):
     """
 
     def __init__(self, dim: int, num_heads: int = 4, ff_ratio: int = 4,
-                 dropout: float = 0.1):
+                 dropout: float = 0.1, lora_rank: int = 0,
+                 lora_alpha: float = 16.0, lora_dropout: float = 0.0):
         super().__init__()
         self.norm_temporal = RMSNorm(dim)
-        self.attn_temporal = CausalTemporalAttention(dim, num_heads, dropout)
+        self.attn_temporal = CausalTemporalAttention(
+            dim, num_heads, dropout, lora_rank, lora_alpha, lora_dropout)
         self.norm_roi = RMSNorm(dim)
-        self.attn_roi = SCGuidedROIAttention(dim, num_heads, dropout)
+        self.attn_roi = SCGuidedROIAttention(
+            dim, num_heads, dropout, lora_rank, lora_alpha, lora_dropout)
         self.norm_ffn = RMSNorm(dim)
         ff_dim = int(ff_ratio) * dim
         self.ffn = nn.Sequential(
@@ -259,12 +327,13 @@ class TFMEncoderBlock(nn.Module):
             nn.Linear(ff_dim, dim))
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, adj: torch.Tensor,
+                log_adj: Optional[torch.Tensor] = None) -> torch.Tensor:
         """x [B,F,P,D]，adj [B,F,F] → [B,F,P,D]。"""
         n_t = self.norm_temporal(x)
         h = x + self.dropout(self.attn_temporal(n_t))
         n_r = self.norm_roi(h)
-        h = h + self.dropout(self.attn_roi(n_r, adj))
+        h = h + self.dropout(self.attn_roi(n_r, adj, log_adj))
         n_f = self.norm_ffn(h)
         return h + self.dropout(self.ffn(n_f))
 

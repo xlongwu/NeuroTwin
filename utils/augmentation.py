@@ -39,31 +39,45 @@ class BrainSignalAugmentation:
         self.enable_scale = enable_scale
         self.enable_channel_drop = enable_channel_drop
         self.enable_time_mask = enable_time_mask
+        # 开关与强度在构造期一次性求值，避免每个样本重复分支判断。
+        self._noise_enabled = bool(enable_noise and noise_std > 0)
+        self._scale_enabled = bool(enable_scale and scale_std > 0)
+        self._channel_drop_enabled = bool(enable_channel_drop and channel_drop_prob > 0)
+        self._time_mask_enabled = bool(enable_time_mask and time_mask_prob > 0)
+        self._any_enabled = any((self._noise_enabled, self._scale_enabled,
+                                 self._channel_drop_enabled, self._time_mask_enabled))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim != 3:
             raise ValueError(f"Expected x [F, W, S], got {tuple(x.shape)}")
+        if not self._any_enabled:
+            return x
 
-        x = x.clone()
+        original = x
         f, _, s = x.shape
 
-        if self.enable_scale and self.scale_std > 0:
+        if self._scale_enabled:
             scale = 1.0 + torch.randn(f, 1, 1, device=x.device, dtype=x.dtype) * self.scale_std
             scale = scale.clamp(0.8, 1.2)
             x = x * scale
 
-        if self.enable_noise and self.noise_std > 0:
+        if self._noise_enabled:
+            # 加法本身分配新存储，纯噪声分支无需先 clone。
             x = x + torch.randn_like(x) * self.noise_std
 
-        if self.enable_channel_drop and self.channel_drop_prob > 0:
+        if self._channel_drop_enabled:
             mask = (torch.rand(f, 1, 1, device=x.device) > self.channel_drop_prob).to(dtype=x.dtype)
             x = x * mask
 
-        if self.enable_time_mask and self.time_mask_prob > 0 and torch.rand(1).item() < self.time_mask_prob:
-            max_mask = max(1, int(round(s * self.max_mask_ratio)))
-            mask_len = int(torch.randint(1, max_mask + 1, (1,)).item())
-            start = int(torch.randint(0, max(1, s - mask_len + 1), (1,)).item())
-            fill_value = x.mean(dim=-1, keepdim=True)
-            x[:, :, start:start + mask_len] = fill_value.expand(-1, -1, mask_len)
+        if self._time_mask_enabled:
+            # 时间掩码需要原地写入；若此前没有乘法/加法生成新张量，先隔离输入。
+            if x is original:
+                x = x.clone()
+            if torch.rand(1).item() < self.time_mask_prob:
+                max_mask = max(1, int(round(s * self.max_mask_ratio)))
+                mask_len = int(torch.randint(1, max_mask + 1, (1,)).item())
+                start = int(torch.randint(0, max(1, s - mask_len + 1), (1,)).item())
+                fill_value = x.mean(dim=-1, keepdim=True)
+                x[:, :, start:start + mask_len] = fill_value.expand(-1, -1, mask_len)
 
         return x

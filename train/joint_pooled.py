@@ -20,6 +20,11 @@ from utils.condition_schema import audit_unseen_codes, fit_condition_stats, sche
 from utils.dataloader import CONDITION_FILE_BY_MODE, load_condition_table
 
 
+# 关闭全部训练期增强；None 会被 BrainSignalAugmentation 当成空配置并使用默认增强。
+AUGMENTATION_OFF = dict(noise_std=0.0, scale_std=0.0, channel_drop_prob=0.0,
+                        time_mask_prob=0.0, max_mask_ratio=0.0)
+
+
 def pooled_condition_stats(root, splits):
     group = 'hc3'
     specs = schema_for(group)
@@ -51,6 +56,8 @@ def build_components(args, splits):
         saved.freeze_backbone_epochs = 0
         saved.unfreeze_last_layers = saved.tfm_layers
         saved.seed = args.seed
+        if args.no_augmentation:
+            saved.augmentation = dict(AUGMENTATION_OFF)
         saved_args[mode] = saved
         owner = build_data_loader(saved, stats, inherit_all=True)
         for part in ('train', 'val', 'test'):
@@ -93,6 +100,8 @@ def main():
     parser.add_argument('--rank', type=int, default=6)
     parser.add_argument('--seed', type=int, default=2024)
     parser.add_argument('--samples', type=int, default=24)
+    parser.add_argument('--no_augmentation', action='store_true',
+                        help='关闭 noise/scale/channel_drop/time_mask 全部训练期数据增强')
     args = parser.parse_args()
     if min(args.epochs, args.patience, args.batch_size, args.cache_batch, args.samples) < 1:
         parser.error('训练预算、batch、patience 与采样数必须为正')
@@ -106,6 +115,9 @@ def main():
         torch.cuda.set_device(device)
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError('当前 CUDA 设备不支持训练使用的 bfloat16')
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     dataset = {mode: data_identity(args.data_root, mode) for mode in MODES}
     splits = {mode: json.loads((args.data_root / f'subject_split_{mode}.json').read_text(encoding='utf-8'))

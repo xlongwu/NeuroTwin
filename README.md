@@ -29,7 +29,7 @@ models/             主干模块（TFM、多尺度、相位、图先验、条件
 train/              损失、优化器、训练状态、指标与研究脚本
 analysis/           评价、概率校准、机制分析与可解释性模块
 experiments/        仅保留包声明（历史消融框架已归档）
-scripts/            train.sh / pretrain.sh / finetune.sh
+scripts/            train.sh / pretrain.sh / finetune.sh / joint_pooled_noaug.sh
 tests/              pytest 测试
 results/            保留的数据分析（评价产物不入库）
 checkpoints/        正式权重（按实验目录组织）
@@ -121,6 +121,31 @@ python main.py --mode finetune --data_root /path/to/Neurotwin_data \
 ```
 
 概率臂通过 CLI 门控：`--probabilistic True --probabilistic_fidelity True --long_phase_primary False`。
+
+### LoRA MDD 小样本适配（研究入口）
+
+显式设置 `--lora_rank 8` 后，注意力 Q/K/V/O 投影会加入零初始化低秩旁路；默认 `lora_rank=0` 时模型与旧权重完全兼容。LoRA 参数在冻结主干阶段保持可训练。
+
+```bash
+PYTHON=/path/to/python3.11 DATA_ROOT=/path/to/Neurotwin_data DEVICE=cuda:0 \
+CHECKPOINT_DIR=checkpoints/MDD_LoRA_r8_新实验 \
+HC_WEIGHT=checkpoints/去数据增强基准_20261121/HC/pretrain_best.pt \
+bash scripts/finetune.sh --lora_rank 8 --lora_alpha 16 --lora_dropout 0 \
+  --cond_dropout_p 0 \
+  --augmentation '{"noise_std":0.0,"scale_std":0.0,"channel_drop_prob":0.0,"time_mask_prob":0.0,"max_mask_ratio":0.0}'
+```
+
+### 无数据增强 HC+MDD 合训（研究入口）
+
+随机初始化联合轨迹模型，从第一轮起混合 HC 与 MDD 训练窗，共享 `hc3` 性别/年龄/教育三字段条件；`--no_augmentation` 关闭 noise、scale、channel dropout 与 time mask 全部训练期增强。该入口为研究对照，不属于正式 P0/概率输出协议。
+
+```bash
+DATA_ROOT=/path/to/Neurotwin_data DEVICE=cuda:0 \
+  OUT=checkpoints/HC_MDD联合无增强_20261123 \
+  bash scripts/joint_pooled_noaug.sh --epochs 500 --patience 12 --batch-size 96
+```
+
+输出目录写入 `运行协议.json`、`joint_best.pt`、逐轮损失、续训状态与自动评价；相同 `OUT` 仅在参数与数据身份一致时可续训，协议变化需换新目录。TensorBoard 日志位于 `OUT/tensorboard`。
 
 ### 关键参数
 

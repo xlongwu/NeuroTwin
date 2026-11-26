@@ -71,28 +71,29 @@ class JointDistribution:
         scaled_loading = loading.transpose(-1, -2) / self.noise_variance
         gram = scaled_loading @ loading
         residual = (target - self.center) / self.horizon_scale
+        projected_residual = scaled_loading @ residual
         diag_log_det = self.noise_variance.log().sum()
-        nll = []
+        posterior_means, whitened_terms, log_dets = [], [], []
         for h in range(residual.shape[-1]):
             prior = transition @ covariance @ transpose + innovation
             mean = transition @ mean
             chol_prior = torch.linalg.cholesky_ex(prior).L
             chol_post = torch.linalg.cholesky_ex(torch.cholesky_inverse(chol_prior) + gram).L
             covariance = torch.cholesky_inverse(chol_post)
-            error = residual[..., h, None] - loading @ mean
-            coefficient = scaled_loading @ error
+            coefficient = projected_residual[..., h, None] - gram @ mean
             change = covariance @ coefficient
-            corrected = error - loading @ change
             whitened = torch.linalg.solve_triangular(chol_prior, change, upper=False)
-            mahalanobis = ((corrected.squeeze(-1).square() / self.noise_variance).sum(-1)
-                           + whitened.square().sum((-2, -1)))
-            log_det = diag_log_det + 2 * (
+            whitened_terms.append(whitened.square().sum((-2, -1)))
+            log_dets.append(diag_log_det + 2 * (
                 chol_prior.diagonal(dim1=-2, dim2=-1).log().sum(-1)
-                + chol_post.diagonal(dim1=-2, dim2=-1).log().sum(-1))
-            nll.append(.5 * ((mahalanobis + log_det) / target.shape[1]
-                             + 2 * self.horizon_scale[h].log() + math.log(2 * math.pi)))
+                + chol_post.diagonal(dim1=-2, dim2=-1).log().sum(-1)))
             mean = mean + change
-        return torch.stack(nll, -1)
+            posterior_means.append(mean)
+        corrected = residual - torch.bmm(loading, torch.cat(posterior_means, -1))
+        mahalanobis = ((corrected.square() / self.noise_variance[..., None]).sum(-2)
+                       + torch.stack(whitened_terms, -1))
+        return .5 * ((mahalanobis + torch.stack(log_dets, -1)) / target.shape[1]
+                     + 2 * self.horizon_scale.log() + math.log(2 * math.pi))
 
     def sample(self, count: int, generator=None, *, independent=False) -> torch.Tensor:
         """[S,B,F,H]. The independent comparison preserves every marginal."""

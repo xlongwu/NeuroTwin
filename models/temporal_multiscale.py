@@ -15,17 +15,18 @@ class CausalTemporalBlock(nn.Module):
         self.mix = nn.Conv1d(channels, channels, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 归一化只沿通道，不能使用会混合未来时间点的 GroupNorm。
-        z = self.norm(x.transpose(1, 2))
-        k, dilation = z.shape[1], self.conv.dilation[0]
-        padded = F.pad(z, (0, 0, self.left_pad, 0))
-        # 与左填充的扩张Conv1d完全相同；避开CuDNN确定性的大batch慢路径。
-        # 保留Conv1d参数名/形状，使已有实验状态可严格恢复。
-        windows = torch.cat([padded[:, j*dilation:j*dilation+k] for j in range(3)], -1)
-        weight = self.conv.weight.permute(0, 2, 1).reshape(self.conv.out_channels, -1)
-        z = F.silu(F.linear(windows, weight, self.conv.bias))
+        # channels-last [N,K,C]；三个切片直接累加，避免拼接和反向保存三倍激活。
+        normed = self.norm(x)
+        k, dilation = normed.shape[1], self.conv.dilation[0]
+        z = F.linear(normed, self.conv.weight[..., 2], self.conv.bias)
+        for tap in (0, 1):
+            offset = (2 - tap) * dilation
+            if offset < k:
+                z[:, offset:] = z[:, offset:] + F.linear(
+                    normed[:, :k - offset], self.conv.weight[..., tap])
+        z = F.silu(z)
         z = F.linear(z, self.mix.weight[..., 0], self.mix.bias)
-        return x + z.transpose(1, 2)
+        return x + z
 
 
 class MultiScaleTemporalEncoder(nn.Module):
@@ -40,10 +41,10 @@ class MultiScaleTemporalEncoder(nn.Module):
         self.out_norm = RMSNorm(dim)
 
     def temporal_features(self, history: torch.Tensor) -> list[torch.Tensor]:
-        """逐时刻因果特征 [B*F,C,K]，供编码和因果性检查共用。"""
+        """逐时刻因果特征 [B*F,K,C]，供编码和因果性检查共用。"""
         b, f, k = history.shape
         z = F.linear(history.reshape(b*f, k, 1), self.input_proj.weight[..., 0],
-                     self.input_proj.bias).transpose(1, 2)
+                     self.input_proj.bias)
         features = [z]
         for block in self.blocks:
             z = block(z)
@@ -53,5 +54,5 @@ class MultiScaleTemporalEncoder(nn.Module):
     def forward(self, history: torch.Tensor) -> torch.Tensor:
         b, f, _ = history.shape
         features = self.temporal_features(history)
-        summary = torch.cat([z[..., -1] for z in features] + [features[-1].mean(-1)], -1)
+        summary = torch.cat([z[:, -1] for z in features] + [features[-1].mean(1)], -1)
         return self.out_norm(self.out_proj(summary)).reshape(b, f, -1)

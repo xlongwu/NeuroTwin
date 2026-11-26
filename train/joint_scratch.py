@@ -52,7 +52,10 @@ def transfer_hc(model, hc):
         hc['condition']['meta']['layout_hash'] != encoder.layout()['demo_layout_hash']
     ):
         raise ValueError('HC 初始化或共享人口学字段契约不一致')
-    source, target = hc['state_dict'], model.state_dict()
+    target = model.state_dict()
+    legacy_phase_constants = {'backbone.phase_forecast.bins', 'backbone.phase_forecast.future_steps'}
+    source = {key: value for key, value in hc['state_dict'].items()
+              if key not in legacy_phase_constants or key in target}
     prefixes = ('backbone.conditioner.delta.',) + tuple(
         f'backbone.conditioner.features.{kind}.{name}.'
         for name in encoder.new_group for kind in ('continuous', 'categorical'))
@@ -140,7 +143,8 @@ def train_model(model, criterion, saved, bundle, owner, args, protocol):
     train = DataLoader(owner.train_dataset, batch_size=args.batch_size, shuffle=True, generator=generator,
                        pin_memory=device.type == 'cuda')
     optimizer = torch.optim.AdamW(model.parameters(), lr=saved.lr_peak,
-                                 weight_decay=saved.weight_decay, betas=(.9, .95))
+                                 weight_decay=saved.weight_decay, betas=(.9, .95),
+                                 fused=device.type == 'cuda')
     scheduler = build_scheduler(optimizer, saved)
     scaler = torch.amp.GradScaler('cuda', enabled=False)
     ema = ModelEMA(model, decay=saved.ema_decay)
@@ -304,6 +308,9 @@ def main():
             raise RuntimeError('当前环境无法连接 CUDA')
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError('当前 CUDA 设备不支持训练使用的 bfloat16')
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     protocol = dict(training_order=['HC_random', 'MDD_from_HC_best'],
                     dataset={mode: data_identity(args.data_root, mode) for mode in MODES},
                     settings={key: val for key, val in vars(args).items()

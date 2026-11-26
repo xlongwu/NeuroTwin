@@ -21,17 +21,31 @@ def small_model(**kwargs):
                         dropout=0., multiscale_channels=8, **kwargs)
 
 
+def test_phase_constants_are_nonpersistent_and_legacy_state_loads():
+    phase = LocalGlobalPhaseForecast(dim=16)
+    state = phase.state_dict()
+    assert 'bins' not in state and 'future_steps' not in state
+    assert not any(name in state for name in ('window_cos', 'window_sin', 'resolvable',
+                                               'horizon_coordinates', 'future_phase'))
+    legacy = dict(state, bins=phase.bins.clone(), future_steps=phase.future_steps.clone())
+    phase.load_state_dict(legacy, strict=True)
+    corrupted = dict(legacy, bins=phase.bins + 1)
+    with pytest.raises(ValueError, match='相位常量'):
+        phase.load_state_dict(corrupted, strict=True)
+
+
 def test_window_coefficients_share_last_frame_phase_and_slow_mode_uses_global():
     torch.manual_seed(2024)
     phase = LocalGlobalPhaseForecast(dim=16)
     t = torch.arange(64)
     x = torch.cos(2*math.pi*4*t/64 + .7).view(1, 1, 64)
     coeff = phase.window_coefficients(x)
+    complex_coeff = coeff[..., 0] + 1j * coeff[..., 1]
     expected = torch.polar(torch.tensor(.5), torch.tensor(2*math.pi*4*63/64 + .7))
-    torch.testing.assert_close(coeff[0, 0, :, 3], expected.expand(3), atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(complex_coeff[0, 0, :, 3], expected.expand(3), atol=2e-6, rtol=2e-6)
     full = torch.fft.rfft(x, dim=-1, norm='forward')[..., 1:phase.modes+1]
     rotation = 2*math.pi*phase.bins*63/64
-    torch.testing.assert_close(coeff[..., -1, :], full*torch.polar(torch.ones_like(rotation), rotation),
+    torch.testing.assert_close(complex_coeff[..., -1, :], full*torch.polar(torch.ones_like(rotation), rotation),
                                atol=2e-6, rtol=2e-6)
     # 只保留最慢一个模式时，仅K64能覆盖一个周期；任意scale logits都不能改变它。
     slow = LocalGlobalPhaseForecast(dim=16, modes=1)
@@ -71,7 +85,8 @@ def test_v2_forward_backward_zero_input_and_bounded_oscillation():
     phase = m.phase_forecast
     normalized = torch.randn(2, 3, 64)
     _, osc = phase(normalized, torch.randn(2, 3, 16))
-    bound = 3*phase.window_coefficients(normalized).abs().amax(-2).sum(-1)
+    bound = 3*torch.linalg.vector_norm(
+        phase.window_coefficients(normalized), dim=-1).amax(-2).sum(-1)
     assert (osc.abs() <= bound[..., None]+1e-5).all()
     z = torch.zeros(2, 3, 64, requires_grad=True)
     features, osc = phase(z, torch.zeros(2, 3, 16))

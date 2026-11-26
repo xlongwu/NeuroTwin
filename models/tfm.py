@@ -12,7 +12,8 @@ from models.conditioning import ARMS, ConditioningConfig, build_condition_encode
 from models.graph_prior import SoftAnatomicalPrior
 from models.temporal_multiscale import MultiScaleTemporalEncoder, CausalTemporalBlock
 from models.phase_forecast import LocalGlobalPhaseForecast
-from models.tfm_backbone import RMSNorm, TFMEncoderBlock, TemporalPatchEmbed, build_context_grid
+from models.tfm_backbone import (RMSNorm, SCGuidedROIAttention, TFMEncoderBlock,
+                                 TemporalPatchEmbed, build_context_grid)
 
 # 概率预测变体的分位数水平（中位数索引 1）；仅 probabilistic=True 时启用。
 QUANTILES = (0.1, 0.5, 0.9)
@@ -94,10 +95,11 @@ class DynamicForecastAdapter(nn.Module):
 
     def forward(self, context: torch.Tensor, roi_embed: torch.Tensor,
                 state: torch.Tensor, phase: torch.Tensor) -> tuple:
-        memory = self.memory_proj(state) + roi_embed[None]
-        delta = (self.query_scales[0]*self.multiscale_query(state).unsqueeze(2)
-                 + self.query_scales[1]*self.phase_query(phase))
-        return memory, delta, self.memory_logit.sigmoid()
+        memory = self.memory_proj(state) + roi_embed.to(dtype=state.dtype)[None]
+        scales = self.query_scales.to(dtype=state.dtype)
+        delta = (scales[0]*self.multiscale_query(state).unsqueeze(2)
+                 + scales[1]*self.phase_query(phase))
+        return memory, delta, self.memory_logit.to(dtype=state.dtype).sigmoid()
 
 
 class FutureTemporalAdapter(nn.Module):
@@ -113,7 +115,7 @@ class FutureTemporalAdapter(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, f, h, d = x.shape
-        z = self.blocks(x.reshape(b*f, h, d).transpose(1, 2)).transpose(1, 2)
+        z = self.blocks(x.reshape(b*f, h, d))
         return x + self.out_proj(z).reshape(b, f, h, d)
 
 
@@ -146,6 +148,10 @@ class CPMHorizonHead(nn.Module):
         self.horizon = int(horizon)
         self.num_quantiles = None if num_quantiles is None else int(num_quantiles)
         self.horizon_embed = nn.Parameter(torch.zeros(self.horizon, self.dim))
+        h_norm = torch.arange(1, self.horizon + 1, dtype=torch.float32) / self.horizon
+        self.register_buffer('_horizon_alpha_buf',
+                             1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10),
+                             persistent=False)
         nn.init.trunc_normal_(self.horizon_embed, std=0.02)
 
         self.layers = nn.ModuleList()
@@ -184,7 +190,8 @@ class CPMHorizonHead(nn.Module):
         b, f, p, d = context.shape
         h_out = self.horizon
         # 查询 [B, F, H, D] = e^ROI + e^horizon
-        q = roi_embed.view(1, f, 1, d) + self.horizon_embed.view(1, 1, h_out, d)
+        q = (roi_embed.to(dtype=context.dtype).view(1, f, 1, d)
+             + self.horizon_embed.to(dtype=context.dtype).view(1, 1, h_out, d))
         queries = q.expand(b, f, h_out, d)
         extra_memory, delta, memory_scale = self.dynamic_adapter(
             context, roi_embed, multiscale_state, phase_features)
@@ -241,7 +248,7 @@ class _CrossAttention(nn.Module):
         split = kh.shape[2] - extra_memory_count
         out = F.scaled_dot_product_attention(qh, kh[:, :, :split], vh[:, :, :split], dropout_p=dropout)
         extra = F.scaled_dot_product_attention(qh, kh[:, :, split:], vh[:, :, split:], dropout_p=dropout)
-        out = out + memory_scale * extra
+        out = out + memory_scale.to(dtype=out.dtype) * extra
         out = out.transpose(1, 2).reshape(b, nq, self.dim)
         return self.out_proj(out)
 
@@ -262,7 +269,9 @@ class NeuroTwinTFM(nn.Module):
                  multiscale_channels: int = 64,
                  phase_modes: int = 13, tr_seconds: float = 2.,
                  long_phase_primary: Optional[bool] = None,
-                 probabilistic: Optional[bool] = None):
+                 probabilistic: Optional[bool] = None,
+                 lora_rank: int = 0, lora_alpha: float = 16.0,
+                 lora_dropout: float = 0.0):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -270,6 +279,8 @@ class NeuroTwinTFM(nn.Module):
         self.patch_len, self.dim = int(patch_len), int(dim)
         self.cpm_horizon = int(cpm_horizon)
         self.use_revin = bool(use_revin)
+        self.register_buffer('_roi_eye', torch.eye(self.features, dtype=torch.bool),
+                             persistent=False)
         # P0-B 长程主路径切换：纯属性（非参数/缓冲），不进 state_dict，
         # 旧权重反射重建时缺省 None→False 保持原混合行为。
         self.long_phase_primary = bool(long_phase_primary)
@@ -305,7 +316,9 @@ class NeuroTwinTFM(nn.Module):
             features=features, context_max=context_max, patch_len=patch_len,
             dim=dim, dropout=dropout)
         self.blocks = nn.ModuleList([
-            TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio, dropout=dropout)
+            TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio,
+                            dropout=dropout, lora_rank=lora_rank,
+                            lora_alpha=lora_alpha, lora_dropout=lora_dropout)
             for _ in range(num_layers)])
         self.final_norm = RMSNorm(dim)
         self.cpm_head = CPMHorizonHead(
@@ -333,24 +346,22 @@ class NeuroTwinTFM(nn.Module):
         num = torch.bmm(r, r.transpose(1, 2))
         denom = torch.sqrt((r * r).sum(-1, keepdim=True) + 1e-6)
         corr = num / (denom * denom.transpose(1, 2))
-        eye = torch.eye(x_grid.shape[1], dtype=torch.bool, device=x_grid.device)
-        return corr.masked_fill(eye, 0.0)
+        return corr.masked_fill(self._roi_eye, 0.0)
 
     def _history_fc_adj(self, x_grid: torch.Tensor) -> torch.Tensor:
         return self._history_fc_signed(x_grid).abs()
 
     def _encode(self, x_grid: torch.Tensor):
         graph = self.sc_prior(x_grid.unsqueeze(2), self._history_fc_adj(x_grid))
+        log_adj = torch.log((graph['A_eff'] + SCGuidedROIAttention.LOG_EPS).clamp_min(0.0))
         tokens = self.patch_embed(x_grid)
         for block in self.blocks:
-            tokens = block(tokens, graph['A_eff'])
+            tokens = block(tokens, graph['A_eff'], log_adj)
         return self.final_norm(tokens), graph
 
     def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
         """P0-B 无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
-        h_norm = torch.arange(1, self.cpm_horizon + 1, device=reference.device,
-                              dtype=reference.dtype) / self.cpm_horizon
-        return 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10)
+        return self.cpm_head._horizon_alpha_buf.to(dtype=reference.dtype)
 
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,

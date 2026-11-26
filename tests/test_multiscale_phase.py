@@ -26,7 +26,7 @@ def test_multiscale_temporal_blocks_are_causal_and_latest_state_is_used():
     x = torch.randn(2, 4, 64)
     altered = x.clone(); altered[..., 41:] += 20
     for before, after in zip(encoder.temporal_features(x), encoder.temporal_features(altered)):
-        torch.testing.assert_close(before[..., :41], after[..., :41], rtol=0, atol=0)
+        torch.testing.assert_close(before[:, :41], after[:, :41], rtol=0, atol=0)
     assert not torch.allclose(encoder(x), encoder(altered))
 
 
@@ -35,10 +35,11 @@ def test_causal_window_linear_matches_conv_values_and_gradients(dilation):
     from torch.nn import functional as F
     torch.manual_seed(2024)
     block = CausalTemporalBlock(8, dilation).double()
-    x = torch.randn(2, 8, 64, dtype=torch.float64, requires_grad=True)
+    x = torch.randn(2, 64, 8, dtype=torch.float64, requires_grad=True)
     actual = block(x)
-    normed = block.norm(x.transpose(1, 2)).transpose(1, 2)
-    reference = x + block.mix(F.silu(block.conv(F.pad(normed, (2*dilation, 0)))))
+    normed = block.norm(x)
+    reference = x + block.mix(F.silu(block.conv(
+        F.pad(normed.transpose(1, 2), (2*dilation, 0))))).transpose(1, 2)
     torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
     inputs = (x, *block.parameters())
     ga = torch.autograd.grad(actual.square().mean(), inputs, retain_graph=True)

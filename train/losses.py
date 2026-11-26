@@ -1,6 +1,8 @@
 # coding=utf-8
 """V2六项预测损失：时距加权重建、FC、频域、差分及全局/局部相关。"""
 import math
+from functools import lru_cache
+
 import torch
 import torch.nn as nn
 
@@ -23,14 +25,10 @@ def spatial_pcc(pred: torch.Tensor, target: torch.Tensor,
     return (pc * tc).sum(dim=1) / (n_p * n_t + eps)
 
 
-def temporal_pcc_loss(pred: torch.Tensor, target: torch.Tensor,
-                      mask: torch.Tensor = None, eps: float = 1e-8) -> torch.Tensor:
-    """Mean 1-PCC over valid (sample, ROI) future trajectories [B,F,H].
-
-    At least three observed future points and nonconstant targets are required.
-    Constant predictions remain supervised. Observed context is not appended.
-    Each valid ROI/trajectory has equal weight, independent of missing horizons.
-    """
+def _temporal_pcc_loss_with_valid(pred: torch.Tensor, target: torch.Tensor,
+                                  mask: torch.Tensor = None,
+                                  eps: float = 1e-8) -> tuple:
+    """返回时距 PCC 损失及 [B,F] 有效轨迹 mask，供损失与门控复用。"""
     if pred.ndim != 3 or pred.shape != target.shape:
         raise ValueError('temporal PCC pred/target must share [B,F,H]')
     b, _, h = pred.shape
@@ -48,7 +46,19 @@ def temporal_pcc_loss(pred: torch.Tensor, target: torch.Tensor,
     valid = (n >= 3) & (t_ss / count > eps)
     denom = (p_ss + eps).sqrt() * (t_ss + eps).sqrt() + eps
     corr = ((pc * tc).sum(-1) / denom).clamp(-1.0, 1.0)
-    return ((1.0 - corr) * valid).sum() / valid.sum().clamp_min(1)
+    loss = ((1.0 - corr) * valid).sum() / valid.sum().clamp_min(1)
+    return loss, valid
+
+
+def temporal_pcc_loss(pred: torch.Tensor, target: torch.Tensor,
+                      mask: torch.Tensor = None, eps: float = 1e-8) -> torch.Tensor:
+    """Mean 1-PCC over valid (sample, ROI) future trajectories [B,F,H].
+
+    At least three observed future points and nonconstant targets are required.
+    Constant predictions remain supervised. Observed context is not appended.
+    Each valid ROI/trajectory has equal weight, independent of missing horizons.
+    """
+    return _temporal_pcc_loss_with_valid(pred, target, mask, eps)[0]
 
 
 def masked_l1(pred: torch.Tensor, target: torch.Tensor,
@@ -118,6 +128,33 @@ def correlation_matrix(series: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return cov / (std.unsqueeze(-1) * std.unsqueeze(-2) + eps)
 
 
+@lru_cache(maxsize=128)
+def _off_diagonal_mask(features: int, device: torch.device,
+                       dtype: torch.dtype) -> torch.Tensor:
+    """缓存 FC 非对角权重；键包含 device/dtype，且不进入 state_dict。"""
+    return 1.0 - torch.eye(features, device=device, dtype=dtype)
+
+
+@lru_cache(maxsize=128)
+def _upper_triangle_indices(features: int, device: torch.device) -> torch.Tensor:
+    """缓存 FC 上三角边索引；键包含 device，且不进入 state_dict。"""
+    return torch.triu_indices(features, features, offset=1, device=device)
+
+
+def _fc_mse_and_pattern_pcc_from_matrices(p: torch.Tensor, t: torch.Tensor,
+                                          eps: float = 1e-8) -> tuple:
+    """由同一对 FC 矩阵同时计算 per-sample MSE 与模式 PCC。"""
+    f = p.shape[1]
+    off_diag = _off_diagonal_mask(f, p.device, p.dtype)
+    mse = ((p - t) ** 2 * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
+    iu = _upper_triangle_indices(f, p.device)
+    a, b = p[:, iu[0], iu[1]], t[:, iu[0], iu[1]]
+    a, b = a - a.mean(dim=1, keepdim=True), b - b.mean(dim=1, keepdim=True)
+    denom = ((a.square().sum(dim=1) + eps).sqrt()
+             * (b.square().sum(dim=1) + eps).sqrt())
+    return mse, (a * b).sum(dim=1) / denom
+
+
 def fc_mse_per_sample(pred: torch.Tensor, target: torch.Tensor,
                       eps: float = 1e-6) -> torch.Tensor:
     """Per-sample FC-matrix MSE ``[B]``; off-diagonal edges only."""
@@ -129,7 +166,7 @@ def fc_mse_per_sample(pred: torch.Tensor, target: torch.Tensor,
         p = correlation_matrix(pred)
         t = correlation_matrix(target)
         f = pred.shape[1]
-        off_diag = 1.0 - torch.eye(f, device=p.device, dtype=p.dtype)
+        off_diag = _off_diagonal_mask(f, p.device, p.dtype)
         return ((p - t) ** 2 * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
 
 
@@ -149,9 +186,12 @@ def fc_mse(pred: torch.Tensor, target: torch.Tensor,
         valid = torch.ones(pred.shape[0], dtype=torch.bool, device=pred.device)
     else:
         valid = complete_sequence_mask(mask, pred.shape[-1])
-    if not bool(valid.any()):
-        return pred.new_zeros(())
-    return fc_mse_per_sample(pred[valid], target[valid], eps).mean()
+    # 先屏蔽不完整样本，避免其 NaN 进入 FC 计算；固定形状归约不读取 mask 到主机。
+    valid_bf = valid[:, None, None]
+    p = torch.where(valid_bf, pred, torch.zeros((), device=pred.device, dtype=pred.dtype))
+    t = torch.where(valid_bf, target, torch.zeros((), device=target.device, dtype=target.dtype))
+    values = fc_mse_per_sample(p, t, eps)
+    return values.masked_fill(~valid, 0.0).sum() / valid.sum().clamp_min(1)
 
 
 def frequency_l1_per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -181,9 +221,11 @@ def frequency_l1(pred: torch.Tensor, target: torch.Tensor,
         valid = torch.ones(pred.shape[0], dtype=torch.bool, device=pred.device)
     else:
         valid = complete_sequence_mask(mask, pred.shape[-1])
-    if not bool(valid.any()):
-        return pred.new_zeros(())
-    return frequency_l1_per_sample(pred[valid], target[valid]).mean()
+    valid_bf = valid[:, None, None]
+    p = torch.where(valid_bf, pred, torch.zeros((), device=pred.device, dtype=pred.dtype))
+    t = torch.where(valid_bf, target, torch.zeros((), device=target.device, dtype=target.dtype))
+    values = frequency_l1_per_sample(p, t)
+    return values.masked_fill(~valid, 0.0).sum() / valid.sum().clamp_min(1)
 
 
 def psd_shape_l1(pred: torch.Tensor, target: torch.Tensor,
@@ -218,7 +260,7 @@ def fc_pattern_pcc(pred: torch.Tensor, target: torch.Tensor,
         p = correlation_matrix(pred)
         t = correlation_matrix(target)
         f = pred.shape[1]
-        iu = torch.triu_indices(f, f, offset=1, device=p.device)
+        iu = _upper_triangle_indices(f, p.device)
         a, b = p[:, iu[0], iu[1]], t[:, iu[0], iu[1]]
         a = a - a.mean(dim=1, keepdim=True)
         b = b - b.mean(dim=1, keepdim=True)
@@ -323,6 +365,15 @@ SEGMENT_PROFILES = {
 }
 
 
+@lru_cache(maxsize=32)
+def _segment_weight_vector(profile: str, device: torch.device,
+                           dtype: torch.dtype) -> torch.Tensor:
+    """缓存分段剖面权重；device/dtype 变化时自动重建，不进入 state_dict。"""
+    return torch.cat([
+        torch.full((b - a,), mult, device=device, dtype=dtype)
+        for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES[profile])])
+
+
 class ForecastFidelityLoss(nn.Module):
     """六项预测损失，使用可学习同方差对数方差进行自适应加权。
 
@@ -384,9 +435,7 @@ class ForecastFidelityLoss(nn.Module):
         if self.segmented:
             if pred.shape[-1] != 32:
                 raise ValueError('分段损失需要 H32')
-            seg_w = torch.cat([
-                torch.full((b - a,), mult, device=pred.device, dtype=pred.dtype)
-                for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['rec'])])
+            seg_w = _segment_weight_vector('rec', pred.device, pred.dtype)
             raw = dict(
                 rec=masked_l1(pred, target, mask, horizon_weights=seg_w),
                 fc=torch.stack([
@@ -401,8 +450,8 @@ class ForecastFidelityLoss(nn.Module):
             raw = dict(rec=masked_l1(pred, target, mask, horizon_weights=weights),
                        fc=fc_mse(pred, target, mask),
                        freq=frequency_l1(pred, target, mask))
-        valid = (mask > 0).any().to(pred.dtype)
-        complete = complete_sequence_mask(mask, pred.shape[-1]).any().to(pred.dtype)
+        valid = (mask > 0).any()
+        complete = complete_sequence_mask(mask, pred.shape[-1]).any()
         total = pred.sum() * 0.0
         if self.segmented:
             hub, w3 = _temporal_difference_elements(
@@ -415,28 +464,27 @@ class ForecastFidelityLoss(nn.Module):
         else:
             raw['delta'] = temporal_difference_huber(
                 pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
-        raw['corr'] = temporal_pcc_loss(pred, target, mask)
+        raw['corr'], corr_valid = _temporal_pcc_loss_with_valid(pred, target, mask)
         if pred.shape[-1] != 32:
             raise ValueError('局部时间 PCC 需要 H32')
-        raw['local_corr'] = torch.stack([
-            temporal_pcc_loss(pred[..., s:s+self.local_corr_window],
-                              target[..., s:s+self.local_corr_window],
-                              mask[:, s:s+self.local_corr_window])
-            for s in range(0, 33-self.local_corr_window, self.local_corr_stride)]).mean()
-        def corr_valid(y, m):
-            w = m.float()[:, None, :]
-            count = w.sum(-1).clamp_min(1)
-            centered = (y.float() - (y.float() * w).sum(-1, keepdim=True) / count[..., None]) * w
-            return bool(((w.sum(-1) >= 3) & (centered.square().sum(-1) / count > 1e-8)).any())
-        active = {'rec': bool(valid), 'fc': bool(complete), 'freq': bool(complete),
-                  'delta': bool(valid), 'corr': corr_valid(target, mask),
-                  'local_corr': any(corr_valid(target[..., s:s+self.local_corr_window],
-                                               mask[:, s:s+self.local_corr_window])
-                                    for s in range(0, 33-self.local_corr_window, self.local_corr_stride))}
+        local_losses, local_valids = [], []
+        for s in range(0, 33-self.local_corr_window, self.local_corr_stride):
+            loss, window_valid = _temporal_pcc_loss_with_valid(
+                pred[..., s:s+self.local_corr_window],
+                target[..., s:s+self.local_corr_window],
+                mask[:, s:s+self.local_corr_window])
+            local_losses.append(loss)
+            local_valids.append(window_valid)
+        raw['local_corr'] = torch.stack(local_losses).mean()
+        active = {'rec': valid, 'fc': complete, 'freq': complete,
+                  'delta': valid, 'corr': corr_valid.any(),
+                  'local_corr': torch.stack(local_valids).any()}
         for name, value in raw.items():
-            if active[name]:
-                s = self.log_variances[name]
-                total = total + .5 * (torch.exp(-s) * value + s)
+            s = self.log_variances[name]
+            # 设备端门控复刻 Python if：未激活项及其对数方差梯度都为零。
+            gated_value = torch.where(active[name], value, torch.zeros_like(value))
+            gate = active[name].to(s.dtype)
+            total = total + .5 * (torch.exp(-s) * gated_value + s * gate)
         stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
         stats['loss_total'] = total.detach()
         return total, stats
@@ -505,30 +553,27 @@ class QuantileLoss(nn.Module):
         hub, w3 = _temporal_difference_elements(m, target, mask, context_last, self.huber_delta)
         raw['delta'] = (hub[..., a:b] * w3[..., a:b]).sum() / (
             w3[..., a:b].sum().clamp_min(1e-8) * f)
-        raw['corr'] = temporal_pcc_loss(m, target, mask)
+        raw['corr'], corr_valid = _temporal_pcc_loss_with_valid(m, target, mask)
         win, stride = self.local_corr_window, self.local_corr_stride
-        raw['local_corr'] = torch.stack([
-            temporal_pcc_loss(m[..., s:s+win], target[..., s:s+win], mask[:, s:s+win])
-            for s in range(0, 33-win, stride)]).mean()
+        local_losses, local_valids = [], []
+        for s in range(0, 33-win, stride):
+            loss, window_valid = _temporal_pcc_loss_with_valid(
+                m[..., s:s+win], target[..., s:s+win], mask[:, s:s+win])
+            local_losses.append(loss)
+            local_valids.append(window_valid)
+        raw['local_corr'] = torch.stack(local_losses).mean()
 
-        def corr_valid(y, mk):
-            ww = mk.float()[:, None, :]
-            count = ww.sum(-1).clamp_min(1)
-            centered = (y.float() - (y.float() * ww).sum(-1, keepdim=True) / count[..., None]) * ww
-            return bool(((ww.sum(-1) >= 3) & (centered.square().sum(-1) / count > 1e-8)).any())
-
-        valid = bool((mask > 0).any())
-        complete = bool(complete_sequence_mask(mask, 32).any())
+        valid = (mask > 0).any()
+        complete = complete_sequence_mask(mask, 32).any()
         active = {'freq': complete, 'fc': complete, 'delta': valid,
-                  'corr': corr_valid(target, mask),
-                  'local_corr': any(corr_valid(target[..., s:s+win], mask[:, s:s+win])
-                                    for s in range(0, 33-win, stride))}
+                  'corr': corr_valid.any(),
+                  'local_corr': torch.stack(local_valids).any()}
         mult = {'freq': SEGMENT_PROFILES['freq'][-1], 'fc': SEGMENT_PROFILES['fc'][-1],
                 'delta': SEGMENT_PROFILES['delta'][-1], 'corr': 1.0, 'local_corr': 1.0}
         fid = pred.sum() * 0.0
         for name, value in raw.items():
-            if active[name]:
-                fid = fid + self.fidelity_weights[name] * mult[name] * value
+            gated_value = torch.where(active[name], value, torch.zeros_like(value))
+            fid = fid + self.fidelity_weights[name] * mult[name] * gated_value
         stats['loss_pinball_used'] = used.detach()
         stats.update({f'loss_fid_{k}': v.detach() for k, v in raw.items()})
         stats['loss_fid'] = fid.detach()

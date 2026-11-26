@@ -1,6 +1,7 @@
 """Fixed-anchor H32 trajectory diagnostics shared by validation and evaluation."""
 import torch
-from train.losses import fc_mse_per_sample, fc_pattern_pcc, frequency_l1_per_sample
+from train.losses import (_fc_mse_and_pattern_pcc_from_matrices, correlation_matrix,
+                          frequency_l1_per_sample)
 
 
 STAGES = ((0, 1), (0, 8), (8, 16), (16, 32), (0, 32))
@@ -47,8 +48,12 @@ def h32_stage_metrics(pred: torch.Tensor, target: torch.Tensor,
         values['direction_accuracy'] = values['direction_accuracy'].masked_fill(
             ~meaningful.flatten(1).any(-1), float('nan'))
         if end - start > 1:
-            values['fc_mse'] = fc_mse_per_sample(p, t)
-            values['fc_pcc'] = fc_pattern_pcc(p, t)
+            # 预测/真值拼为同一静态批次，使每阶段只构造一次 FC 矩阵。
+            with torch.autocast(device_type=pred.device.type, enabled=False):
+                fc = correlation_matrix(torch.cat((p, t), dim=0))
+                p_fc, t_fc = fc.split(p.shape[0], dim=0)
+                values['fc_mse'], values['fc_pcc'] = (
+                    _fc_mse_and_pattern_pcc_from_matrices(p_fc, t_fc))
             values['freq_l1'] = frequency_l1_per_sample(p, t)
             varying = t.std(-1, correction=0) > 1e-8
             def roi_mean(value):

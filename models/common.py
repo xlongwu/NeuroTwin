@@ -44,7 +44,7 @@ def prepare_sc_matrix(sc_matrix: torch.Tensor, x: torch.Tensor) -> Tuple[torch.T
     eye = torch.eye(n, device=x.device, dtype=x.dtype).unsqueeze(0)
     adj = sc_sym + eye
     deg = adj.sum(dim=-1)
-    deg_inv_sqrt = deg.clamp_min(1e-6).pow(-0.5)
+    deg_inv_sqrt = deg.clamp_min(1e-6).rsqrt()
     adj_norm = deg_inv_sqrt.unsqueeze(-1) * adj * deg_inv_sqrt.unsqueeze(-2)
     return sc_sym, adj_norm
 

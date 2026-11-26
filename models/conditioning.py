@@ -235,7 +235,8 @@ class CategoricalFieldEncoder(nn.Module):
 
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         flat = idx.reshape(-1).long()
-        if flat.numel() and (flat.min() < 0 or flat.max() >= self.num_embeddings):
+        if flat.device.type == 'cpu' and flat.numel() and (
+                flat.min() < 0 or flat.max() >= self.num_embeddings):
             raise ValueError(
                 f'类别索引越界：[{int(flat.min())}, {int(flat.max())}] 不在 '
                 f'[0, {self.num_embeddings - 1}]（0=Unknown）。有效类别未登记时'

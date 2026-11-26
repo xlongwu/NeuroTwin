@@ -39,7 +39,7 @@ def symmetric_sinkhorn(a: torch.Tensor, iters: int = 64,
     a = a.clamp_min(0.0)
     for _ in range(max(1, int(iters))):
         row = a.sum(dim=-1, keepdim=True)
-        r = row.clamp_min(eps).pow(-0.5)
+        r = row.clamp_min(eps).rsqrt()
         a = a * r * r.transpose(-1, -2)
     return a
 
@@ -112,6 +112,7 @@ class SoftAnatomicalPrior(nn.Module):
         # 学习（乘积梯度恒零）；dp Xavier 非零让 dq 首步获得梯度，而 dq 零保证
         # 初始输出仍为零（残差起点不变）。state_dict 键不变，只影响新实例初始化，
         # 不重置从 checkpoint 加载的实际权重。
+        self.register_buffer('_eye', torch.eye(self.features).unsqueeze(0), persistent=False)
         self.delta_scale = None
         self.delta_rank = 0
         if delta_a:
@@ -127,7 +128,7 @@ class SoftAnatomicalPrior(nn.Module):
     # ------------------------------------------------------------------
     # 内部构件
     # ------------------------------------------------------------------
-    def _functional_graph(self, nodes: torch.Tensor) -> torch.Tensor:
+    def _functional_graph(self, nodes: torch.Tensor, z: torch.Tensor = None) -> torch.Tensor:
         """nodes [*, F, S] → 功能图 A_func [*, F, F]。
 
         打分先对称化 ``sym(U Vᵀ)``，再取行 softmax；由于 row softmax 本身
@@ -139,7 +140,7 @@ class SoftAnatomicalPrior(nn.Module):
         投影全部走前缀切片（``prefix_layernorm`` / ``prefix_linear``），
         S == seq_len 时逐位等价于原实现。
         """
-        z = prefix_layernorm(self.node_norm, nodes)
+        z = prefix_layernorm(self.node_norm, nodes) if z is None else z
         u = prefix_linear(self.u_proj, z)
         v = prefix_linear(self.v_proj, z)
         scores = torch.matmul(u, v.transpose(-1, -2)) / math.sqrt(self.rank)
@@ -172,14 +173,14 @@ class SoftAnatomicalPrior(nn.Module):
         b, n, w, s = h.shape
         nodes = h.mean(dim=2)                       # [B, F, S] 窗口池化
 
-        a_func = self._functional_graph(nodes)
+        z = prefix_layernorm(self.node_norm, nodes)
+        a_func = self._functional_graph(nodes, z)
         lam = self._mix_lambda(nodes)
         if adj_norm is None:
             _, adj_norm = prepare_sc_matrix(sc_matrix, h)
         a = lam * adj_norm.to(dtype=h.dtype) + (1.0 - lam) * a_func
 
         if self.delta_scale is not None:
-            z = prefix_layernorm(self.node_norm, nodes)
             da = torch.matmul(prefix_linear(self.dp, z),
                               prefix_linear(self.dq, z).transpose(-1, -2)) \
                 / math.sqrt(self.delta_rank)
@@ -187,7 +188,7 @@ class SoftAnatomicalPrior(nn.Module):
             # ΔA 可正可负，裁剪保证非负（Sinkhorn 要求非负）
             a = (a + F.softplus(self.delta_scale) * da).clamp_min(0.0)
 
-        eye = torch.eye(n, device=a.device, dtype=a.dtype).unsqueeze(0)
+        eye = self._eye.to(dtype=a.dtype)
         a = symmetric_sinkhorn(a + self.self_loop_eps * eye,
                                iters=self.sinkhorn_iters, eps=self.eps)
         return {'A_eff': a, 'A_func': a_func, 'mode': self.mode, 'lambda': lam}
