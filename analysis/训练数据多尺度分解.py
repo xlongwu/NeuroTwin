@@ -89,7 +89,7 @@ def boundary_metrics(x: np.ndarray, base: dict, tr: float) -> list[dict]:
     """固定三锚点，分离未来依赖与64TR历史截断效应。"""
     full_wave, _ = wave_parts(x)
     full = {"趋势17TR": uniform_filter1d(x, 17, axis=0, mode="reflect"),
-            "FFT低频0.01–0.027": fft_parts(x, tr)[1], "小波db4_A3": full_wave[0]}
+            "FFT低频0.01–0.027": fft_parts(x, tr)[1], "小波db4_低频近似": full_wave[0]}
     rows = []
     for end in np.unique(np.linspace(64, len(x)-32, 3).astype(int)):
         ref = {name: value[end-8:end] for name, value in full.items()}
@@ -97,7 +97,7 @@ def boundary_metrics(x: np.ndarray, base: dict, tr: float) -> list[dict]:
             hist = x[start:end]
             wp, _ = wave_parts(hist)
             estimates = {"趋势17TR": uniform_filter1d(hist, 17, axis=0, mode="reflect"),
-                         "FFT低频0.01–0.027": fft_parts(hist, tr)[1], "小波db4_A3": wp[0]}
+                         "FFT低频0.01–0.027": fft_parts(hist, tr)[1], "小波db4_低频近似": wp[0]}
             for name, est in estimates.items():
                 rms = np.sqrt(np.mean((est[-8:]-ref[name])**2, axis=0)) / np.std(x, axis=0)
                 rows.append({**base, "历史终点TR数": int(end), "可见范围": scope, "成分": name,
@@ -169,20 +169,20 @@ def figures(output: Path, spectra: pd.DataFrame, components: pd.DataFrame,
     for j, wavelet in enumerate(["db2", "db4"]):
         for k, group in enumerate(["HC", "MDD"]):
             sub = components[(components["方法"] == f"小波{wavelet}") & (components["队列"] == group)]
-            names = ["A3", "D3", "D2", "D1"]
+            names = ["低频近似", "细节3", "细节2", "细节1"]
             vals = [sub[sub["成分"] == n]["ROI平均方差比"].mean()*100 for n in names]
             axes[0, j].bar(np.arange(4)+(k-.5)*.34, vals, width=.34, label=group, color=COLORS[k])
-        axes[0, j].set_xticks(range(4), ["A3\n<0.03125", "D3\n0.03125–0.0625", "D2\n0.0625–0.125", "D1\n0.125–0.25"])
+        axes[0, j].set_xticks(range(4), ["低频近似\n<0.03125", "细节3\n0.03125–0.0625", "细节2\n0.0625–0.125", "细节1\n0.125–0.25"])
         axes[0, j].set(ylabel="重构成分方差 / 原序列方差（%）", title=f"{'AB'[j]}  {wavelet}三层分解（名义频带，Hz）")
         axes[0, j].legend()
     sub = boundaries.groupby(["被试", "队列", "可见范围", "成分"], as_index=False)["末8TR差异除以原序列标准差"].mean()
     for k, scope in enumerate(["同一前缀无未来", "仅64TR历史"]):
         means = sub[sub["可见范围"] == scope].groupby("成分")["末8TR差异除以原序列标准差"].mean()
         axes[1, 0].bar(np.arange(len(means))+(k-.5)*.34, means, width=.34, label=scope, color=COLORS[k])
-    axes[1, 0].set_xticks(range(len(means)), ["FFT低频", "小波 A3", "17TR趋势"])
+    axes[1, 0].set_xticks(range(len(means)), ["FFT低频", "小波低频近似", "17TR趋势"])
     axes[1, 0].set(ylabel="末8TR分量差异 / 原序列标准差", title="C  历史可见性改变后的边界偏差")
     axes[1, 0].legend(fontsize=8)
-    names = ["A3", "D3", "D2", "D1"]
+    names = ["低频近似", "细节3", "细节2", "细节1"]
     for i, name in enumerate(names):
         sub = components[(components["方法"] == "小波db4") & (components["成分"] == name)]
         axes[1, 1].plot(np.array(LAGS)*tr, [sub[f"自相关{lag}TR"].mean() for lag in LAGS], marker="o", label=name, color=COLORS[i])
@@ -209,9 +209,9 @@ def figures(output: Path, spectra: pd.DataFrame, components: pd.DataFrame,
         for i, (p, name) in enumerate(zip(parts, BAND_NAMES)):
             axes[1].plot(t, p[:, 0]+i*2, color=COLORS[i], lw=.9, label=name)
         axes[1].set(title="B  频带分解（等距错位显示）", yticks=np.arange(5)*2, yticklabels=BAND_NAMES)
-        for i, (p, name) in enumerate(zip(wp, ["A3", "D3", "D2", "D1"])):
+        for i, (p, name) in enumerate(zip(wp, ["低频近似", "细节3", "细节2", "细节1"])):
             axes[2].plot(t, p[:, 0]+i*2, color=COLORS[i], lw=.9)
-        axes[2].set(title="C  db4小波重构（等距错位显示）", yticks=np.arange(4)*2, yticklabels=["A3", "D3", "D2", "D1"])
+        axes[2].set(title="C  db4小波重构（等距错位显示）", yticks=np.arange(4)*2, yticklabels=["低频近似", "细节3", "细节2", "细节1"])
         freqs = np.geomspace(.01, .2, 56)
         wavelet = "cmor1.5-1.0"
         scales = pywt.central_frequency(wavelet) / (freqs*tr)
@@ -310,7 +310,7 @@ def main() -> None:
             max_errors["FFT"] = max(max_errors["FFT"], err)
             for wavelet in ["db2", "db4"]:
                 wp, coeffs = wave_parts(x, wavelet)
-                err = record_parts(components, base, f"小波{wavelet}", ["A3", "D3", "D2", "D1"], x, wp)
+                err = record_parts(components, base, f"小波{wavelet}", ["低频近似", "细节3", "细节2", "细节1"], x, wp)
                 max_errors["小波"] = max(max_errors["小波"], err)
             freq, psd = signal.welch(x, fs=1/args.tr, nperseg=128, noverlap=64, axis=0, detrend="constant")
             normalized = psd/trapezoid(psd, freq, axis=0)[None, :]

@@ -1,7 +1,7 @@
 # coding=utf-8
-"""A0 预测路径分解：CPM 头与 FFT 锚定振荡经 alpha(h) 与门控混合。
+"""预测路径分解：CPM 头与 FFT 锚定振荡经 alpha(h) 与门控混合。
 
-只读推理，不训练、不修改模型/配置/权重。对去增强 HC/MDD 两份权重分别作用于
+只读推理，不训练、不修改模型/配置/权重。对正式概率方案 HC/MDD 两份权重分别作用于
 HC/MDD 两个目标队列，共 4 个单元；每人 8 个固定 H32 锚点。
 
 流程：
@@ -28,7 +28,8 @@ import pandas as pd
 import torch
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.analysis_weights import MODELS, ROLES, load_registered, registered_target_loader
+from analysis.official_inference import (MODELS, OFFICIAL_NAME, ROLES, load_registered,
+                                         registered_target_loader)
 from analysis.interpretability import (check_metadata, denormalize_path, dump, load_npz,
                                       prediction_path_terms, save_npz)
 from analysis.mechanistic_features import mapped_condition
@@ -39,7 +40,7 @@ from train.forecast_metrics import h32_stage_metrics
 from utils.common import set_seed
 from utils.condition_schema import ConditionStats, file_sha256, schema_for
 
-DEFAULT_OUT = ROOT / 'results/可解释与病理分析_20261123'
+DEFAULT_OUT = ROOT / 'results/正式路径分解'
 VIEW = '仅共享人口学'
 SHARES = ('CPM', '基础振荡', '门控')
 STAGES = ('H1_8', 'H17_32')
@@ -49,8 +50,8 @@ METRICS = ('H1_8_MAE', 'H17_32_PSD形状PCC', 'H17_32_FC_PCC')
 CONDITIONS = ('完整', '仅CPM', '仅振荡')
 SHARE_COLORS = {'CPM': '#7F9FCB', '基础振荡': '#F4665B', '门控': '#E3B23C'}
 PROTOCOL = {
-    '版本': 1, '阶段': 'A0', 'seed': 2024,
-    '权重': '去数据增强基准 HC/MDD 分别作用于 HC/MDD 目标队列，共 4 单元',
+    '版本': 1, '方案': OFFICIAL_NAME, 'seed': 2024,
+    '权重': '正式概率方案 HC/MDD 权重分别作用于 HC/MDD 目标队列，共 4 单元',
     '数据': '独立 test；每人 8 个固定完整 K64/H32 锚点；K=64 TR，H=32 TR，TR=2 s',
     '条件口径': '仅共享人口学（Sex/Age/education）；来源权重冻结 schema 与统计量，缺失字段保持缺失',
     '分解空间': 'RevIN 归一化空间；pred = alpha*cpm + (1-alpha)*osc + gate*osc',
@@ -98,7 +99,7 @@ def anchor_blocks(anchor_subjects):
 
 def collect_unit(model, source_identity, source_args, source_bundle, target, loader,
                  owner, target_args, target_bundle, ns):
-    folder = (ns.out_dir / '中间产物/阶段一/路径分解'
+    folder = (ns.out_dir / '中间产物/路径分解'
               / f'{source_identity["模型"]}_权重{source_identity["队列"]}_目标{target}')
     folder.mkdir(parents=True, exist_ok=True)
     protocol = {**PROTOCOL, '来源权重': source_identity, '目标队列': target,
@@ -241,7 +242,7 @@ def aggregate_unit(folder, ns, target_args, target_bundle, atlas):
 # 表格
 # ----------------------------------------------------------------------------
 def unit_folders(ns):
-    root = ns.out_dir / '中间产物/阶段一/路径分解'
+    root = ns.out_dir / '中间产物/路径分解'
     return sorted(path for path in root.glob('*_权重*_目标*') if (path / '汇总.npz').exists())
 
 

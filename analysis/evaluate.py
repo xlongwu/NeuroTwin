@@ -1,18 +1,18 @@
-"""从V2 checkpoint 严格重建，执行相同划分和统计量的 H32 评价。"""
+"""从正式概率方案 checkpoint 严格重建，执行相同划分和统计量的 H32 均值评价。"""
 import argparse
-from argparse import Namespace
 import hashlib
 import json
 from pathlib import Path
 import torch
 
-from model import (load_model_config,load_model_checkpoint,registered_weight_path,resolve_checkpoint_data_paths)
+from model import (load_model_config,load_model_checkpoint,normalize_checkpoint_args,
+                   registered_weight_path,resolve_checkpoint_data_paths)
 from train.optim import read_checkpoint
 from utils.common import set_seed
 
 
 def load_train_args(path):
-    return Namespace(**read_checkpoint(path)['config']['args'])
+    return normalize_checkpoint_args(read_checkpoint(path)['config'])
 
 
 def load_condition_bundle(path):

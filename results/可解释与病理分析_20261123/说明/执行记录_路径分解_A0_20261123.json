@@ -33,7 +33,7 @@
     }
   },
   "数据": {
-    "根目录": "/home/user/Neurotwin_data",
+    "根目录": "<data_root>",
     "图谱": "AAL116.xlsx",
     "图谱SHA256": "4ccb99a0192de6ca1d410f7befce14ecf48e3d683e33172ed8f476c7f54d303d",
     "条件口径": "仅共享人口学（Sex/Age/education）",

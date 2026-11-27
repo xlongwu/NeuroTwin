@@ -2,7 +2,7 @@
 """独立测试集综合评估：信号预测扩展指标 + rs-fMRI 固有特性专项指标。
 
 输入是 ``python -m analysis.evaluate --save_arrays`` 生成的
-``预测数组_测试集.npz`` 与 ``指标_测试集.json``。脚本不重新训练、不改权重，
+``中间产物/预测数组_测试集.npz`` 与 ``指标_测试集.json``。脚本不重新训练、不改权重，
 只做只读计算；逐被试数组、报告片段等中间结果写入同级 ``中间产物``，
 交付表格写入 ``表格``，图件（仅 PDF）写入 ``图片``，实验记录写入 ``说明``。
 
@@ -1119,7 +1119,7 @@ def make_figures(data, out_dir):
 # 主流程
 # ----------------------------------------------------------------------------
 def analyse_queue(queue, intermediate_dir, out_tables, out_figures, atlas_path):
-    arrays = load_npz(intermediate_dir / '预测数组_测试集.npz')
+    arrays = load_npz(intermediate_dir / '中间产物/预测数组_测试集.npz')
     official = load_json(intermediate_dir / '指标_测试集.json')
     pred = np.asarray(arrays['pred'], dtype=np.float32)
     target = np.asarray(arrays['target'], dtype=np.float32)
@@ -1324,7 +1324,8 @@ def analyse_queue(queue, intermediate_dir, out_tables, out_figures, atlas_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path,
-                        default=Path('results/模型性能综合评估_20261123'))
+                        default=Path('results/正式均值评估'),
+                        help='正式均值评估根目录，需包含 HC/ 与 MDD/ 的中间产物/预测数组_测试集.npz 和指标_测试集.json')
     parser.add_argument('--atlas', type=Path,
                         default=default_data_root() / 'AAL116.xlsx')
     parser.add_argument('--queues', default='HC,MDD')
@@ -1334,9 +1335,10 @@ def main():
     figures = root / '图片'
     tables.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
+    (root / '中间产物').mkdir(parents=True, exist_ok=True)
     data = {}
     for queue in [q.strip() for q in ns.queues.split(',') if q.strip()]:
-        queue_dir = root / '中间产物' / queue
+        queue_dir = root / queue
         data[queue] = analyse_queue(queue, queue_dir, tables, figures, ns.atlas)
     # HC 与 MDD 核心指标独立样本检验
     compare_rows = []

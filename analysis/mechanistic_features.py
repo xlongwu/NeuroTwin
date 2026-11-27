@@ -1,4 +1,4 @@
-"""阶段2的四权重×双队列特征、常模标记和固定窗口提取。
+"""正式概率方案的权重×双队列特征、常模标记和固定窗口提取。
 
 目标队列使用自己的登记划分；条件编码逐字段映射到来源权重的冻结schema/statistics。
 不把HC缺失的临床字段伪装成有效零值，不在目标队列重新拟合条件统计量。
@@ -18,7 +18,7 @@ from analysis import next_point_eval as npe
 from analysis.interpretability import (DEFAULT_OUT, check_metadata, checked_source, dump,
                                       load_npz, marker_arrays, save_npz)
 from analysis.official_downstream import point
-from analysis.official_inference import COHORTS, CONFIGS, checked_loader, load_official
+from analysis.official_inference import COHORTS, CONFIGS, OFFICIAL_NAME, checked_loader, load_official
 from analysis.pathology_dynamics import anchor_cube, fc_edges
 from main import forecast_batch
 from model import ROOT, resolve_checkpoint_data_paths, verify_checkpoint_hash
@@ -26,7 +26,7 @@ from utils.condition_schema import ConditionStats, file_sha256, schema_for
 
 VIEWS = ('屏蔽评分', '仅共享人口学')
 PROTOCOL = {
-    '阶段': 2, '版本': 1, 'seed': 2024, '锚点': 8,
+    '方案': OFFICIAL_NAME, '版本': 1, 'seed': 2024, '锚点': 8,
     '权重设计': '每份登记HC/MDD权重分别作用于两队列；每个权重内比较队列',
     '条件口径': {'屏蔽评分': 'HAMD/HAMA均视为缺失；临床预测口径',
                  '仅共享人口学': '仅Sex/Age/education有效；诊断与常模主口径'},
@@ -133,7 +133,7 @@ def feature_arrays(history, target, pred, aux, phase):
 
 def extract_cell(model, source_args, source_bundle, identity, name, cohort, split, view, ns):
     loader, owner, target_args, target_bundle = target_loader(name, cohort, split, ns.batch_size)
-    folder = ns.out_dir / '中间产物/阶段二/特征' / f'{name}_{identity["队列"]}权重_{cohort}_{view}_{split}'
+    folder = ns.out_dir / '中间产物/特征' / f'{name}_{identity["队列"]}权重_{cohort}_{view}_{split}'
     folder.mkdir(parents=True, exist_ok=True)
     protocol = {**PROTOCOL, '来源权重': identity, '目标队列': cohort, 'split': split, '条件口径': view,
                 '目标划分哈希': target_bundle['split_hash'], 'batch_size': ns.batch_size,
@@ -150,11 +150,11 @@ def extract_cell(model, source_args, source_bundle, identity, name, cohort, spli
         if path.exists():
             data = load_npz(path)
             if not np.array_equal(data['anchor_subjects'], np.asarray(batch['subj_id'],str)) or not np.array_equal(data['cutoff'],batch['cutoff'].numpy()):
-                raise ValueError('阶段2断点与目标队列固定锚点不一致')
+                raise ValueError('特征断点与目标队列固定锚点不一致')
         else:
             x,target,mask,_,_ = forecast_batch(batch,torch.device(ns.device))
             if not torch.all(mask > 0):
-                raise ValueError('阶段2需要完整K64/H32窗口')
+                raise ValueError('特征提取需要完整K64/H32窗口')
             condition = mapped_condition(batch['subj_id'],owner.base_dataset.condition_table,stats,view,ns.device)
             with torch.no_grad(), raw_phase_hook(model) as captured:
                 pred,aux = model(x,condition=condition,return_tokens=True)

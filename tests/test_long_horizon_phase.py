@@ -1,4 +1,4 @@
-"""V2的频率原点、未来因果性、梯度和局部解冻契约。"""
+"""正式概率方案的频率原点、未来因果性、梯度和局部解冻契约。"""
 import math
 import json
 from types import SimpleNamespace
@@ -56,7 +56,7 @@ def test_future_temporal_adapter_exchanges_only_previous_horizon_states():
     assert not torch.allclose(adapter(x)[:, :, 1], adapter(changed)[:, :, 1])
 
 
-def test_v2_forward_backward_zero_input_and_bounded_oscillation():
+def test_formal_forward_backward_zero_input_and_bounded_oscillation():
     torch.manual_seed(2024)
     m = small_model()
     x = torch.randn(2, 3, 1, 64)
@@ -114,14 +114,14 @@ def test_default_recipe_disables_test_and_rejects_retired_switches():
     for flag in ('--model_config', '--multiscale_phase', '--local_global_phase', '--future_temporal',
                  '--augmentation', '--probabilistic', '--probabilistic_fidelity', '--lora_rank',
                  '--query_scales_reset', '--long_phase_primary', '--loss_segmented', '--selection_protocol',
-                 '--use_a3_loss', '--use_learnable_freq_basis',
+                 '--use_learnable_freq_basis',
                  '--stage', '--temporal_ar1', '--init_checkpoint',
                  '--from_scratch', '--init_weight', '--auto_resume', '--resume_training_state'):
         with pytest.raises(SystemExit):
             parse_args([flag, 'False'])
 
 
-def test_temporary_training_logs_raw_and_ema_and_strictly_rebuilds_v2(tmp_path, monkeypatch):
+def test_temporary_training_logs_raw_and_ema_and_strictly_rebuilds_formal(tmp_path, monkeypatch):
     import main as training
     from model import load_model_checkpoint
     from utils.condition_schema import HC_FIELDS, fit_condition_stats

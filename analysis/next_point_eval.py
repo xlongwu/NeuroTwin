@@ -1,4 +1,4 @@
-"""V2 固定锚点 H32 评价：逐时距、阶段轨迹、基线及 ROI 归因。"""
+"""正式概率方案固定锚点 H32 均值评价：逐时距、阶段轨迹、基线及 ROI 归因。"""
 from collections import defaultdict
 import csv
 import json
@@ -462,7 +462,7 @@ def run_inference(model,data_loader,device,save_history=False):
             for k,v in chunks.items()}
 
 
-def _write_table(path,arrays,subjects,labels,by_subject=False,model_name='V2'):
+def _write_table(path,arrays,subjects,labels,by_subject=False,model_name='正式概率方案'):
     rows=[]
     if by_subject:
         for sid in np.unique(subjects):
@@ -514,7 +514,7 @@ def evaluate_split(model,data_loader,args,device,out_dir,split,ar1=None,save_arr
             'median':float(np.median(subj_vals)),'task_mean':float(vals[ok].mean()),
             'n_tasks':int(ok.sum()),'n_subjects':int(len(subj_vals)),
         }
-    report=dict(protocol=dict(model='V2',horizon=args.cpm_horizon,
+    report=dict(protocol=dict(model='正式概率方案',horizon=args.cpm_horizon,
         context_length=args.eval_context_length,split=split,
         mode=args.mode, tr_seconds=getattr(args, 'tr_seconds', 2.),
         calibration_length=args.calibration_length,
@@ -541,10 +541,13 @@ def evaluate_split(model,data_loader,args,device,out_dir,split,ar1=None,save_arr
         _write_table(tables/f'{name}逐时距指标_{split_label(split)}.csv',bs,subjects,labels,model_name=name)
     _write_table(tables/f'逐时距指标_{split_label(split)}.csv',steps,subjects,labels)
     _write_table(tables/f'分阶段指标_{split_label(split)}.csv',stages,subjects,H32_STAGE_LABELS)
-    _write_table(tables/f'逐被试分阶段指标_{split_label(split)}.csv',stages,subjects,H32_STAGE_LABELS,by_subject=True)
+    intermediate=out_dir/'中间产物';intermediate.mkdir(exist_ok=True)
+    _write_table(intermediate/f'逐被试分阶段指标_{split_label(split)}.csv',stages,subjects,
+                 H32_STAGE_LABELS,by_subject=True)
     if compute_importance:
         report['roi_importance']=roi_permutation_importance(model,data_loader,device,importance_max_tasks)
-    if save_arrays:np.savez_compressed(out_dir/f'预测数组_{split_label(split)}.npz',**data)
+    if save_arrays:
+        np.savez_compressed(intermediate/f'预测数组_{split_label(split)}.npz',**data)
     (out_dir/f'指标_{split_label(split)}.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
     return report
 

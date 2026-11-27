@@ -1,6 +1,6 @@
-"""P1：HC-train年龄/性别/站点参照、独立test偏离及电路分数。
+"""常模标记：HC-train年龄/性别/站点参照、独立test偏离及电路分数。
 
-四份权重各自用同一权重的HC-train拟合，不混合own-weight特征。
+正式概率方案的HC/MDD两份权重各自用同一权重的HC-train拟合，不混合own-weight特征。
 所有拟合参数仅来自HC-train；HC-val/test校准及8锚点ICC是验证门槛。
 """
 import argparse
@@ -12,12 +12,16 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from analysis.interpretability import DEFAULT_OUT, dump, load_npz, save_npz
+from analysis.interpretability import dump, load_npz, save_npz
 from analysis.aal_atlas import load_analysis_atlas
 from analysis.interpretability_report import features, inference_rows, write_csv
 from analysis.next_point_eval import bh_fdr
+from analysis.official_inference import OFFICIAL_NAME
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
+from model import ROOT
 from utils.site_subset import parse_site
+
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 
 
 def native_covariates(clinical):
@@ -98,7 +102,7 @@ def calibration_pvalues(values):
 
 def marker_cell(folder,atlas):
     if not (folder/'完成.json').exists():
-        raise ValueError(f'阶段2全量特征未完成：{folder.name}')
+        raise ValueError(f'{OFFICIAL_NAME}全量特征未完成：{folder.name}')
     clinical=load_npz(folder/'临床协变量.npz')
     chunks={}
     for path in sorted(folder.glob('批次_*.npz')):
@@ -134,7 +138,7 @@ def circuit_values(cube,labels,atlas):
 
 
 def analyze_reference(out,model,source,atlas):
-    root=out/'中间产物/阶段二/特征'
+    root=out/'中间产物/特征'
     def load(cohort,split):
         return marker_cell(root/f'{model}_{source}权重_{cohort}_仅共享人口学_{split}',atlas)
     train=load('HC','train')
@@ -184,7 +188,7 @@ def analyze_reference(out,model,source,atlas):
     demo=np.r_[hc['demo'],mdd['demo']]
     valid=np.r_[hc['valid'],mdd['valid']]
     sites=np.r_[hc['sites'],mdd['sites']]
-    group=inference_rows(x,y,valid,sites,demo,labels,gates,f'P1_{model}_{source}_组差')
+    group=inference_rows(x,y,valid,sites,demo,labels,gates,f'常模标记_{model}_{source}_组差')
     for j,row in enumerate(group):
         row.update(prefix,分析层级='标记常模',HC_ICC=hc['icc'][j],MDD_ICC=mdd['icc'][j],负控通过=bool(negative_control_pass[j]))
         if not negative_control_pass[j]: row['状态']='HC负控未通过_仅描述'
@@ -193,11 +197,11 @@ def analyze_reference(out,model,source,atlas):
     score=mdd['clinical']['values'][:,index]
     score_valid=mdd['valid']&mdd['clinical']['valid'][:,index].astype(bool)
     clinical=inference_rows(score,mdd['zmean'],score_valid,mdd['sites'],mdd['demo'],labels,
-                            negative_control_pass&(mdd['icc']>=.5)&(mdd['raw_icc']>=.5),f'P1_{model}_{source}_HAMD')
+                            negative_control_pass&(mdd['icc']>=.5)&(mdd['raw_icc']>=.5),f'常模标记_{model}_{source}_HAMD')
     for j,row in enumerate(clinical):
         row.update(prefix,分析层级='标记常模',MDD_ICC=mdd['icc'][j],负控通过=bool(negative_control_pass[j]))
         if not negative_control_pass[j]: row['状态']='HC负控未通过_仅描述'
-    folder=out/'中间产物/阶段二/常模'/f'{model}_{source}权重'
+    folder=out/'中间产物/常模'/f'{model}_{source}权重'
     folder.mkdir(parents=True,exist_ok=True)
     save_npz(folder/'HC训练参照.npz',coefficient=coefficient,scale=scale,ntrain=ntrain,
              labels=np.asarray(labels,str),train_sites=reference.sites,sexes=reference.sexes,
@@ -231,9 +235,9 @@ def analyze_reference(out,model,source,atlas):
     circuit_pass=np.isfinite(cq).all((0,2))&(cq>=.05).all((0,2))
     circuit_gate=circuit_pass&(hc['circuit_icc']>=.5)&(mdd['circuit_icc']>=.5)
     cg=inference_rows(x,np.r_[hc['circuit'].mean(1),mdd['circuit'].mean(1)],valid,sites,demo,
-                      circuit_labels,circuit_gate,f'P1_{model}_{source}_电路组差')
+                      circuit_labels,circuit_gate,f'常模标记_{model}_{source}_电路组差')
     cc=inference_rows(score,mdd['circuit'].mean(1),score_valid,mdd['sites'],mdd['demo'],
-                      circuit_labels,circuit_pass&(mdd['circuit_icc']>=.5),f'P1_{model}_{source}_电路HAMD')
+                      circuit_labels,circuit_pass&(mdd['circuit_icc']>=.5),f'常模标记_{model}_{source}_电路HAMD')
     for rows in (cg,cc):
         for j,row in enumerate(rows):
             row.update(prefix,分析层级='电路分数',电路负控通过=bool(circuit_pass[j]),HC_ICC=hc['circuit_icc'][j],MDD_ICC=mdd['circuit_icc'][j])
@@ -270,11 +274,11 @@ def main():
     parser.add_argument('--out_dir',type=Path,default=DEFAULT_OUT)
     ns=parser.parse_args()
     root=ns.out_dir.resolve()
-    identity=json.loads((root/'中间产物/阶段一/P0_HC/身份_标记.json').read_text())
+    identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
     # 从实际登记数据根读取图谱，禁止稀疏NETWORK_GROUPS替代完整分组。
     atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
     checks,groups,clinical,reliability=[],[],[],[]
-    for model in ('P0',):
+    for model in (OFFICIAL_NAME,):
         for source in ('HC','MDD'):
             c,g,l,r=analyze_reference(root,model,source,atlas)
             checks.extend(c);groups.extend(g);clinical.extend(l);reliability.extend(r)

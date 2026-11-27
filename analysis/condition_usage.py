@@ -1,4 +1,4 @@
-"""CPM 字段条件使用量：FiLM 幅度、全缺失对照与预测残差。"""
+"""条件使用量：CPM 字段FiLM幅度、全缺失对照与预测残差。"""
 import argparse
 import csv
 import json
@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 import numpy as np
 import torch
+from analysis.official_inference import MODELS, OFFICIAL_NAME, load_registered
 log = logging.getLogger(__name__)
-DEFAULT_OUT_JSON = Path('results/方案B/病理分析/condition_usage.json')
-DEFAULT_OUT_CSV = Path('results/方案B/病理分析/condition_usage.csv')
+DEFAULT_OUT_JSON = Path('results/条件使用量/条件使用量.json')
+DEFAULT_OUT_CSV = Path('results/条件使用量/条件使用量.csv')
 
 def zero_condition(batch_cond: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     """c=0：全缺失编码（z=0、code=Unknown(0)、mask=0）。"""
@@ -43,7 +44,7 @@ def run_condition_usage(model, loader, subjects, view, device, batch_size: int, 
         return aux_prediction[:, :, 0].float().cpu().numpy()
     for batch in dl:
         if 'cond_z' not in batch:
-            raise ValueError('checkpoint 未启用条件注入（无 cond_z），B5 无对象。')
+            raise ValueError('checkpoint 未启用条件注入（无 cond_z），条件使用量无对象。')
         pred_c = _forward(batch)
         pred_0 = _forward(batch, cond_override=zero_condition(batch))
         true = batch['y'][:, :, 0].float().numpy()
@@ -71,11 +72,11 @@ def main(argv: Optional[List[str]]=None) -> None:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from analysis.rolling_one_step import _build_loader_with_condition, build_dense_view, get_split_subjects
-    from model import load_model_checkpoint
+    from model import ROOT
     from main import condition_loader_kwargs
     from utils.common import set_seed
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--ckpt', required=True)
+    ap.add_argument('--ckpt', default=None, help='可选；仅接受当前group对应的正式概率方案登记权重路径')
     ap.add_argument('--group', default='hc', choices=['hc', 'mdd'])
     ap.add_argument('--split', default='val', choices=['train', 'val', 'test'])
     ap.add_argument('--context_length', type=int, default=64)
@@ -88,14 +89,16 @@ def main(argv: Optional[List[str]]=None) -> None:
     ns = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s')
     device = torch.device(ns.device) if ns.device else torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    model, args, bundle = load_model_checkpoint(ns.ckpt, device)
-    from model import resolve_checkpoint_data_paths
-    resolve_checkpoint_data_paths(args, data_root=ns.data_root)
+    role=ns.group.upper()
+    checkpoint=ROOT/MODELS[OFFICIAL_NAME][role]['path']
+    if ns.ckpt and Path(ns.ckpt).resolve()!=checkpoint.resolve():
+        raise ValueError(f'--ckpt 与{OFFICIAL_NAME}登记权重不一致：{checkpoint}')
+    model, args, bundle, identity=load_registered(OFFICIAL_NAME,role,str(device),ns.batch_size,data_root=ns.data_root)
     data_root = Path(args.data_root)
     set_seed(int(args.seed))
     loader = _build_loader_with_condition(args, ns.group, data_root, ns.context_length, ns.batch_size, ns.num_workers, condition_loader_kwargs(args, bundle))
     subjects = get_split_subjects(loader, ns.split)
-    log.info('[B5] group=%s split=%s | 被试 %d | 设备 %s', ns.group, ns.split, len(subjects), device)
+    log.info('[条件使用量] group=%s split=%s | 被试 %d | 设备 %s', ns.group, ns.split, len(subjects), device)
     view = build_dense_view(loader, subjects, ns.context_length)
     rows = run_condition_usage(model, loader, subjects, view, device, ns.batch_size, ns.num_workers)
 
@@ -108,14 +111,14 @@ def main(argv: Optional[List[str]]=None) -> None:
     if rel['median'] is None:
         raise ValueError('条件敏感度的信号尺度均无效，无法计算相对敏感度。')
     near_zero = bool(rel['median'] < 0.01)
-    payload = {'analysis': 'B5 FiLM 条件使用量（v2 §6.6）', 'checkpoint': str(ns.ckpt), 'group': ns.group, 'split': ns.split, 'n_subjects': len(rows), 'zero_condition_def': '全缺失编码：cond_z=0、cond_code=Unknown(0)、cond_mask=0', 'summary': summary, 'near_zero_threshold': 0.01, 'condition_usage_near_zero': near_zero, 'conclusion': '条件使用近零（Δpred/信号尺度 中位数 < 1%）→ 按 v2 §6.6 为最终结论，不再开敏感性分析支线' if near_zero else '条件使用非零；报告幅度，不作为单独的解释支线展开', 'interpretation_note': 'Δpred 是条件通路的输出贡献（描述性），不是临床效应方向或因果证据。'}
+    payload = {'analysis': '条件使用量', '模型': identity['模型'], 'checkpoint': identity['权重'], 'group': ns.group, 'split': ns.split, 'n_subjects': len(rows), 'zero_condition_def': '全缺失编码：cond_z=0、cond_code=Unknown(0)、cond_mask=0', 'summary': summary, 'near_zero_threshold': 0.01, 'condition_usage_near_zero': near_zero, 'conclusion': f'条件使用近零（Δpred/信号尺度 中位数 < 1%）→ 仅作当前{OFFICIAL_NAME}条件使用量结论' if near_zero else '条件使用非零；仅报告幅度', 'interpretation_note': 'Δpred 是条件通路的输出贡献（描述性），不是临床效应方向或因果证据。'}
     ns.out_json.parent.mkdir(parents=True, exist_ok=True)
     ns.out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     with ns.out_csv.open('w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    log.info('[B5] 完成 | Δpred/信号尺度 中位=%.5f 均值=%.5f | 近零判定=%s', rel['median'], rel['mean'], near_zero)
+    log.info('[条件使用量] 完成 | Δpred/信号尺度 中位=%.5f 均值=%.5f | 近零判定=%s', rel['median'], rel['mean'], near_zero)
     print(json.dumps({k: payload[k] for k in ('n_subjects', 'summary', 'condition_usage_near_zero', 'conclusion')}, ensure_ascii=False, indent=2))
 if __name__ == '__main__':
     main()

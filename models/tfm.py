@@ -363,7 +363,7 @@ class NeuroTwinTFM(nn.Module):
         return self.final_norm(tokens), graph
 
     def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
-        """P0-B 无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
+        """无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
         buf = self._horizon_alpha_buf
         return buf if buf.dtype == reference.dtype else buf.to(dtype=reference.dtype)
 

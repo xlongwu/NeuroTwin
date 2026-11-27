@@ -232,7 +232,7 @@ def read_checkpoint(path) -> dict:
         'cov_head.factor_proj.weight',
     }
     if not required.issubset(raw['state_dict']):
-        raise ValueError('仅支持完整V2 B2概率结构权重，不支持旧方案')
+        raise ValueError('仅支持完整正式概率结构权重，不支持旧方案')
     return raw
 
 

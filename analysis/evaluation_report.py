@@ -1,4 +1,4 @@
-"""读取V2 正式 H32 评价产物，导出逐时距及阶段汇总。"""
+"""读取正式概率方案 H32 均值评价产物，导出逐时距及阶段汇总。"""
 import argparse
 import json
 from pathlib import Path
@@ -12,11 +12,12 @@ def load_eval_artifacts(eval_dir, split='test'):
     directory = Path(eval_dir)
     label = split_label(split)
     metrics = json.loads((directory / f'指标_{label}.json').read_text(encoding='utf-8'))
-    if metrics['protocol']['model'] != 'V2' or metrics['protocol']['horizon'] != 32:
-        raise ValueError('需要V2 的 V2 H32 评价结果')
+    if metrics['protocol']['model'] != '正式概率方案' or metrics['protocol']['horizon'] != 32:
+        raise ValueError('需要正式概率方案的 H32 评价结果')
     tables = {}
     for name in ('逐时距指标', '分阶段指标', '逐被试分阶段指标'):
-        path = directory / '表格' / f'{name}_{label}.csv'
+        folder = directory / '中间产物' if name == '逐被试分阶段指标' else directory / '表格'
+        path = folder / f'{name}_{label}.csv'
         frame = pd.read_csv(path)
         required = {'模型', '预测范围', 'mae', 'rmse'}
         if name == '逐被试分阶段指标':
@@ -30,7 +31,7 @@ def load_eval_artifacts(eval_dir, split='test'):
 
 def baseline_comparison(metrics):
     rows = []
-    for name, report in {'V2': metrics, **metrics['baselines']}.items():
+    for name, report in {'正式概率方案': metrics, **metrics['baselines']}.items():
         row = {'模型': name, '预测范围': 'H1_32'}
         for metric, values in report['trajectory_metrics'].items():
             if 'H1_32' in values:
@@ -43,13 +44,17 @@ def write_report(eval_dir, out_dir, split='test'):
     data = load_eval_artifacts(eval_dir, split)
     out = Path(out_dir)
     tables = out / '表格'
-    tables.mkdir(parents=True, exist_ok=True)
-    for name in ('逐时距指标', '分阶段指标', '逐被试分阶段指标'):
+    intermediate = out / '中间产物'
+    docs = out / '说明'
+    for directory in (tables, intermediate, docs):
+        directory.mkdir(parents=True, exist_ok=True)
+    for name in ('逐时距指标', '分阶段指标'):
         data[name].to_csv(tables / f'{name}.csv', index=False)
+    data['逐被试分阶段指标'].to_csv(intermediate / '逐被试分阶段指标.csv', index=False)
     comparison = baseline_comparison(data['metrics'])
     comparison.to_csv(tables / '完整时距模型与基线.csv', index=False)
     protocol = data['metrics']['protocol']
-    lines = ['# V2 预测评价', '',
+    lines = ['# 正式概率方案预测评价', '',
              f"划分：{split}；被试：{protocol['n_subjects']}；锚点：{protocol['n_anchors']}。", '',
              '逐时距 PCC 沿 ROI 计算；时间 PCC 沿阶段时间轴计算。指标先按锚点计算，'
              '再在被试内平均，最后跨被试等权。', '',
@@ -59,10 +64,9 @@ def write_report(eval_dir, out_dir, split='test'):
     for row in comparison.to_dict('records'):
         lines.append(f"| {row['模型']} | {row['mae']:.6f} | {row['temporal_pcc']:.6f} | "
                      f"{row['fc_mse']:.6f} | {row['freq_l1']:.6f} |")
-    lines.extend(['', '逐时距、阶段及逐被试明细见表格目录。', ''])
-    (out / '评价说明.md').write_text('\n'.join(lines), encoding='utf-8')
+    lines.extend(['', '逐时距与阶段汇总见表格目录；逐被试明细只保留在本地忽略的中间产物目录。', ''])
+    (docs / '正式概率预测评价.md').write_text('\n'.join(lines), encoding='utf-8')
     return data
-
 
 
 def main():

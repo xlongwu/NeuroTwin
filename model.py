@@ -1,5 +1,5 @@
 # coding=utf-8
-"""无数据增强两阶段 B2 概率方案正式配置的权重身份核对与严格模型加载。"""
+"""无数据增强两阶段概率预测方案正式配置的权重身份核对与严格模型加载。"""
 import argparse
 import hashlib
 import inspect
@@ -142,9 +142,17 @@ def build_model_from_args(args,device,condition_bundle):
     return model
 
 
+def normalize_checkpoint_args(saved: dict) -> SimpleNamespace:
+    args=SimpleNamespace(**saved['args'])
+    # 已登记权重仍序列化旧保真权重字段，仅在加载边界映射到现行语义字段。
+    if hasattr(args, 'lambda_a3') and not hasattr(args, 'lambda_fidelity'):
+        args.lambda_fidelity = args.lambda_a3
+    return args
+
+
 def load_model_checkpoint(path,device='cpu'):
     payload=read_checkpoint(path)
-    args=SimpleNamespace(**payload['config']['args'])
+    args=normalize_checkpoint_args(payload['config'])
     bundle=payload['config']['condition']
     model=build_model_from_args(args,torch.device(device),bundle)
     model.load_state_dict(payload['state_dict'],strict=True)

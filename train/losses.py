@@ -528,7 +528,7 @@ def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
                               context_last: torch.Tensor = None,
                               huber_delta: float = 1.0,
                               eps: float = 1e-8) -> torch.Tensor:
-    """一阶时间差分 Huber（P0「时间动力学」约束），全窗按有效元素归一。
+    """一阶时间差分 Huber（时间动力学约束），全窗按有效元素归一。
 
     差分定义：Δŷ_1 = ŷ_1 − x_t，Δŷ_h = ŷ_h − ŷ_(h−1)（h≥2）；真值同理。
     相邻有效性：horizon h 与其前一帧真值须同时存在才计入（h=1 只需自身有效）。
@@ -539,7 +539,7 @@ def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
 
 
 class ForecastFidelityLoss(nn.Module):
-    """七项 A3 预测损失（重建、64 TR 静态 FC、滑窗 dFC、频域/频带、差分及全局/局部相关）。"""
+    """七项保真预测损失（重建、64 TR 静态 FC、滑窗 dFC、频域/频带、差分及全局/局部相关）。"""
 
     def __init__(self, lambda_rec: float, lambda_fc: float, lambda_freq: float,
                  lambda_delta: float, lambda_corr: float, lambda_local_corr: float,
@@ -590,10 +590,10 @@ class ForecastFidelityLoss(nn.Module):
         if mask.shape != (pred.shape[0], pred.shape[-1]):
             raise ValueError('future mask 必须为 [B,H]')
         if pred.shape[-1] != 32:
-            raise ValueError('A3 损失需要 H32')
+            raise ValueError('七项保真损失需要 H32')
         if history_tail is None or history_tail.shape != (pred.shape[0], pred.shape[1], 32):
             raise ValueError(
-                f'A3 损失需要 history_tail [B,{pred.shape[1]},32]，收到 '
+                f'七项保真损失需要 history_tail [B,{pred.shape[1]},32]，收到 '
                 f'{None if history_tail is None else tuple(history_tail.shape)}')
         valid_any = (mask > 0).any()
         complete_any = complete_sequence_mask(mask, pred.shape[-1]).any()

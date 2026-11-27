@@ -1,6 +1,6 @@
-# 无数据增强两阶段 B2 概率模型（NeuroTwin-TFM）
+# 无数据增强两阶段概率预测模型（NeuroTwin-TFM）
 
-唯一模型类为 `tfm.NeuroTwinTFM`，唯一正式配置为 `configs/neurotwin.json`（不采用数据增强的两阶段 B2 概率预测训练：HC 预训练 → MDD 条件微调）。构建、SHA256 核对和严格加载统一通过根目录 `model.py` 完成。
+唯一模型类为 `tfm.NeuroTwinTFM`，唯一正式配置为 `configs/neurotwin.json`（不采用数据增强的两阶段概率预测训练：HC 预训练 → MDD 条件微调）。构建、SHA256 核对和严格加载统一通过根目录 `model.py` 完成。
 
 | 文件 | 职责 |
 |---|---|

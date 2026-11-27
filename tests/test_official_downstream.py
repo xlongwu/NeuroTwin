@@ -1,9 +1,12 @@
+import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from analysis.official_downstream import first_anchor_indices, partial_correlation, point
+from analysis.official_inference import CONFIGS, OFFICIAL_NAME, cached_inference
 
 
 def test_partial_correlation_removes_common_linear_confound():
@@ -34,3 +37,18 @@ def test_one_fixed_anchor_per_subject_without_reordering():
 def test_point_model_shape_passthrough():
     pred = torch.arange(16.).reshape(2, 2, 4)
     assert torch.equal(point(pred), pred)
+
+
+def test_only_formal_probabilistic_scheme_is_registered():
+    assert list(CONFIGS) == [OFFICIAL_NAME]
+    assert OFFICIAL_NAME == '正式概率方案'
+
+
+def test_cached_inference_rejects_identity_mismatch(tmp_path):
+    identity = {'模型': OFFICIAL_NAME, '队列': 'HC'}
+    stem = f'{identity["模型"]}_{identity["队列"]}_test'
+    np.savez(tmp_path / f'{stem}.npz', pred=np.zeros(1, dtype=np.float32))
+    (tmp_path / f'{stem}.json').write_text(
+        json.dumps({'缓存协议': 'retired'}, ensure_ascii=False), encoding='utf-8')
+    with pytest.raises(ValueError, match='缓存身份不一致'):
+        cached_inference(None, None, None, identity, 'test', 'cpu', tmp_path)

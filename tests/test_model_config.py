@@ -1,4 +1,4 @@
-"""唯一正式配置（无数据增强两阶段B2概率方案）、权重契约校验及HC→MDD迁移。"""
+"""唯一正式配置（无数据增强两阶段概率预测方案）、权重契约校验及HC→MDD迁移。"""
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,16 +22,16 @@ def test_official_config_is_single_noaug_two_stage_recipe():
     for key in ('probabilistic', 'long_phase_primary', 'use_learnable_freq_basis',
                 'multiscale_phase', 'active_dynamic_init', 'local_global_phase', 'future_temporal'):
         assert key not in cfg['architecture']
-    for key in ('loss_segmented', 'selection_protocol', 'use_a3_loss'):
+    for key in ('loss_segmented', 'selection_protocol'):
         assert key not in cfg['training']
         assert key not in cfg['loss']
     assert 'stage' not in cfg['probabilistic'] and 'temporal_ar1' not in cfg['probabilistic']
-    assert cfg['_meta']['display_name'] == '无数据增强两阶段B2概率方案'
+    assert cfg['_meta']['display_name'] == '无数据增强两阶段概率预测方案'
     assert cfg['architecture']['context_min'] == cfg['architecture']['context_max'] == 64
     assert cfg['architecture']['cpm_horizon'] == 32
     assert cfg['probabilistic'] == dict(
         cov_rank=8, max_rho=0.98, min_sigma=0.001,
-        num_samples=24, sample_seed=20261010, lambda_a3=1.0, lambda_nll=0.5,
+        num_samples=24, sample_seed=20261010, lambda_fidelity=1.0, lambda_nll=0.5,
         lambda_es=1.0, lambda_vs=1.0, vs_order=0.5,
     )
     assert cfg['training']['batch_size'] == 64
@@ -49,6 +49,23 @@ def test_official_config_is_single_noaug_two_stage_recipe():
                                lambda_delta=.3, lambda_corr=.2, lambda_local_corr=.03,
                                huber_delta=1., local_corr_window=16, local_corr_stride=8,
                                dfc_window=8, dfc_stride=4)
+
+
+def test_registered_weight_metadata():
+    cfg = load_model_config()
+    expected = {
+        'pretrain': ('checkpoints/B2短周期验证_BS64_20261127/HC/pretrain_best.pt',
+                     '9242f9cbd218295c348856dd8a72eaf6fc30b9237788a795a408321eeba44395', 60),
+        'finetune': ('checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt',
+                     '6a85cdcb188f2fb956266e41f3ec9db53e0516c2e5934791a12673fa79eb82a2', 40),
+    }
+    for mode, (path, sha256, epoch) in expected.items():
+        weight = cfg['weights'][mode]
+        assert weight['path'] == path
+        assert weight['sha256'] == sha256
+        assert int(sha256, 16) >= 0
+        assert weight['epoch'] == epoch
+        assert weight['epoch_indexing'] == '1-based'
 
 
 def test_contract_rejects_loss_and_probabilistic_drift():
@@ -89,11 +106,8 @@ def test_contract_rejects_loss_and_probabilistic_drift():
         verify_checkpoint_contract(wrong_arm, cfg)
 
 
-def test_adopted_b2_checkpoint_strict_load_and_pending_registry(tmp_path):
+def test_checkpoint_strict_load_and_legacy_weight_field(tmp_path):
     torch.set_num_threads(1)
-    with pytest.raises(FileNotFoundError, match='尚未登记'):
-        build_model(mode='pretrain')
-
     cfg = load_model_config()
     mode_cfg = config_for_mode(cfg, 'pretrain')
     base = {name: config_value(mode_cfg, path) for path, name in contract_fields(mode_cfg)}
@@ -105,8 +119,10 @@ def test_adopted_b2_checkpoint_strict_load_and_pending_registry(tmp_path):
     model = build_model_from_args(args, torch.device('cpu'), bundle)
     bundle['meta']['layout_hash'] = model.conditioner.layout()['layout_hash']
 
-    ckpt_path = tmp_path / 'b2_hc.pt'
-    optim.save_checkpoint(ckpt_path, model, dict(args=vars(args), condition=bundle))
+    ckpt_path = tmp_path / 'probabilistic_hc.pt'
+    saved_args = dict(vars(args))
+    saved_args['lambda_a3'] = saved_args.pop('lambda_fidelity')
+    optim.save_checkpoint(ckpt_path, model, dict(args=saved_args, condition=bundle))
 
     with pytest.raises(ValueError, match='SHA256'):
         build_model(mode='pretrain', checkpoint_path=ckpt_path, verify_hash=True)
@@ -120,10 +136,10 @@ def test_adopted_b2_checkpoint_strict_load_and_pending_registry(tmp_path):
     assert info['samples'].shape == (1, 24, 116, 32)
     assert isinstance(loaded.phase_forecast, LocalGlobalPhaseForecast)
     assert hasattr(loaded, 'cov_head')
-    assert loaded_cfg['_meta']['display_name'] == '无数据增强两阶段B2概率方案'
+    assert loaded_cfg['_meta']['display_name'] == '无数据增强两阶段概率预测方案'
 
 
-def test_hc_mdd_transfer_strict_b2_only_and_rejects_missing_params(tmp_path, monkeypatch):
+def test_hc_mdd_transfer_strict_probabilistic_only_and_rejects_missing_params(tmp_path, monkeypatch):
     cfg = load_model_config()
     pre_cfg = config_for_mode(cfg, 'pretrain')
     pre_base = {name: config_value(pre_cfg, path) for path, name in contract_fields(pre_cfg)}
@@ -138,7 +154,7 @@ def test_hc_mdd_transfer_strict_b2_only_and_rejects_missing_params(tmp_path, mon
     hc_bundle = dict(config=hc_cond_cfg.to_dict(), stats=hc_stats.to_dict(), meta={'layout_hash': None})
     hc_model = build_model_from_args(hc_args, 'cpu', hc_bundle)
     hc_bundle['meta']['layout_hash'] = hc_model.conditioner.layout()['layout_hash']
-    hc_path = tmp_path / 'b2_hc.pt'
+    hc_path = tmp_path / 'probabilistic_hc.pt'
     optim.save_checkpoint(hc_path, hc_model, dict(args=vars(hc_args), condition=hc_bundle))
 
     mdd_vals = np.array([
@@ -175,5 +191,5 @@ def test_hc_mdd_transfer_strict_b2_only_and_rejects_missing_params(tmp_path, mon
 def test_incomplete_or_old_structure_checkpoint_is_rejected(tmp_path):
     path = tmp_path/'old.pt'
     torch.save(dict(arch_version=7, state_dict={}, config={}), path)
-    with pytest.raises(ValueError, match='完整V2'):
+    with pytest.raises(ValueError, match='完整正式概率结构'):
         optim.read_checkpoint(path)

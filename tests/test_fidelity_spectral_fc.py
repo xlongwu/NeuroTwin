@@ -1,5 +1,5 @@
 # coding=utf-8
-"""A3 正式主线方案：频域/静动态 FC 损失、可学习生理频段基底、选模与回归闭环测试。"""
+"""正式概率方案：频域/静动态 FC 保真损失、可学习生理频段基底、选模与回归闭环测试。"""
 from __future__ import annotations
 
 import math
@@ -57,7 +57,7 @@ def _small_model(*, group='hc3', arm='demo', stats=None):
     )
 
 
-def test_a2_cleanly_reverted_and_adopted_a3_defaults():
+def test_retired_trait_state_and_formal_defaults():
     m = NeuroTwinTFM(features=4, dim=16, num_layers=1, num_heads=2, cpm_layers=1)
     assert not hasattr(m, 'trait_encoder') and not hasattr(m, 'use_trait_state')
     assert hasattr(m.phase_forecast, 'freq_logits') and hasattr(m.phase_forecast, 'log_scale_sec')
@@ -71,7 +71,6 @@ def test_a2_cleanly_reverted_and_adopted_a3_defaults():
 
     pre_args = training.parse_args([])
     assert not hasattr(pre_args, 'use_trait_state')
-    assert not hasattr(pre_args, 'use_a3_loss')
     assert not hasattr(pre_args, 'use_learnable_freq_basis')
     assert not hasattr(pre_args, 'stage')
     assert not hasattr(pre_args, 'temporal_ar1')
@@ -94,7 +93,7 @@ def test_a2_cleanly_reverted_and_adopted_a3_defaults():
     verify_checkpoint_contract(args, cfg)
 
 
-def test_a3_loss_properties_phase_band_fc64_dfc_and_smooth_weights():
+def test_fidelity_loss_properties_phase_band_fc64_dfc_and_smooth_weights():
     rec_w = smooth_rec_weights(32)
     delta_w = smooth_delta_weights(32)
     stat_w = smooth_stat_weights(32)
@@ -185,14 +184,14 @@ def test_learnable_wavelet_basis_physics_grads_and_transfer(tmp_path):
     assert torch.isfinite(z.grad).all()
 
     # freq_logits 与 log_scale_sec 落入 prediction_no_decay（weight_decay=0）
-    m_a3 = _small_model()
+    formal_model = _small_model()
     args_opt = SimpleNamespace(lr_peak=1e-4, backbone_lr_scale=0.15, cpm_lr_scale=0.2, weight_decay=0.01)
-    opt = optim.build_optimizer(m_a3, None, args_opt)
+    opt = optim.build_optimizer(formal_model, None, args_opt)
     nd_ids = {id(p) for g in opt.param_groups if g['name'] == 'prediction_no_decay' for p in g['params']}
-    assert id(m_a3.phase_forecast.freq_logits) in nd_ids
-    assert id(m_a3.phase_forecast.log_scale_sec) in nd_ids
+    assert id(formal_model.phase_forecast.freq_logits) in nd_ids
+    assert id(formal_model.phase_forecast.log_scale_sec) in nd_ids
 
-    # HC -> MDD 严格同结构迁移（B2 HC -> B2 MDD 完整复制基底与协方差参数，拒绝缺失基底的旧权重）
+    # HC -> MDD 严格同结构迁移，完整复制基底与协方差参数，拒绝缺失基底的旧权重。
     hc_stats = _hc_stats()
     mdd_stats = _mdd_stats(hc_stats)
     base_args = dict(
@@ -205,33 +204,33 @@ def test_learnable_wavelet_basis_physics_grads_and_transfer(tmp_path):
     )
 
     with torch.no_grad():
-        m_a3.phase_forecast.freq_logits.fill_(0.42)
-    a3_hc_pt = tmp_path / 'a3_hc.pt'
-    optim.save_checkpoint(a3_hc_pt, m_a3, dict(
+        formal_model.phase_forecast.freq_logits.fill_(0.42)
+    formal_hc_pt = tmp_path / 'probabilistic_hc.pt'
+    optim.save_checkpoint(formal_hc_pt, formal_model, dict(
         args=base_args,
-        condition=dict(config=m_a3.condition_cfg_dict, stats=hc_stats.to_dict(),
-                       meta={'layout_hash': m_a3.conditioner.layout()['layout_hash']}),
+        condition=dict(config=formal_model.condition_cfg_dict, stats=hc_stats.to_dict(),
+                       meta={'layout_hash': formal_model.conditioner.layout()['layout_hash']}),
     ))
 
     legacy_hc_pt = tmp_path / 'legacy_a0_hc.pt'
-    raw_hc = optim.read_checkpoint(a3_hc_pt)
+    raw_hc = optim.read_checkpoint(formal_hc_pt)
     legacy_sd = {k: v for k, v in raw_hc['state_dict'].items()
                  if k not in ('phase_forecast.freq_logits', 'phase_forecast.log_scale_sec')}
     torch.save({**raw_hc, 'state_dict': legacy_sd}, legacy_hc_pt)
 
     mdd_args = SimpleNamespace(**{**base_args, 'mode': 'finetune'})
-    a3_mdd_from_legacy = _small_model(group='mdd8', arm='cat', stats=mdd_stats)
-    with pytest.raises(ValueError, match='B2概率结构权重'):
-        optim.load_initial_weights(a3_mdd_from_legacy, legacy_hc_pt, mdd_args)
+    formal_mdd_from_legacy = _small_model(group='mdd8', arm='cat', stats=mdd_stats)
+    with pytest.raises(ValueError, match='正式概率结构权重'):
+        optim.load_initial_weights(formal_mdd_from_legacy, legacy_hc_pt, mdd_args)
 
-    a3_mdd = _small_model(group='mdd8', arm='cat', stats=mdd_stats)
-    rep = optim.load_initial_weights(a3_mdd, a3_hc_pt, mdd_args)
+    formal_mdd = _small_model(group='mdd8', arm='cat', stats=mdd_stats)
+    rep = optim.load_initial_weights(formal_mdd, formal_hc_pt, mdd_args)
     assert 'phase_forecast.freq_logits' in rep['copied']
     assert all(k.startswith('conditioner.') for k in rep['new_initialized'])
-    torch.testing.assert_close(a3_mdd.phase_forecast.freq_logits, m_a3.phase_forecast.freq_logits)
+    torch.testing.assert_close(formal_mdd.phase_forecast.freq_logits, formal_model.phase_forecast.freq_logits)
 
 
-def test_a3_selection_formula_train_resume_reload_and_eval(tmp_path, monkeypatch):
+def test_selection_formula_train_resume_reload_and_eval(tmp_path, monkeypatch):
     args = training.parse_args(['--mode', 'finetune'])
     assert args.lambda_fc == pytest.approx(0.10) and args.lambda_freq == pytest.approx(0.05)
     overridden = training.parse_args(['--mode', 'finetune', '--lambda_fc', '0.25'])
@@ -273,7 +272,7 @@ def test_a3_selection_formula_train_resume_reload_and_eval(tmp_path, monkeypatch
         '--mode', 'pretrain', '--device', 'cpu',
         '--num_rois', '6', '--tfm_dim', '16', '--multiscale_channels', '8',
         '--tfm_heads', '2', '--cpm_layers', '1', '--num_threads', '1',
-        '--checkpoint_dir', str(tmp_path / 'runs'), '--name', 'HC_A3',
+        '--checkpoint_dir', str(tmp_path / 'runs'), '--name', 'HC_pretrain',
     ]
     run_dir = training.main(training.parse_args(common + ['--train_epochs', '2']))
     resumed = training.main(training.parse_args(common + ['--train_epochs', '3', '--resume', str(run_dir / 'pretrain_state.pt')]))

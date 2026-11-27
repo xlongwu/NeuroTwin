@@ -1,5 +1,5 @@
 # coding=utf-8
-"""两阶段 B2 概率预测组件：逐时距低秩空间协方差与平稳 AR(1) 跨时距潜变量。"""
+"""两阶段概率预测组件：逐时距低秩空间协方差与平稳 AR(1) 跨时距潜变量。"""
 from __future__ import annotations
 
 from typing import Optional

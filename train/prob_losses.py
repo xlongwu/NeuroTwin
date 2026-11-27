@@ -1,5 +1,5 @@
 # coding=utf-8
-"""两阶段 B2 概率预测损失：FP32 Woodbury 精确 NLL、Energy Score、Variogram Score 与 A3 目标。"""
+"""两阶段概率预测损失：FP32 Woodbury 精确 NLL、Energy Score、Variogram Score 与七项保真目标。"""
 from __future__ import annotations
 
 import math
@@ -280,14 +280,14 @@ def variogram_score_loss(
 
 
 class ProbabilisticForecastLoss(nn.Module):
-    """两阶段 B2 概率预测复合损失：A3 七项损失 + Woodbury NLL + Energy Score + Variogram Score。"""
+    """两阶段概率预测复合损失：七项保真损失 + Woodbury NLL + Energy Score + Variogram Score。"""
 
     def __init__(
         self,
-        a3_loss_kwargs: dict,
+        fidelity_loss_kwargs: dict,
         *,
         tr_seconds: float = 2.0,
-        lambda_a3: float = 1.0,
+        lambda_fidelity: float = 1.0,
         lambda_nll: float = 0.5,
         lambda_es: float = 1.0,
         lambda_vs: float = 1.0,
@@ -297,7 +297,7 @@ class ProbabilisticForecastLoss(nn.Module):
         eps: float = 1e-8,
     ):
         super().__init__()
-        self.lambda_a3 = float(lambda_a3)
+        self.lambda_fidelity = float(lambda_fidelity)
         self.lambda_nll = float(lambda_nll)
         self.lambda_es = float(lambda_es)
         self.lambda_vs = float(lambda_vs)
@@ -305,11 +305,11 @@ class ProbabilisticForecastLoss(nn.Module):
         self.vs_spatial_weight = float(vs_spatial_weight)
         self.vs_temporal_weight = float(vs_temporal_weight)
         self.eps = float(eps)
-        self.fidelity_loss = ForecastFidelityLoss(**a3_loss_kwargs, tr_seconds=tr_seconds)
+        self.fidelity_loss = ForecastFidelityLoss(**fidelity_loss_kwargs, tr_seconds=tr_seconds)
 
     def get_loss_weights(self) -> dict:
         weights = dict(self.fidelity_loss.get_loss_weights())
-        weights['a3_scale'] = self.lambda_a3
+        weights['fidelity_scale'] = self.lambda_fidelity
         weights['nll'] = self.lambda_nll
         weights['es'] = self.lambda_es
         weights['vs'] = self.lambda_vs
@@ -328,8 +328,8 @@ class ProbabilisticForecastLoss(nn.Module):
         samples: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict]:
         if samples is None:
-            raise ValueError('B2 概率预测损失需要传入重参数采样 trajectories (samples)')
-        a3_total, a3_stats = self.fidelity_loss(
+            raise ValueError('概率预测损失需要传入重参数采样 trajectories (samples)')
+        fidelity_total, fidelity_stats = self.fidelity_loss(
             mu, target, mask, context_last, history_tail=history_tail
         )
         nll_raw = low_rank_gaussian_nll(mu, target, L, sigma, mask=mask, per_dim=False)
@@ -342,14 +342,14 @@ class ProbabilisticForecastLoss(nn.Module):
         vs = (self.vs_spatial_weight * vs_sp + self.vs_temporal_weight * vs_tp) / denom
 
         total = (
-            self.lambda_a3 * a3_total.float()
+            self.lambda_fidelity * fidelity_total.float()
             + self.lambda_nll * nll_per_dim
             + self.lambda_es * es
             + self.lambda_vs * vs
         )
         stats = {
-            **a3_stats,
-            'loss_a3': a3_total.detach(),
+            **fidelity_stats,
+            'loss_fidelity': fidelity_total.detach(),
             'loss_nll_raw': nll_raw.detach(),
             'loss_nll': nll_per_dim.detach(),
             'loss_es': es.detach(),

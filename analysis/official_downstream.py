@@ -1,4 +1,4 @@
-"""B5：当前正式权重的条件消融、个体输入敏感度与描述性临床关联。
+"""正式下游分析：正式权重的条件消融、个体输入敏感度与描述性临床关联。
 
 每名测试被试取官方固定视图的首个完整H32锚点；不读取旧解释或健康参照缓存。
 输入敏感度使用梯度×输入，不能与旧置换重要性数值混比。
@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, Subset
 
 from analysis.condition_usage import zero_condition
 from analysis.next_point_eval import bh_fdr
-from analysis.official_inference import COHORTS, CONFIGS, checked_loader, load_official
+from analysis.official_inference import COHORTS, OFFICIAL_NAME, checked_loader, load_official
 from main import forecast_batch
 from model import ROOT
 from utils.common import set_seed
@@ -24,7 +24,7 @@ from utils.condition_schema import file_sha256
 from utils.dataloader import load_condition_table
 from utils.site_subset import parse_site
 
-DEFAULT_OUT = ROOT / 'results/下游分析/正式模型_20261116'
+DEFAULT_OUT = ROOT / 'results/正式下游分析'
 
 
 def point(pred: torch.Tensor) -> torch.Tensor:
@@ -153,11 +153,11 @@ def main() -> None:
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     ns = parser.parse_args()
     out = ns.out_dir.resolve()
-    for sub in ('中间产物', '表格'):
+    for sub in ('中间产物', '表格', '说明'):
         (out / sub).mkdir(parents=True, exist_ok=True)
     identities, usage, roi_rows, clinical = [], [], [], []
     alignment = {}
-    for name in CONFIGS:
+    for name in (OFFICIAL_NAME,):
         for cohort in COHORTS:
             model, args, bundle, identity = load_official(name, cohort, ns.device, ns.batch_size)
             set_seed(args.seed)
@@ -171,10 +171,10 @@ def main() -> None:
             if cohort in alignment:
                 ref = alignment[cohort]
                 if not all(np.array_equal(data[key], ref[key]) for key in ('subjects', 'cutoff', 'target', 'mask')):
-                    raise ValueError('两份正式模型的被试、锚点或真值未对齐')
+                    raise ValueError(f'{OFFICIAL_NAME}两份权重的被试、锚点或真值未对齐')
             else:
                 alignment[cohort] = {key: data[key] for key in ('subjects', 'cutoff', 'target', 'mask')}
-            identities.append({**identity, '测试被试数': len(data['subjects'])})
+            identities.append({**identity, '测试被试数': len(data['subjects']), '运行设备': ns.device})
             for stage, lo, hi in [('H1_8', 0, 8), ('H17_32', 16, 32)]:
                 dp = np.abs(data['pred'][:, :, lo:hi] - data['pred_zero'][:, :, lo:hi]).mean((1, 2))
                 full_mae = np.abs(data['pred'][:, :, lo:hi] - data['target'][:, :, lo:hi]).mean((1, 2))
@@ -199,7 +199,7 @@ def main() -> None:
                 identities[-1]['临床表SHA256'] = table.merged_sha256
                 clinical.extend(clinical_rows(data, name, table, networks))
             del model, data
-    # 主口径与条件直接含评分的描述性口径分别作为FDR检验族，各含两模型/两评分/两阶段/8区域。
+    # 主口径与条件直接含评分的描述性口径分别作为FDR检验族，各含正式概率方案MDD权重/两评分/两时间窗/8区域。
     for view in ('屏蔽评分条件', '完整条件_描述性'):
         valid = [row for row in clinical if row['口径'] == view and row['p'] is not None]
         for row, q in zip(valid, bh_fdr([row['p'] for row in valid])):
@@ -212,19 +212,19 @@ def main() -> None:
     write_csv(out / '表格/临床评分偏相关.csv', clinical)
     payload = {'协议': '测试集首个固定完整H32锚点；无反馈；不重训', '权重与来源': identities,
                '条件使用量': usage, '临床关联': clinical,
-               'FDR检验族': '屏蔽评分条件与完整条件各自跨2模型×2评分×2阶段×8区域校正',
+               'FDR检验族': '屏蔽评分条件与完整条件各自跨正式概率方案MDD权重×2评分×2时间窗×8区域校正',
                '输入敏感度': '个体H1–8 MAE对历史的abs(gradient*input)，仅描述性，不是旧置换重要性复现',
                '未复现': '旧健康参照z评分、HC负控与配对病理检验、旧全ROI置换实验；不据本分析给出病理偏离结论'}
     (out / '下游评价汇总.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    write_report(ROOT / '废弃方案与文件/docs/分析结果/正式模型下游复核_20261116.md', payload, roi_rows)
+    write_report(out / '说明/正式下游分析.md', payload, roi_rows)
     print(f'完成：{out}', flush=True)
 
 
 def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
     primary = [row for row in payload['临床关联'] if row['口径'] == '屏蔽评分条件']
     significant = [row for row in primary if row['q_BH'] is not None and row['q_BH'] < .05]
-    lines = ['# 正式模型下游复核', '',
-             '对当前无数据增强两阶段基准权重重新计算条件消融、个体输入敏感度及临床评分与预测误差的关联。'
+    lines = ['# 正式下游分析', '',
+             f'对当前{OFFICIAL_NAME}权重重新计算条件消融、个体输入敏感度及临床评分与预测误差的关联。'
              '每名可评价测试被试取官方固定视图的首个完整 H32 锚点，模型间被试、锚点、真值逐项对齐。', '',
              f'临床主口径同时屏蔽 HAMD/HAMA 输入后计算预测误差，Age、Sex及站点调整后，'
              f'{len(primary)} 项偏相关检验中 {len(significant)} 项达到 BH q<0.05。'
@@ -237,7 +237,7 @@ def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
     for row in payload['条件使用量']:
         lines.append(f'| {row["模型"]} | {row["队列"]} | {row["被试数"]} | {row["阶段"]} | '
                      f'{row["条件输出改变量_均值"]:.6f} | {row["完整条件MAE"]:.4f} | {row["全缺失条件MAE"]:.4f} | {row["完整减全缺失MAE"]:.6f} |')
-    lines += ['', '两个模型的条件通路均产生非零输出变化，但本次首锚点 MAE 收益随队列和阶段不同，'
+    lines += ['', f'{OFFICIAL_NAME}的条件通路产生非零输出变化，但本次首锚点 MAE 收益随队列和时间窗不同，'
               '不能据此声称条件注入普遍提高点精度。这里没有对消融差值进行显著性检验。', '',
               '## 个体输入 ROI 敏感度', '',
               '逐被试计算 H1–8 MAE 对 64 TR 历史的梯度乘输入绝对值，沿时间平均后得到 116 个 ROI 分数，'
@@ -245,7 +245,7 @@ def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
               '梯度沿模型现有可微路径计算，会受输入尺度、相关输入和分段非线性影响，不是因果贡献。'
               '该方法不同于旧全 ROI 置换；两者数值不能混比。', '',
               '| 模型 | 队列 | 平均相对份额前三ROI |', '|---|---|---|']
-    for name in CONFIGS:
+    for name in (OFFICIAL_NAME,):
         for cohort in COHORTS:
             selected = sorted([r for r in roi_rows if (r['模型'], r['队列']) == (name, cohort)],
                               key=lambda row: row['相对份额_均值'], reverse=True)[:3]
@@ -257,8 +257,8 @@ def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
               '控制截距、Age、Sex类别及站点固定效应。缺少任一所需字段的样本不插补，人数与排除数逐项报告。'
               '沿用项目条件schema的缺失语义，不自行按评分范围修改有效性。', '',
               '主口径在前向时同时屏蔽两个评分条件，避免把评分直接输入产生的数值依赖当作关联证据。'
-              '完整条件口径单独保留为描述性对照。主口径与完整条件各自跨两模型、两评分、两阶段、全脑加7网络做BH校正；'
-              '每族最多64项。即使屏蔽输入，模型仍曾在训练中使用评分条件，这不构成独立临床验证。', '']
+              f'完整条件口径单独保留为描述性对照。主口径与完整条件各自跨{OFFICIAL_NAME} MDD权重、两评分、两时间窗、全脑加7网络做BH校正；'
+              '每族最多32项。即使屏蔽输入，模型仍曾在训练中使用评分条件，这不构成独立临床验证。', '']
     for score in ('HAMD', 'HAMA'):
         row = next(r for r in primary if r['评分'] == score)
         lines += [f'{score} 完整病例 {row["n"]} 人、排除 {row["n_排除"]} 人，覆盖 {row["站点数"]} 个站点。', '']
@@ -274,12 +274,12 @@ def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
               '不将旧病理结论重新标注为当前模型结论。单锚点设计也不能替代全扫描、多锚点稳定性验证。'
               '输入敏感度是在测试误差上计算的解释量，不参与权重选择或参数更新。多 seed 按用户要求暂跳过。', '',
               '## 来源与复现', '',
-              '- [条件使用量](../../results/下游分析/正式模型_20261116/表格/条件使用量.csv)',
-              '- [全部ROI敏感度](../../results/下游分析/正式模型_20261116/表格/输入ROI敏感度.csv)',
-              '- [临床偏相关及样本数](../../results/下游分析/正式模型_20261116/表格/临床评分偏相关.csv)',
-              '- [完整汇总与权重来源](../../results/下游分析/正式模型_20261116/下游评价汇总.json)', '',
+              '- [条件使用量](../表格/条件使用量.csv)',
+              '- [全部ROI敏感度](../表格/输入ROI敏感度.csv)',
+              '- [临床偏相关及样本数](../表格/临床评分偏相关.csv)',
+              '- [完整汇总与权重来源](../下游评价汇总.json)', '',
               '```bash', f'python -m analysis.official_downstream --device {payload["权重与来源"][0]["运行设备"]}', '```', '',
-              '四份权重经当前正式配置SHA256及契约校验，数据源、固定划分、条件训练统计量与随机种子沿用权重元数据。'
+              f'{OFFICIAL_NAME}两份权重经当前正式配置SHA256及契约校验，数据源、固定划分、条件训练统计量与随机种子沿用权重元数据。'
               '个体缓存及被试标识仅写入被gitignore排除的中间产物目录。公开汇总不含逐被试标识或评分。'
               f'本次使用{payload["权重与来源"][0]["运行设备"]}，不训练、不改正式输出协议。', '']
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""V2七项预测损失、有效掩码和 H1 差分语义。"""
+"""正式概率方案七项保真损失、有效掩码和 H1 差分语义。"""
 import pytest
 import torch
 from model import load_model_config

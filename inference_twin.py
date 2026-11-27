@@ -1,4 +1,4 @@
-"""V2 单被试推理：固定扫描校准、字段条件、直接 H32 和观测刷新预测。"""
+"""正式概率方案单被试推理：固定扫描校准、字段条件、直接 H32 和观测刷新预测。"""
 from __future__ import annotations
 import argparse
 import json

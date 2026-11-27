@@ -390,9 +390,9 @@ def main(args):
     else:
         migration = load_initial_weights(model, args.pretrained_weight, args)
     criterion = ProbabilisticForecastLoss(
-        a3_loss_kwargs={k: getattr(args, k) for k in load_model_config()['loss']},
+        fidelity_loss_kwargs={k: getattr(args, k) for k in load_model_config()['loss']},
         tr_seconds=args.tr_seconds,
-        lambda_a3=args.lambda_a3,
+        lambda_fidelity=args.lambda_fidelity,
         lambda_nll=args.lambda_nll,
         lambda_es=args.lambda_es,
         lambda_vs=args.lambda_vs,

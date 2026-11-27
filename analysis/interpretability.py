@@ -1,6 +1,6 @@
 """可解释与病理方案第一阶段：登记权重、全量独立test、每人8锚点。
 
-python -m analysis.interpretability --device cuda:0 --part attribution --models 去增强
+python -m analysis.interpretability --device cuda:0 --part attribution --models 正式概率方案
 不训练、不改变模型文件；个体缓存及断点写入被git排除的中间产物。
 """
 import argparse
@@ -19,16 +19,18 @@ import torch
 from numpy.polynomial.legendre import leggauss
 
 from analysis.official_downstream import point
-from analysis.official_inference import COHORTS, CONFIGS, checked_loader, load_official
+from analysis.official_inference import (COHORTS, CONFIGS, MODELS, OFFICIAL_NAME,
+                                         checked_loader, load_official, load_registered,
+                                         registered_target_loader)
 from analysis.pathology_dynamics import autocorrelation_markers, effective_horizon, fc_edges
 from main import forecast_batch
 from model import ROOT
 from utils.common import set_seed
 from utils.condition_schema import file_sha256, schema_for
 
-DEFAULT_OUT = ROOT / 'results/可解释与病理分析_20261123'
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 PROTOCOL = {
-    '版本': 1, '阶段': 1, '数据': '独立test；全部可构造K64/H32窗口的被试；8个固定锚点',
+    '版本': 1, '方案': OFFICIAL_NAME, '数据': '独立test；全部可构造K64/H32窗口的被试；8个固定锚点',
     'IG步数': 32, '时间块TR': 8, 'ICC': 'ICC(2,1)双向随机绝对一致单测量',
     'ICC门槛': .5, '排名门槛': .6, '置换次数': 10000, 'seed': 2024,
     'bootstrap次数': 1000, 'ACF最大lag': '各窗长的一半',
@@ -111,7 +113,7 @@ def marker_arrays(history, pred, target):
 
 
 def collect_markers(model, args, bundle, identity, owner, loader, ns):
-    private = ns.out_dir / '中间产物' / '阶段一' / (identity['模型'] + '_' + identity['队列'])
+    private = ns.out_dir / '中间产物' / (identity['模型'] + '_' + identity['队列'])
     private.mkdir(parents=True, exist_ok=True)
     check_metadata(private / '身份_标记.json', identity)
     final = private / '标记与指纹.npz'
@@ -308,8 +310,7 @@ def normalized_training_wave(name, target, ns):
     逐被试按自身 RevIN 统计量标准化后跨被试、跨锚点等权平均；保留时间结构，
     避免恒定基线在模型相关分母截断处产生虚假梯度尖峰。只用目标队列 train。
     """
-    from analysis.analysis_weights import registered_target_loader
-    folder = ns.out_dir / '中间产物/阶段一/归因'
+    folder = ns.out_dir / '中间产物/归因'
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f'训练归一化波形_{name}_{target}.npz'
     if path.exists():
@@ -338,8 +339,8 @@ def reset_module(module):
 
 
 ATTRIBUTION_PROTOCOL = {
-    '版本': 1, '阶段': 'I1', 'seed': 2024,
-    '权重': '去数据增强基准 HC/MDD 分别作用于 HC/MDD 目标队列，共 4 单元',
+    '版本': 1, '方案': OFFICIAL_NAME, 'seed': 2024,
+    '权重': '正式概率方案 HC/MDD 权重分别作用于 HC/MDD 目标队列，共 4 单元',
     '数据': '独立 test；每人 8 个固定完整 K64/H32 锚点；K=64 TR，H=32 TR，TR=2 s',
     '条件口径': '仅共享人口学（Sex/Age/education）；来源权重冻结 schema 与统计量，缺失字段保持缺失',
     '归因目标': 'H1–8 预测损失（固定原历史 RevIN stdev 标准化）',
@@ -387,10 +388,10 @@ def _occlusion_changes(base, changed, target):
 
 def collect_attribution(model, source_args, source_bundle, source_identity, target, owner,
                         loader, target_args, target_bundle, wave, ns):
-    """单单元 I1：来源权重 × 目标队列；每批把 occlusion_chunk 个遮挡副本拼成一次前向。"""
+    """单个来源权重与目标队列单元；每批把多个遮挡副本拼成一次前向。"""
     from analysis.mechanistic_features import mapped_condition
     from utils.condition_schema import ConditionStats
-    folder = (ns.out_dir / '中间产物/阶段一/归因'
+    folder = (ns.out_dir / '中间产物/归因'
               / f'{source_identity["模型"]}_权重{source_identity["队列"]}_目标{target}')
     folder.mkdir(parents=True, exist_ok=True)
     protocol = {**ATTRIBUTION_PROTOCOL, '来源权重': source_identity, '目标队列': target,
@@ -444,7 +445,7 @@ def collect_attribution(model, source_args, source_bundle, source_identity, targ
             attention_delta = (point(full)[:, :, :8] - point(permuted)[:, :, :8]).abs().mean((1, 2))
         ig, error, loss_delta = integrated_gradients(model, x, target_future, condition,
                                                      baseline, stats)
-        # B5同锚点grad×input对照：使用正式前向（重新估计RevIN），保持B5定义。
+        # 同锚点梯度乘输入对照：使用正式前向并重新估计 RevIN。
         z = x.detach().requires_grad_(True)
         pred, _ = model(z, condition=condition)
         grad, = torch.autograd.grad(
@@ -557,12 +558,11 @@ def main():
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
         return
-    from analysis.analysis_weights import MODELS as REGISTRY, load_registered, registered_target_loader
-    ns.models = ns.models or list(REGISTRY)
+    ns.models = ns.models or list(MODELS)
     if ns.occlusion_chunk < 1:
         raise ValueError('occlusion_chunk 必须为正整数')
     for name in ns.models:
-        if name not in REGISTRY:
+        if name not in MODELS:
             raise ValueError(f'未登记的权重：{name}')
         for target in ns.target_cohorts:
             set_seed(2024)

@@ -1,5 +1,5 @@
 # coding=utf-8
-"""两阶段 B2 概率预测分支测试：Woodbury NLL、AR(1) 协方差、ES/VS 性质、防泄漏迁移与端到端评估。"""
+"""两阶段概率预测测试：Woodbury NLL、AR(1) 协方差、ES/VS 性质、防泄漏迁移与端到端评估。"""
 from __future__ import annotations
 
 import json
@@ -274,7 +274,7 @@ def test_two_stage_zero_leakage_inheritance_and_resume(tmp_path):
     ]
 
     hc_dir = training.main(training.parse_args(common + [
-        '--mode', 'pretrain', '--train_epochs', '1', '--name', 'B2_HC',
+        '--mode', 'pretrain', '--train_epochs', '1', '--name', 'HC_pretrain',
     ]))
     hc_ckpt = read_checkpoint(hc_dir / 'pretrain_best.pt')
     hc_fields = {f['name']: f for f in hc_ckpt['config']['condition']['stats']['fields']}
@@ -286,7 +286,7 @@ def test_two_stage_zero_leakage_inheritance_and_resume(tmp_path):
         '--mode', 'finetune',
         '--pretrained_weight', str(hc_dir / 'pretrain_best.pt'),
         '--freeze_backbone_epochs', '1', '--unfreeze_last_layers', '1',
-        '--train_epochs', '2', '--name', 'B2_MDD',
+        '--train_epochs', '2', '--name', 'MDD_finetune',
     ]))
     mdd_ckpt = read_checkpoint(mdd_dir / 'finetune_best.pt')
     mdd_fields = {f['name']: f for f in mdd_ckpt['config']['condition']['stats']['fields']}
@@ -299,7 +299,7 @@ def test_two_stage_zero_leakage_inheritance_and_resume(tmp_path):
         '--mode', 'finetune',
         '--pretrained_weight', str(hc_dir / 'pretrain_best.pt'),
         '--freeze_backbone_epochs', '1', '--unfreeze_last_layers', '1',
-        '--train_epochs', '3', '--name', 'B2_MDD',
+        '--train_epochs', '3', '--name', 'MDD_finetune',
         '--resume', str(mdd_dir / 'finetune_state.pt'),
     ]))
     assert resumed == mdd_dir
@@ -307,7 +307,7 @@ def test_two_stage_zero_leakage_inheritance_and_resume(tmp_path):
     assert [r['epoch'] for r in records] == [1, 2, 3]
 
 
-def test_two_stage_b2_and_prob_eval(tmp_path):
+def test_two_stage_probabilistic_and_prob_eval(tmp_path):
     _make_synthetic_dataset(tmp_path, num_rois=6, t_len=110, n_hc=(3, 2, 2), n_mdd=(3, 2, 2))
     common = [
         '--data_root', str(tmp_path),
@@ -346,21 +346,21 @@ def test_two_stage_b2_and_prob_eval(tmp_path):
         '--lambda_es', '0.0', '--lambda_vs', '0.0',
     ]))
 
-    b2_hc_dir = training.main(training.parse_args(common + [
-        '--mode', 'pretrain', '--train_epochs', '2', '--name', 'B2_HC', '--num_samples', '24',
+    hc_dir = training.main(training.parse_args(common + [
+        '--mode', 'pretrain', '--train_epochs', '2', '--name', 'HC_pretrain', '--num_samples', '24',
     ]))
-    b2_mdd_dir = training.main(training.parse_args(common + [
+    mdd_dir = training.main(training.parse_args(common + [
         '--mode', 'finetune',
-        '--pretrained_weight', str(b2_hc_dir / 'pretrain_best.pt'),
+        '--pretrained_weight', str(hc_dir / 'pretrain_best.pt'),
         '--freeze_backbone_epochs', '1', '--unfreeze_last_layers', '1',
-        '--train_epochs', '2', '--name', 'B2_MDD', '--num_samples', '24',
+        '--train_epochs', '2', '--name', 'MDD_finetune', '--num_samples', '24',
     ]))
 
     # 严格加载重建 + TensorBoard 标量检查
-    rebuilt, _, _ = load_model_checkpoint(b2_mdd_dir / 'finetune_best.pt', 'cpu')
+    rebuilt, _, _ = load_model_checkpoint(mdd_dir / 'finetune_best.pt', 'cpu')
     assert rebuilt.cov_rank == 4 and hasattr(rebuilt, 'cov_head')
     tb_mod = pytest.importorskip('tensorboard.backend.event_processing.event_accumulator')
-    acc = tb_mod.EventAccumulator(str(b2_mdd_dir / 'tensorboard')).Reload()
+    acc = tb_mod.EventAccumulator(str(mdd_dir / 'tensorboard')).Reload()
     tags = set(acc.Tags().get('scalars', []))
     for expected in ('Train/loss_total', 'Train/loss_nll', 'Train/loss_es', 'Train/loss_vs',
                      'Val/metric_selection_prob', 'Val/metric_energy_score',
@@ -369,8 +369,8 @@ def test_two_stage_b2_and_prob_eval(tmp_path):
 
     eval_out = tmp_path / 'eval_two_stage'
     summary = evaluate_two_stage_probabilistic(
-        hc_ckpt=b2_hc_dir / 'pretrain_best.pt',
-        mdd_ckpt=b2_mdd_dir / 'finetune_best.pt',
+        hc_ckpt=hc_dir / 'pretrain_best.pt',
+        mdd_ckpt=mdd_dir / 'finetune_best.pt',
         compare_hc_ckpt=base_hc_dir / 'pretrain_best.pt',
         compare_mdd_ckpt=base_mdd_dir / 'finetune_best.pt',
         out_dir=eval_out,

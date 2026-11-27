@@ -1,8 +1,8 @@
 # coding=utf-8
-"""站点解析与 HC/MDD 匹配子集（v2 研究计划 §4）。
+"""站点解析与 HC/MDD 匹配子集。
 
-- 站点码 = 被试 ID 的首段（``IS001-1-0001 → IS001``），与既有
-  ``utils/site_stratified_split.py`` 的解析规则同源；被试清单从
+- 站点码 = 被试 ID 的首段（``IS001-1-0001 → IS001``），与历史归档
+  ``废弃方案与文件/代码/utils/site_stratified_split.py`` 的解析规则同源；被试清单从
   ``Raw/<group>/ROISignals_*.mat`` 枚举（与 raw 数据集同一队列口径）。
 - **计数表**（``--emit-count-table``）：全队列 site×group 计数与人口学有效数，
   写 ``data/splits/site_count_table.csv`` + ``.json``，供 V2 人工核对解析规则；

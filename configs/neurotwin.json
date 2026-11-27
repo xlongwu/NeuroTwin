@@ -2,8 +2,8 @@
   "_meta": {
     "name": "neurotwin",
     "status": "official",
-    "description": "唯一正式路线：不采用数据增强的两阶段 B2 概率预测训练（HC 从头预训练 → MDD 条件微调），在 A3（Δt=TR 可学习 Slow-4/Slow-5 小波基底、七项平滑频域/静态FC/滑窗dFC损失）基础上叠加逐时距低秩空间协方差、平稳 AR(1) 跨时距潜变量、FP32 Woodbury 精确 NLL 与 S=24 重参数采样 Energy Score / Variogram Score 联合优化。",
-    "display_name": "无数据增强两阶段B2概率方案"
+    "description": "唯一正式路线：不采用数据增强的两阶段概率预测训练（HC 从头预训练 → MDD 条件微调），采用 Δt=TR 可学习 Slow-4/Slow-5 小波基底与七项平滑频域/静态FC/滑窗dFC保真损失，并叠加逐时距低秩空间协方差、平稳 AR(1) 跨时距潜变量、FP32 Woodbury 精确 NLL 与 S=24 重参数采样 Energy Score / Variogram Score 联合优化。",
+    "display_name": "无数据增强两阶段概率预测方案"
   },
   "architecture": {
     "num_rois": 116,
@@ -51,7 +51,7 @@
     "min_sigma": 0.001,
     "num_samples": 24,
     "sample_seed": 20261010,
-    "lambda_a3": 1.0,
+    "lambda_fidelity": 1.0,
     "lambda_nll": 0.5,
     "lambda_es": 1.0,
     "lambda_vs": 1.0,
@@ -100,7 +100,7 @@
     "unfreeze_last_layers": 4,
     "ema_decay": 0.99,
     "amp": true,
-    "checkpoint_dir": "checkpoints/B2两阶段概率方案",
+    "checkpoint_dir": "checkpoints/正式概率方案",
     "random_context": false,
     "eval_context_length": 64,
     "eval_anchors_per_subject": 8,
@@ -154,18 +154,18 @@
   },
   "weights": {
     "pretrain": {
-      "path": null,
-      "sha256": null,
-      "epoch": null,
+      "path": "checkpoints/B2短周期验证_BS64_20261127/HC/pretrain_best.pt",
+      "sha256": "9242f9cbd218295c348856dd8a72eaf6fc30b9237788a795a408321eeba44395",
+      "epoch": 60,
       "epoch_indexing": "1-based",
-      "note": "待完整数据 B2 HC 预训练完成后登记"
+      "note": "完整数据 HC 从头预训练正式权重；目录名为历史训练产物名称"
     },
     "finetune": {
-      "path": null,
-      "sha256": null,
-      "epoch": null,
+      "path": "checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt",
+      "sha256": "6a85cdcb188f2fb956266e41f3ec9db53e0516c2e5934791a12673fa79eb82a2",
+      "epoch": 40,
       "epoch_indexing": "1-based",
-      "note": "待完整数据 B2 MDD 微调完成后登记"
+      "note": "完整数据 MDD 条件微调正式权重；目录名为历史训练产物名称"
     }
   }
 }

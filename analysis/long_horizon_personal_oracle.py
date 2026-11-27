@@ -1,4 +1,4 @@
-"""末个完整锚点的被试内oracle补充；只读旧推理缓存，不运行模型前向。"""
+"""末个完整锚点的被试内 oracle 补充；只读正式诊断缓存，不运行模型前向。"""
 import argparse
 from collections import Counter
 import json
@@ -15,13 +15,12 @@ from analysis.long_horizon_ceiling import (
     DEFAULT_OUT as SOURCE_OUT, LAMBDAS, STAGE_BOUNDS, ridge_predict,
     ridge_stats, solve_ridge, temporal_roi, windows, write_csv,
 )
-from analysis.official_inference import COHORTS, CONFIGS, checked_loader
+from analysis.official_inference import COHORTS, CONFIGS, OFFICIAL_NAME, checked_loader
 from model import ROOT, resolve_checkpoint_data_paths
 from utils.condition_schema import file_sha256
 
-DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性末锚点补充_20261116'
-PLAN = ROOT / '废弃方案与文件/docs/方案计划/长程可预测性末锚点修订方案.md'
-REPORT = ROOT / '废弃方案与文件/docs/分析结果/长程可预测性末锚点补充_20261116.md'
+DEFAULT_OUT = ROOT / 'results/个体化长程参考'
+PLAN = ROOT / 'docs/方案计划/neurotwin改进方案.md'
 SUBSETS = ('全视图', '保留窗不少于64')
 
 
@@ -100,7 +99,7 @@ def read_cache(source: Path, name: str, cohort: str, identity: dict) -> tuple[di
 
 
 def load_owner(cohort: str):
-    weight = json.loads(CONFIGS['P0'].read_text())['weights'][COHORTS[cohort]]
+    weight = json.loads(CONFIGS[OFFICIAL_NAME].read_text())['weights'][COHORTS[cohort]]
     saved = torch.load(ROOT / weight['path'], map_location='cpu', weights_only=True)['config']
     args = SimpleNamespace(**saved['args'])
     resolve_checkpoint_data_paths(args)
@@ -134,10 +133,10 @@ def verdict(methods: dict) -> dict:
     def value(name):
         return methods[name]['H17_32']['mean']
     oracle = max(value('被试内岭回归'), value('类比top5'))
-    baseline = value('P0')
+    baseline = value(OFFICIAL_NAME)
     gap = oracle - baseline
     return {'O': oracle, 'M同视图基准': baseline, 'O减M': gap,
-            '同视图最好模型': 'P0', '同视图最好模型PCC': baseline, 'O减最好模型': gap,
+            '同视图最好模型': OFFICIAL_NAME, '同视图最好模型PCC': baseline, 'O减最好模型': gap,
             'O不大于0.25': oracle <= .25, 'O不小于0.35': oracle >= .35,
             'O灰区': .25 < oracle < .35, '间隙不小于0.15': gap >= .15}
 
@@ -146,15 +145,15 @@ def diagnose(cohort: str, ns, previous: dict, tables: dict) -> dict:
     old = previous['队列'][cohort]
     identities = {row['模型']: {key: value for key, value in row.items()
                                if key not in ('评价文件', '评价文件SHA256')} for row in old['来源']}
-    data, p0_provenance = read_cache(ns.source_dir, 'P0', cohort, identities['P0'])
+    data, official_provenance = read_cache(ns.source_dir, OFFICIAL_NAME, cohort, identities[OFFICIAL_NAME])
     loader, owner, bundle = load_owner(cohort)
     if bundle['split_hash'] != old['划分哈希']:
         raise ValueError('上一轮结果与实际固定划分不一致')
     view_subjects = sorted({owner.base_dataset.subject_ids[pos] for pos, _, _ in loader.dataset.tasks})
     if view_subjects != list(data['subjects']):
         raise ValueError('缓存与官方视图被试不一致')
-    predictions = {'P0': data['pred']}
-    provenance = {'P0': p0_provenance}
+    predictions = {OFFICIAL_NAME: data['pred']}
+    provenance = {OFFICIAL_NAME: official_provenance}
     details = []
     personal = {name: [] for name in ('被试内岭回归', '类比top1', '类比top5')}
     fallback = old['群体拟合']['lambda']
@@ -215,7 +214,7 @@ def write_report(path: Path, result: dict, ns) -> None:
              '## 同末锚点结果', '',
              '每被试一个末锚点；H17–32逐ROI相关后有效ROI平均，最后被试等权。'
              'O在队列均值层面取max(被试内岭回归,类比top-5)，M取同视图基准模型；未逐被试挑优。', '',
-             '| 队列 | 子集 | 人数 | 被试内岭回归 | 类比top-1 | 类比top-5 | P0 | O | O−M |',
+             f'| 队列 | 子集 | 人数 | 被试内岭回归 | 类比top-1 | 类比top-5 | {OFFICIAL_NAME} | O | O−M |',
              '|---|---|---|---|---|---|---|---|---|']
     for cohort, item in result['队列'].items():
         for label, subset in item['子集'].items():
@@ -224,7 +223,7 @@ def write_report(path: Path, result: dict, ns) -> None:
                 return values[name]['H17_32']['mean']
             decision = subset['判据']
             lines.append(f'| {cohort} | {label} | {subset["人数"]} | {pcc("被试内岭回归"):.4f} | '
-                         f'{pcc("类比top1"):.4f} | {pcc("类比top5"):.4f} | {pcc("P0"):.4f} | '
+                         f'{pcc("类比top1"):.4f} | {pcc("类比top5"):.4f} | {pcc(OFFICIAL_NAME):.4f} | '
                          f'{decision["O"]:.4f} | {decision["O减M"]:+.4f} |')
     lines += ['', '## 判据', '']
     for label in SUBSETS:
@@ -259,8 +258,8 @@ def write_report(path: Path, result: dict, ns) -> None:
               f'- [窗口数与λ来源]({root}/表格/保留窗口与正则来源.csv)',
               f'- [逐被试n与指标]({root}/中间产物/HC逐被试诊断.csv)（HC）；'
               f'[MDD]({root}/中间产物/MDD逐被试诊断.csv)（含被试ID，仅本地忽略目录）',
-              '- [事前修订登记](../方案计划/长程可预测性末锚点修订方案.md)',
-              '- [原8锚点诊断](长程可预测性上限诊断_20261116.md)', '']
+              '- [正式方案](../../../docs/方案计划/neurotwin改进方案.md)',
+              '- [原8锚点诊断](../长程上限诊断/说明/长程可预测性上限诊断.md)', '']
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('\n'.join(lines), encoding='utf-8')
     summary = ['# 末锚点被试内oracle诊断总结', '',
@@ -282,7 +281,8 @@ def main() -> None:
     parser.add_argument('--source_dir', type=Path, default=SOURCE_OUT)
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     parser.add_argument('--cohorts', nargs='+', choices=COHORTS, default=list(COHORTS))
-    parser.add_argument('--report', type=Path, default=REPORT)
+    parser.add_argument('--report', type=Path, default=None,
+                        help='报告输出路径，默认写入当前 out_dir/说明/')
     ns = parser.parse_args()
     if ns.out_dir.exists():
         raise FileExistsError('补充诊断输出目录已存在，请指定新的--out_dir')
@@ -291,7 +291,7 @@ def main() -> None:
     for folder in ('评价', '表格', '中间产物', '说明'):
         (ns.out_dir / folder).mkdir(parents=True, exist_ok=True)
     tables = {name: [] for name in ('同锚点分阶段指标', '同锚点逐时距指标', '保留窗口与正则来源')}
-    result = {'修订方案SHA256': file_sha256(PLAN), '原诊断汇总SHA256': file_sha256(previous_path),
+    result = {'方案文件SHA256': file_sha256(PLAN), '原诊断汇总SHA256': file_sha256(previous_path),
               '新推理次数': 0, '正式协议是否改变': False, 'lambda候选': LAMBDAS,
               '评价目标排除': '[a−31,a+95]，含端点，0基索引', '拟合步长TR': 1, '队列': {}}
     with threadpool_limits(limits=4):
@@ -301,7 +301,7 @@ def main() -> None:
         write_csv(ns.out_dir / f'表格/{name}.csv', rows)
     (ns.out_dir / '评价/末锚点诊断汇总.json').write_text(
         json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)+'\n', encoding='utf-8')
-    write_report(ns.report, result, ns)
+    write_report(ns.report or ns.out_dir / '说明/个体化长程参考.md', result, ns)
     print('末锚点补充诊断完成；未重新推理或重跑已完成的群体/频带分析', flush=True)
 
 

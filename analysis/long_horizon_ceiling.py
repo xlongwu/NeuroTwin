@@ -12,16 +12,16 @@ from scipy.ndimage import gaussian_filter1d
 from threadpoolctl import threadpool_limits
 
 from analysis import next_point_eval as npe
-from analysis.official_inference import COHORTS, cached_inference, checked_loader, load_official
+from analysis.official_inference import COHORTS, OFFICIAL_NAME, cached_inference, checked_loader, load_official
 from model import ROOT
 from train.forecast_metrics import H32_STAGE_LABELS, _pcc, h32_stage_metrics
 from utils.common import set_seed
 from utils.condition_schema import file_sha256
 
-DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性上限诊断'
-SOURCE = ROOT / 'results/模型优化/正式模型_评价'
+DEFAULT_OUT = ROOT / 'results/长程上限诊断'
+SOURCE = ROOT / 'results/正式均值评估'
 PLAN = ROOT / 'docs/方案计划/neurotwin改进方案.md'
-ARMS = {'P0': 'P0对照'}
+ARMS = {OFFICIAL_NAME: OFFICIAL_NAME}
 LAMBDAS = (0.1, 1., 10., 100.)
 FILTERS = ('原始', '主带0.01至0.1Hz', '敏感带0.01至0.08Hz',
            '敏感带0.01至0.15Hz', '高斯平滑1TR', '高斯平滑2TR')
@@ -302,7 +302,7 @@ def score_prediction(name: str, pred: np.ndarray, data: dict, cohort: str, atlas
 
 
 def diagnose_cohort(cohort: str, ns, atlas, tables: dict) -> dict:
-    model, args, bundle, identity = load_arm('P0', cohort, ns.device, ns.batch_size)
+    model, args, bundle, identity = load_arm(OFFICIAL_NAME, cohort, ns.device, ns.batch_size)
     loader, _, owner = checked_loader(args, bundle, 'test')
     base = owner.base_dataset
     data_rows = [(base.subject_ids[pos], int(t)) for pos, t, _ in loader.dataset.tasks]
@@ -360,7 +360,7 @@ def diagnose_cohort(cohort: str, ns, atlas, tables: dict) -> dict:
     for name, pred in {'群体岭回归': pop, **oracle_preds}.items():
         result['方法'][name] = score_prediction(name, pred, reference, cohort, atlas, tables, args.tr_seconds)
     for name in ARMS:
-        if name != 'P0':
+        if name != OFFICIAL_NAME:
             del model
             model, arm_args, arm_bundle, arm_identity = load_arm(name, cohort, ns.device, ns.batch_size)
         else:
@@ -374,7 +374,7 @@ def diagnose_cohort(cohort: str, ns, atlas, tables: dict) -> dict:
         for key in ('subjects', 'cutoff', 'target', 'mask', 'anchor'):
             if not np.array_equal(data[key], reference[key]):
                 raise ValueError(f'官方锚点/数据尺度不一致：{name}/{key}')
-        source_path = SOURCE / f'{ARMS[name]}_{cohort}/指标_测试集.json'
+        source_path = ns.source_dir / cohort / '指标_测试集.json'
         registered = json.loads(source_path.read_text())
         if (registered['checkpoint']['sha256'] != arm_identity['权重SHA256'] or
                 registered['split_hash'] != bundle['split_hash']):
@@ -421,10 +421,10 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
         plt.close(fig)
         frame = pd.DataFrame(tables['逐时距指标'])
         fig, axes = plt.subplots(1, len(results), figsize=(5*len(results), 3.6), squeeze=False)
-        names = ['P0', '群体岭回归']
+        names = [OFFICIAL_NAME, '群体岭回归']
         for ax, cohort in zip(axes[0], results):
             for name, color, label in zip(names, ['#4169e1', '#e27a54'],
-                                           ['Baseline', 'Population ridge']):
+                                           [OFFICIAL_NAME, 'Population ridge']):
                 selected = frame[(frame['队列'] == cohort) & (frame['方法'] == name) & (frame['口径'] == '原始')]
                 ax.plot(selected['时距'], selected['spatial_pcc'], label=label, color=color)
             ax.set(title=cohort, xlabel='Horizon (TR)', ylabel='Spatial PCC', ylim=(-.05, 1.02))
@@ -433,7 +433,7 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
         fig.tight_layout()
         fig.savefig(out / '图片/逐时距空间相关对照.pdf')
         plt.close(fig)
-        labels = ['Baseline', 'Population ridge']
+        labels = [OFFICIAL_NAME, 'Population ridge']
         stage = pd.DataFrame(tables['分阶段频带指标'])
         fig, axes = plt.subplots(1, len(results), figsize=(5*len(results), 4), squeeze=False)
         for ax, cohort in zip(axes[0], results):
@@ -453,7 +453,7 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
         plt.close(fig)
         roi = pd.DataFrame(tables['ROI分解'])
         # 用既有网络映射排序，保证原始与主带所有面板ROI逐列对应。
-        mapping = roi[roi['方法'] == 'P0'][['ROI', '网络']].drop_duplicates().set_index('ROI')
+        mapping = roi[roi['方法'] == OFFICIAL_NAME][['ROI', '网络']].drop_duplicates().set_index('ROI')
         order = [int(r) for network in NETWORKS for r in mapping.index[mapping['网络'] == network]]
         sizes = np.array([(mapping['网络'] == network).sum() for network in NETWORKS])
         edges = np.cumsum(sizes)
@@ -544,11 +544,11 @@ def write_report(path: Path, results: dict, ns) -> None:
     summary = ['# 长程可预测性上限诊断总结', '',
                '按原预登记规则完成可执行分析。所有测试被试的候选窗口均被±96 TR排除，'
                '被试内岭回归和类比法不可估计，主判据O缺失，不能确认数据边界。', '',
-               '| 队列 | 群体岭回归长程PCC | P0长程PCC |', '|---|---|---|']
+               f'| 队列 | 群体岭回归长程PCC | {OFFICIAL_NAME}长程PCC |', '|---|---|---|']
     for cohort, result in results.items():
         values = result['方法']
         summary.append(f'| {cohort} | {values["群体岭回归"]["原始"]["H17_32"]["mean"]:.4f} | '
-                       f'{values["P0"]["原始"]["H17_32"]["mean"]:.4f} |')
+                       f'{values[OFFICIAL_NAME]["原始"]["H17_32"]["mean"]:.4f} |')
     summary += ['', '未训练神经网络，未修改正式配置、权重或评价协议。频带/ROI/网络表和PDF见同级产物目录。',
                 '', f'[完整报告]({report_link})。', '']
     (ns.out_dir / '说明/实验总结.md').write_text('\n'.join(summary), encoding='utf-8')
@@ -561,14 +561,17 @@ def main() -> None:
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--atlas', type=Path, help='默认读取权重元数据data_root下的AAL116.xlsx')
-    parser.add_argument('--report', type=Path, default=ROOT / '废弃方案与文件/docs/分析结果/长程可预测性上限诊断_20261116.md')
+    parser.add_argument('--source_dir', type=Path, default=SOURCE,
+                        help='正式均值评估根目录，需包含 HC/ 与 MDD/ 的指标_测试集.json')
+    parser.add_argument('--report', type=Path, default=None,
+                        help='报告输出路径，默认写入当前 out_dir/说明/')
     ns = parser.parse_args()
     for sub in ('中间产物', '表格', '评价', '图片', '说明'):
         (ns.out_dir / sub).mkdir(parents=True, exist_ok=True)
     if (ns.out_dir / '评价/诊断汇总.json').exists():
         raise FileExistsError('结果已存在，请指定新的--out_dir，避免覆盖已有诊断')
     # 从权重元数据取得数据根目录，不写机器绝对路径到产物或业务常量。
-    _, args, _, _ = load_official('P0', ns.cohorts[0], ns.device, ns.batch_size)
+    _, args, _, _ = load_official(OFFICIAL_NAME, ns.cohorts[0], ns.device, ns.batch_size)
     atlas = pd.read_excel(ns.atlas or Path(args.data_root) / 'AAL116.xlsx')
     if len(atlas) != 116 or set(atlas['对应网络']) != set(NETWORKS):
         raise ValueError('AAL116网络映射不匹配')
@@ -597,7 +600,7 @@ def main() -> None:
                '主判据': 'O=max(被试内岭回归,类比top5)，只对完整官方视图判定', '队列': results}
     (ns.out_dir / '评价/诊断汇总.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)+'\n', encoding='utf-8')
     make_figures(ns.out_dir, tables, results)
-    write_report(ns.report, results, ns)
+    write_report(ns.report or ns.out_dir / '说明/长程可预测性上限诊断.md', results, ns)
     print(f'诊断完成：{ns.out_dir}；主判据缺失时不作上限结论', flush=True)
 
 

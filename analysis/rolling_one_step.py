@@ -1,9 +1,9 @@
 # coding=utf-8
-"""v2 密集滚动单步评估器（B1+B2）：护栏指标与偏离信号的共同数据源。
+"""密集滚动单步评估器：护栏指标与偏离信号的共同数据源。
 
-协议（v2 研究计划 §3，与 checkpoint 正式口径对齐）：
+协议（与正式概率方案 checkpoint 口径对齐）：
 
-- 模型：HC 参照 ``checkpoints/方案B/neurotwin_pretrain/base_best.pt``
+- 模型：默认使用当前group对应的正式概率方案权重，``--ckpt`` 仅可核对同一登记路径
   （从 ``config.args`` 快照 strict 重建，条件统计量 inherit，不重拟合）；
 - 数据：``NeuroTwinNextPointDataset`` raw 分支（``bold_source=raw``、
   ``calibration_length=32``、``graph_source=history_fc``，均取自快照）；
@@ -16,7 +16,7 @@
 
 逐被试缓存（断点可续跑）：``<out_dir>/<group>/<subj>.npz``（err_abs / pred /
 true / x_last / cutoff，float32）+ ``数据清单.json``（checkpoint SHA、K、锚点规则、
-方向死区、dtype；历史 ``manifest.json`` 可读取）。汇总层（B2 护栏指标族，供 B3/B4 消费）：
+方向死区、dtype；历史 ``manifest.json`` 可读取）。汇总层（正式概率方案护栏指标族，供常模与路径分解分析消费）：
 
 - 逐被试逐 ROI：``mae_model / mae_persistence / mse_model / mse_persistence /
   improvement / delta_corr / dir_acc / n_valid_delta``；
@@ -34,7 +34,6 @@ delta_corr / dir_acc / improvement 记 NaN 并计入无效池，不填理想值�
 
     # 5 被试冒烟（HC val）
     python -m analysis.rolling_one_step \
-      --ckpt checkpoints/方案B/neurotwin_pretrain/base_best.pt \
       --group hc --split val --limit 5 --device cuda:0
     # 全量：hc train/val/test 与 mdd train/val/test 依次执行
 """
@@ -47,13 +46,14 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
+from analysis.official_inference import MODELS, OFFICIAL_NAME, load_registered
 from torch.utils.data import DataLoader
 
 log = logging.getLogger(__name__)
 
 #: 方向指标死区（BOLD 已逐 ROI z-score；与 next_point_eval 同口径）
 DEFAULT_DEADZONE = 0.05
-#: delta_corr 的最少有效变化点数（v2 §3）
+#: delta_corr 的最少有效变化点数（正式协议）
 DEFAULT_MIN_POINTS = 8
 #: 逐被试缓存目录（相对 out_dir）
 GROUP_SUBDIR = {'hc': 'hc', 'mdd': 'mdd'}
@@ -74,7 +74,7 @@ def manifest_path(group_dir: Path) -> Path:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  B2 护栏指标（纯 numpy，可独立测试）
+#  正式概率方案护栏指标（纯 numpy，可独立测试）
 # ══════════════════════════════════════════════════════════════════════════
 
 def guardrail_metrics(pred: np.ndarray, true: np.ndarray, x_last: np.ndarray,
@@ -169,7 +169,7 @@ def sha256(path) -> str:
 
 
 def _mdd_condition_kwargs(bundle) -> dict:
-    """MDD 侧条件参数：hc3 三字段 + HC 快照统计量 inherit（v2 §2）。"""
+    """MDD 侧条件参数：hc3 三字段 + HC 快照统计量 inherit。"""
     from analysis.evaluate import condition_stats_from_bundle
     if bundle is None or not bundle.get('stats'):
         raise ValueError(
@@ -393,7 +393,7 @@ def summarize_group(out_dir: Path, group: str, split: str,
             np.mean([r['delta_corr_valid_fraction'] for r in rows])),
         'manifest_protocol': _protocol_block(manifest),
         'note': 'CSV/summary/ROI-MAE 矩阵均已按该 split 的划分名单过滤；'
-                'B3/B4 直接消费 ROI-MAE 矩阵。',
+                '正式概率方案常模与路径分解分析直接消费 ROI-MAE 矩阵。',
     }
     (group_dir / f'滚动单步汇总_{split_cn}.json').write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -405,12 +405,12 @@ def summarize_group(out_dir: Path, group: str, split: str,
 # ══════════════════════════════════════════════════════════════════════════
 
 def main(argv: Optional[List[str]] = None) -> None:
-    from model import load_model_checkpoint
+    from model import ROOT
     from utils.common import set_seed
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--ckpt', required=True, help='HC 参照 checkpoint（严格重建）')
+    ap.add_argument('--ckpt', default=None, help='可选；仅接受当前group对应的正式概率方案登记权重路径')
     ap.add_argument('--group', required=True, choices=['hc', 'mdd'])
     ap.add_argument('--split', required=True, choices=['train', 'val', 'test'],
                     help='HC 用预训练划分；MDD 用 subject_split_finetune.json')
@@ -419,7 +419,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument('--num_workers', type=int, default=0)
     ap.add_argument('--device', default='',
                     help='如 cuda:0；留空自动选择 GPU/CPU')
-    ap.add_argument('--out_dir', type=Path, default=Path('results/方案B/滚动单步'))
+    ap.add_argument('--out_dir', type=Path, default=Path('results/滚动单步'))
     ap.add_argument('--data_root', type=Path, default=None,
                     help='覆盖 checkpoint 快照中的 data_root（迁移机器时使用）')
     ap.add_argument('--limit', type=int, default=0,
@@ -433,9 +433,11 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     device = torch.device(ns.device) if ns.device else torch.device(
         'cuda:0' if torch.cuda.is_available() else 'cpu')
-    model, args, bundle = load_model_checkpoint(ns.ckpt, device)
-    from model import resolve_checkpoint_data_paths
-    resolve_checkpoint_data_paths(args, data_root=ns.data_root)
+    role=ns.group.upper()
+    checkpoint=ROOT/MODELS[OFFICIAL_NAME][role]['path']
+    if ns.ckpt and Path(ns.ckpt).resolve()!=checkpoint.resolve():
+        raise ValueError(f'--ckpt 与{OFFICIAL_NAME}登记权重不一致：{checkpoint}')
+    model, args, bundle, identity=load_registered(OFFICIAL_NAME,role,str(device),ns.batch_size,data_root=ns.data_root)
     data_root = Path(args.data_root)
     set_seed(int(args.seed))
 
@@ -462,8 +464,9 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     view = build_dense_view(loader, todo, ns.context_length, ns.anchor_stride)
     manifest = {
-        'checkpoint': str(ns.ckpt),
-        'checkpoint_sha256': sha256(ns.ckpt),
+        '模型': identity['模型'],
+        'checkpoint': identity['权重'],
+        'checkpoint_sha256': sha256(checkpoint),
         'group': ns.group, 'mode': ('pretrain' if ns.group == 'hc' else 'finetune'),
         'context_length': int(ns.context_length),
         'calibration_length': int(getattr(args, 'calibration_length', 0) or 0),

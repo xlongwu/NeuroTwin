@@ -1,4 +1,4 @@
-"""P2：train/val冻结的LEiDA与可选GLHMM MAR状态解，独立test评价。
+"""脑状态：train/val冻结的LEiDA与可选GLHMM MAR状态解，独立test评价。
 
 GLHMM必须事先获得用户安装授权；缺失时明确报告未运行，不以Gaussian EM替代。
 """
@@ -15,10 +15,14 @@ from scipy import signal,stats
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import adjusted_rand_score,calinski_harabasz_score
 
-from analysis.interpretability import DEFAULT_OUT,check_metadata,dump,load_npz,save_npz
+from analysis.interpretability import check_metadata,dump,load_npz,save_npz
 from analysis.interpretability_report import inference_rows,write_csv
+from analysis.official_inference import OFFICIAL_NAME
 from analysis.pathology_dynamics import anchor_cube,icc_absolute
 from analysis.normative_markers import native_covariates
+from model import ROOT
+
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 
 PROTOCOL={'版本':1,'状态数':[8,9,10,11,12],'重复运行':10,'随机源':2024,
           '预处理':'各K64+H32窗口独立0.01–0.08Hz三阶Butterworth零相位滤波；TR=2秒',
@@ -81,11 +85,11 @@ def feature_names(k):
 
 
 def canonical_folders(out,split):
-    return [out/'中间产物/阶段二/特征'/f'P0_HC权重_{cohort}_仅共享人口学_{split}' for cohort in ('HC','MDD')]
+    return [out/'中间产物/特征'/f'{OFFICIAL_NAME}_HC权重_{cohort}_仅共享人口学_{split}' for cohort in ('HC','MDD')]
 
 
 def prepare_reference(out,split):
-    folder=out/'中间产物/阶段二/状态参照'
+    folder=out/'中间产物/状态参照'
     folder.mkdir(parents=True,exist_ok=True)
     sources=canonical_folders(out,split)
     identities=[];count=0
@@ -124,7 +128,7 @@ def dump_pickle(path,value):
 
 
 def train_leida(out):
-    folder=out/'中间产物/阶段二/状态参照'
+    folder=out/'中间产物/状态参照'
     _,train=prepare_reference(out,'train')
     _,val=prepare_reference(out,'val')
     rows=[];models={};validation={}
@@ -192,7 +196,7 @@ def train_hmm(out):
     if importlib.util.find_spec('glhmm') is None:
         raise ImportError('GLHMM尚未安装；须先取得用户安装授权。HMM未执行，不以其他HMM替代。')
     from glhmm.glhmm import glhmm
-    folder=out/'中间产物/阶段二/状态参照'
+    folder=out/'中间产物/状态参照'
     raw,_=prepare_reference(out,'train')
     val,_=prepare_reference(out,'val')
     mean,projection=training_pca(raw)
@@ -230,7 +234,7 @@ def train_hmm(out):
 
 
 def evaluate_states(out,method):
-    reference=out/'中间产物/阶段二/状态参照'
+    reference=out/'中间产物/状态参照'
     path=reference/f'{method}冻结模型.pkl'
     if not path.exists(): raise ValueError(f'{method}状态模型未完成拟合')
     with path.open('rb') as stream: model=pickle.load(stream)
@@ -238,10 +242,10 @@ def evaluate_states(out,method):
         saved=load_npz(reference/'HMM训练PCA.npz')
         k=model.hyperparameters['K']
     else: k=model.n_clusters
-    result_folder=out/'中间产物/阶段二/状态'
+    result_folder=out/'中间产物/状态'
     result_folder.mkdir(parents=True,exist_ok=True)
     fidelity=[];reliability=[];window_rows=[]
-    for folder in sorted((out/'中间产物/阶段二/特征').iterdir()):
+    for folder in sorted((out/'中间产物/特征').iterdir()):
         if not (folder/'完成.json').exists(): raise ValueError(f'全量状态输入缺失：{folder.name}')
         meta=json.loads((folder/'身份.json').read_text())
         name,source=meta['来源权重']['模型'],meta['来源权重']['队列']
@@ -320,16 +324,16 @@ def main():
 
 def pathology_statistics(out,method):
     """真实组差只检验一次；每个固定权重的孪生组差与HAMD另成检验族。"""
-    folder=out/'中间产物/阶段二/状态'
+    folder=out/'中间产物/状态'
     rel=pd.read_csv(out/'表格'/f'{method}_状态标记信度.csv')
     group_rows=[];clinical_rows=[]
-    for model in ('P0',):
+    for model in (OFFICIAL_NAME,):
         for source in ('HC','MDD'):
             cells={}
             for cohort in ('HC','MDD'):
                 stem=f'{model}_{source}权重_{cohort}_仅共享人口学_test'
                 values=load_npz(folder/(stem+'.npz'))
-                clinical=load_npz(out/'中间产物/阶段二/特征'/stem/'临床协变量.npz')
+                clinical=load_npz(out/'中间产物/特征'/stem/'临床协变量.npz')
                 order=[clinical['subjects'].tolist().index(s) for s in values['subjects']]
                 clinical={k:v[order] if k in ('subjects','values','valid') else v for k,v in clinical.items()}
                 demo,valid,sites=native_covariates(clinical)
@@ -341,20 +345,20 @@ def pathology_statistics(out,method):
                          (rel['条件口径']=='仅共享人口学')&(rel['方法口径']==f'{method}_96_{kind}')].set_index('指标')
                 return rows.reindex(names)['ICC'].to_numpy()
             for kind in ('真实','孪生'):
-                if kind=='真实' and (model,source)!=('P0','HC'): continue
+                if kind=='真实' and (model,source)!=(OFFICIAL_NAME,'HC'): continue
                 key=f'{method}_96_{kind}'
                 outcome=np.r_[hc[0][key],mdd[0][key]]
                 diagnosis=np.r_[np.zeros(len(hc[0]['subjects'])),np.ones(len(mdd[0]['subjects']))]
                 gates=(reliability('HC',kind)>=.5)&(reliability('MDD',kind)>=.5)
                 labels=[(name,kind) for name in names]
                 rows=inference_rows(diagnosis,outcome,np.r_[hc[3],mdd[3]],np.r_[hc[4],mdd[4]],
-                                     np.r_[hc[2],mdd[2]],labels,gates,f'P2_{method}_{model}_{source}_{kind}_组差')
+                                     np.r_[hc[2],mdd[2]],labels,gates,f'脑状态_{method}_{model}_{source}_{kind}_组差')
                 group_rows.extend([{**row,'方法':method,'模型':model,'来源权重队列':source,'信号':kind} for row in rows])
                 fields=mdd[1]['fields'].tolist();index=fields.index('HAMD')
                 score=mdd[1]['values'][:,index]
                 valid=mdd[3]&mdd[1]['valid'][:,index].astype(bool)
                 rows=inference_rows(score,mdd[0][key],valid,mdd[4],mdd[2],labels,
-                                     reliability('MDD',kind)>=.5,f'P2_{method}_{model}_{source}_{kind}_HAMD')
+                                     reliability('MDD',kind)>=.5,f'脑状态_{method}_{model}_{source}_{kind}_HAMD')
                 clinical_rows.extend([{**row,'方法':method,'模型':model,'来源权重队列':source,'信号':kind} for row in rows])
     write_csv(out/'表格'/f'{method}_状态动力学组间检验.csv',group_rows)
     write_csv(out/'表格'/f'{method}_状态动力学临床关联.csv',clinical_rows)
@@ -362,7 +366,7 @@ def pathology_statistics(out,method):
 
 def state_count_sensitivity(out,method):
     """8–12态分别冻结代表解；比较不依赖状态编号的maxFO/切换/平均停留。"""
-    reference=out/'中间产物/阶段二/状态参照'
+    reference=out/'中间产物/状态参照'
     table=pd.read_csv(out/'表格'/('LEiDA状态数与重复稳定性.csv' if method=='LEiDA' else 'HMM自由能与重复稳定性.csv'))
     models={}
     for k in range(8,13):
@@ -373,7 +377,7 @@ def state_count_sensitivity(out,method):
             models[k]=pickle.load(stream)
     if method=='HMM': pca=load_npz(reference/'HMM训练PCA.npz')
     output=[]
-    for folder in sorted((out/'中间产物/阶段二/特征').iterdir()):
+    for folder in sorted((out/'中间产物/特征').iterdir()):
         meta=json.loads((folder/'身份.json').read_text())
         if meta['split']!='test' or meta['条件口径']!='仅共享人口学': continue
         chunks=defaultdict(list);subject_chunks=[]

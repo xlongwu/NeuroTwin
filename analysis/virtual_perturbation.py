@@ -1,4 +1,4 @@
-"""I3：固定历史RevIN坐标的全ROI/网络、三型、四档标准化虚拟扰动。
+"""虚拟扰动：固定历史RevIN坐标的全ROI/网络、三型、四档标准化扰动。
 
 每输入单元独立存断点；完整R_ij(H1–32)只作模型内响应，长程统计以PSD/FC/区间为准。
 """
@@ -11,18 +11,20 @@ import numpy as np
 import pandas as pd
 import torch
 
-from analysis.interpretability import DEFAULT_OUT,check_metadata,dump,fixed_revin,load_npz,save_npz
+from analysis.interpretability import check_metadata,dump,fixed_revin,load_npz,save_npz
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.mechanistic_features import mapped_condition,target_loader,normalized_psd
+from analysis.mechanistic_features import mapped_condition,normalized_psd
 from analysis.official_downstream import point
-from analysis.official_inference import COHORTS,CONFIGS,load_official
+from analysis.official_inference import COHORTS,OFFICIAL_NAME,load_official,registered_target_loader
 from analysis.pathology_dynamics import anchor_cube,icc_absolute
 from main import forecast_batch
+from model import ROOT
 from utils.condition_schema import ConditionStats,file_sha256,schema_for
 
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 DELTAS=(-1.,-.5,.5,1.)
 TYPES=('平移','缩放','相位置乱')
-PROTOCOL={'版本':1,'阶段':'I3','seed':2024,'δ':list(DELTAS),'类型':list(TYPES),
+PROTOCOL={'版本':1,'方案':OFFICIAL_NAME,'seed':2024,'δ':list(DELTAS),'类型':list(TYPES),
           '输入':'116ROI及图谱7网络，全部test与8锚点，来源权重×两队列',
           '坐标':'原始历史固定均值/标准差的pre-affine RevIN坐标；不重新估计扰动后的RevIN统计量',
           '缩放':'标准化历史乘(1+δ)；δ=-1为整ROI时间方差归零的模型内对照',
@@ -95,8 +97,8 @@ class ICCAccumulator:
 
 
 def prepare_baseline(model,args,bundle,identity,cohort,ns):
-    loader,owner,target_args,target_bundle=target_loader(identity['模型'],cohort,'test',ns.batch_size)
-    folder=ns.out_dir/'中间产物/阶段二/扰动'/f'{identity["模型"]}_{identity["队列"]}权重_{cohort}'
+    loader,_,owner,target_args,target_bundle=registered_target_loader(identity['模型'],cohort,'test',ns.batch_size)
+    folder=ns.out_dir/'中间产物/扰动'/f'{identity["模型"]}_{identity["队列"]}权重_{cohort}'
     folder.mkdir(parents=True,exist_ok=True)
     protocol={**PROTOCOL,'来源权重':identity,'目标队列':cohort,'目标划分哈希':target_bundle['split_hash'],
               '目标条件表SHA256':owner.base_dataset.condition_table.merged_sha256,
@@ -213,8 +215,8 @@ def counterfactual_conditions(model,args,bundle,identity,cohort,folder,regions,n
     destination=folder/'反事实条件响应.npz'
     if destination.exists(): return
     other='HC' if cohort=='MDD' else 'MDD'
-    _,reference,_,_=target_loader(identity['模型'],other,'train',ns.batch_size)
-    _,owner,_,_=target_loader(identity['模型'],cohort,'test',ns.batch_size)
+    _,_,reference,_,_=registered_target_loader(identity['模型'],other,'train',ns.batch_size)
+    _,_,owner,_,_=registered_target_loader(identity['模型'],cohort,'test',ns.batch_size)
     stats=ConditionStats.from_dict(schema_for(args.condition_group),bundle['stats'])
     profile=typical_profile(stats,reference.base_dataset.condition_table,reference.get_train_subjects())
     save_npz(folder/'反事实训练模板.npz',**profile)
@@ -243,7 +245,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',required=True)
     parser.add_argument('--batch_size',type=int,default=32)
-    parser.add_argument('--models',nargs='+',choices=list(CONFIGS),default=list(CONFIGS))
+    parser.add_argument('--models',nargs='+',choices=[OFFICIAL_NAME],default=[OFFICIAL_NAME])
     parser.add_argument('--out_dir',type=Path,default=DEFAULT_OUT)
     ns=parser.parse_args()
     if ns.batch_size%8 or ns.batch_size<8: raise ValueError('扰动batch_size须为8的正整数倍')

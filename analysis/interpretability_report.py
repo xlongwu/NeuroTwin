@@ -1,7 +1,7 @@
-"""第一阶段汇总：个体信度、指纹、P3统计及PDF图；不重新推理。
+"""可解释与病理分析汇总：个体信度、指纹、时间尺度统计及PDF图；不重新推理。
 
 python -m analysis.interpretability_report
-只在I1全量缓存完整时生成归因验收表；不从部分批次报告验证性结果。
+只在正式概率方案归因缓存完整时生成归因验收表；不从部分批次报告验证性结果。
 """
 import argparse
 import json
@@ -18,13 +18,16 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from analysis.interpretability import DEFAULT_OUT, PROTOCOL, dump, load_npz
+from analysis.interpretability import PROTOCOL, dump, load_npz
 from analysis.aal_atlas import load_analysis_atlas
 from analysis.next_point_eval import bh_fdr
+from analysis.official_inference import OFFICIAL_NAME
 from analysis.pathology_dynamics import (anchor_cube, bootstrap_partial_r, fingerprint,
     icc_absolute, nuisance_design, residualize, site_permutation, split_half_rank)
 from model import ROOT
 from utils.site_subset import parse_site
+
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 
 
 def write_csv(path, rows):
@@ -59,9 +62,9 @@ def features(data, atlas):
 def prepare(out):
     datasets, reliability, descriptive, fingers, exclusion = {}, [], [], [], []
     atlas = None
-    for model in ('P0',):
+    for model in (OFFICIAL_NAME,):
         for cohort in ('HC', 'MDD'):
-            folder = out / '中间产物/阶段一' / f'{model}_{cohort}'
+            folder = out / '中间产物' / f'{model}_{cohort}'
             if not (folder / '标记完成.json').exists():
                 raise ValueError(f'全量标记尚未完成：{model}/{cohort}')
             identity = json.loads((folder / '身份_标记.json').read_text())
@@ -172,8 +175,8 @@ def inference_rows(x, y, valid, sites, demo, labels, gate, family, *, descriptiv
 
 def pathology_tests(out, datasets):
     groups, clinical, triangulation, bysite = [], [], [], []
-    # 原始历史不受权重影响；HC/MDD模型标记的组间验证须留待阶段2跨权重设计。
-    hc, mdd = datasets[('P0', 'HC')], datasets[('P0', 'MDD')]
+    # 原始历史不受权重影响；HC/MDD模型标记的组间验证使用正式概率方案跨权重特征分析。
+    hc, mdd = datasets[(OFFICIAL_NAME, 'HC')], datasets[(OFFICIAL_NAME, 'MDD')]
     cols_h = [j for j, (m, _) in enumerate(hc['labels']) if m in ('历史_lag1', '历史_ACW0', '历史_ACW50')]
     labels = [hc['labels'][j] for j in cols_h]
     cols_m = [mdd['labels'].index(label) for label in labels]
@@ -189,7 +192,7 @@ def pathology_tests(out, datasets):
     membership = {p[k] for p in match['pairs'] for k in ('hc', 'mdd')}
     matched = np.array([s in membership for s in subjects])
     for view, mask in [('全量测试集', valid), ('站点匹配子集成员_独立test交集', valid & matched)]:
-        result = inference_rows(x, y, mask, sites, demo, labels, gate, f'P3_真实历史组差_{view}')
+        result = inference_rows(x, y, mask, sites, demo, labels, gate, f'时间尺度_真实历史组差_{view}')
         groups.extend([{**r, '分析口径': view} for r in result])
     # 逐站点仅描述均值差；不追加事后挑选的显著性检验族。
     for site in np.unique(sites):
@@ -198,7 +201,7 @@ def pathology_tests(out, datasets):
             bysite.append({'站点': site, '标记': label[0], '脑区或网络': label[1],
                            'HC人数': int(np.isfinite(a).sum()), 'MDD人数': int(np.isfinite(b).sum()),
                            'MDD减HC': np.nanmean(b)-np.nanmean(a) if np.isfinite(a).any() and np.isfinite(b).any() else np.nan})
-    for model in ('P0',):
+    for model in (OFFICIAL_NAME,):
         data = datasets[(model, 'MDD')]
         # HAMD/HAMA只能关联屏蔽评分后的模型输出；真实历史与评分无输入回流。
         selected = [j for j, (name, _) in enumerate(data['labels'])
@@ -210,7 +213,7 @@ def pathology_tests(out, datasets):
             site_m = np.array([parse_site(s) for s in data['subjects']])
             result = inference_rows(demo_score[:, 2], data['mean'][:, selected], ok, site_m,
                                     demo_score, labels_m, data['icc'][selected] >= .5,
-                                    f'P3_{model}_{target}', descriptive=(target == 'HAMA'))
+                                    f'时间尺度_{model}_{target}', descriptive=(target == 'HAMA'))
             clinical.extend([{**r, '模型': model, '评分': target, '评分输入': 'HAMD/HAMA同时屏蔽'} for r in result])
         # 三角验证仅全脑，逐队列调整Age/Sex/site，避免将重复锚点当独立被试。
         for cohort in ('HC', 'MDD'):
@@ -228,7 +231,7 @@ def pathology_tests(out, datasets):
                 ib = [data['labels'].index(key) for key in others]
                 result = inference_rows(data['mean'][:, ia], data['mean'][:, ib], ok_t, site_t,
                                         demo_t, others, (data['icc'][ia] >= .5) & (data['icc'][ib] >= .5),
-                                        f'P3_三角验证_{model}_{cohort}')
+                                        f'时间尺度_三角验证_{model}_{cohort}')
                 triangulation.extend([{**r, '模型': model, '队列': cohort, '自变量': keys[a][0]} for r in result])
     # 三角验证按模型/队列作同一BH族，而非每一行自变量各自校正。
     tri = pd.DataFrame(triangulation)
@@ -245,9 +248,9 @@ def pathology_tests(out, datasets):
 
 def attribution_summary(out, atlas):
     status, faith, roi_summary, network_rows, time_rows = [], [], [], [], []
-    for model in ('P0',):
+    for model in (OFFICIAL_NAME,):
         for cohort in ('HC', 'MDD'):
-            folder = out / '中间产物/阶段一' / f'{model}_{cohort}'
+            folder = out / '中间产物' / f'{model}_{cohort}'
             done = (folder / '归因完成.json').exists()
             batches = sorted(folder.glob('归因批次_*.npz'))
             status.append({'模型': model, '队列': cohort, '完整归因批次数': len(batches),
@@ -269,8 +272,8 @@ def attribution_summary(out, atlas):
             attention = data['注意力'].mean(1)
             _, attention_cube = anchor_cube(data['subjects'], attention)
             attention_corr = [stats.spearmanr(a, b).statistic for a, b in zip(attention_cube.mean(1), occ.mean(1))]
-            _, b5 = anchor_cube(data['subjects'], data['gradient乘input'].mean(-1))
-            b5_corr = [stats.spearmanr(a, b).statistic for a, b in zip(ig.mean(1), b5.mean(1))]
+            _, grad_input = anchor_cube(data['subjects'], data['gradient乘input'].mean(-1))
+            grad_input_corr = [stats.spearmanr(a, b).statistic for a, b in zip(ig.mean(1), grad_input.mean(1))]
             for method, value in [('IG', data['IG'].reshape(-1,116,8,8).mean(-1)),
                                    ('遮挡absΔMAE', np.abs(data['短程_ΔMAE']))]:
                 _, cube = anchor_cube(data['subjects'], value)
@@ -291,7 +294,7 @@ def attribution_summary(out, atlas):
                           {**base, '指标': '排名稳定达到0.6的被试比例', '数值': np.mean(stability >= .6)},
                           {**base, '指标': 'IG完整性绝对残差中位数', '数值': np.median(np.abs(data['completeness残差']))},
                           {**base, '指标': '注意力对遮挡重要度Spearman中位数', '数值': np.nanmedian(attention_corr)},
-                          {**base, '指标': 'IG对B5同锚点grad乘input排名相关中位数', '数值': np.nanmedian(b5_corr)},
+                          {**base, '指标': 'IG对正式下游分析同锚点grad乘input排名相关中位数', '数值': np.nanmedian(grad_input_corr)},
                           {**base, '指标': '末层注意力置换输出改变量均值', '数值': np.mean(data['注意力置换输出改变量'])}])
             for key in [k for k in data if k.startswith('随机化_') or k == '输入随机化']:
                 _, randomized = anchor_cube(data['subjects'], data[key])
@@ -332,7 +335,7 @@ def figures(out):
     keys = ['历史_lag1', '历史_ACW0', '历史_ACW50', '预测延拓_lag1', '预测延拓_ACW50',
             '短程MAE', '有效时距']
     fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout='constrained')
-    for ax, (model, cohort) in zip(axes.flat, [('P0','HC'), ('P0','MDD')]):
+    for ax, (model, cohort) in zip(axes.flat, [(OFFICIAL_NAME,'HC'), (OFFICIAL_NAME,'MDD')]):
         sub = display[(display['模型']==model)&(display['队列']==cohort)&display['标记'].isin(keys)]
         matrix = sub.pivot(index='标记', columns='脑区或网络', values='ICC').reindex(keys)
         matrix = matrix.dropna(how='all')
@@ -351,10 +354,10 @@ def figures(out):
     fingers = pd.read_csv(out / '表格/个体指纹识别.csv')
     fingers = fingers[fingers['检索口径']=='首锚点对其余七锚点_双向均值']
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.7), sharey=True, layout='constrained')
-    colors = {'P0':'#3988c1'}
+    colors = {OFFICIAL_NAME:'#3988c1'}
     labels = ['真实历史FC', '预测FC', 'A_eff', 'history_tokens']
     for ax, cohort in zip(axes, ['HC', 'MDD']):
-        for shift, model in [(0.0, 'P0')]:
+        for shift, model in [(0.0, OFFICIAL_NAME)]:
             sub = fingers[(fingers['队列']==cohort)&(fingers['模型']==model)].set_index('表征').reindex(labels)
             ax.bar(np.arange(4)+shift, sub['识别率']*100, .45, color=colors[model], label=model)
             for i, value in enumerate(sub['识别率']*100):
@@ -417,26 +420,24 @@ def report(out, datasets, status):
     sig_g = int((groups['q']<.05).sum())
     sig_c = int((clinical['q']<.05).sum())
     full = all(s['状态']=='全量完成' for s in status)
-    continuation=(out/'说明/后续阶段运行状态.json').exists()
-    next_stage='后续阶段已获继续授权，按依赖接续；P5未启动' if continuation else '阶段2/3未启动，P5未启动'
     global_icc = rel[(rel['脑区或网络']=='全脑') & rel['标记'].isin(
         ['历史_lag1','历史_ACW0','历史_ACW50','有效时距','长程区间宽度','区间宽度增长率'])][
             ['模型','队列','标记','ICC','通过ICC门槛']].copy()
     global_icc['ICC'] = global_icc['ICC'].map(lambda v: f'{v:.3f}')
     main_finger = finger[finger['检索口径']=='首锚点对其余七锚点_双向均值']
-    text = f'''# 可解释与病理分析第一阶段（2026-11-17）
+    text = f'''# 可解释与病理分析
 
-状态：I4/P3全量完成；I1{'全量完成，见归因表' if full else '全量任务运行中，尚不作归因验收结论'}。{next_stage}。
+状态：{OFFICIAL_NAME}个体信度与时间尺度统计全量完成；{OFFICIAL_NAME}归因{'全量完成，见归因表' if full else '全量任务运行中，尚不作归因验收结论'}。
 
 ## 数据与输出
 
-严格加载四份登记正式权重，核验SHA256与训练划分哈希。只读外部AAL116原始数据；训练、验证、测试互斥。全部合法独立test被试均使用8个固定K64/H32锚点；HC固定划分232人中1人无完整预测窗，实际231人/1848锚点；MDD264人/2112锚点。排除名单与逐被试缓存只在gitignore的中间产物目录。未重训、未修改正式模型/损失/配置。
+严格加载{OFFICIAL_NAME}登记的两份HC/MDD正式权重，核验SHA256与训练划分哈希。只读外部AAL116原始数据；训练、验证、测试互斥。全部合法独立test被试均使用8个固定K64/H32锚点；HC固定划分232人中1人无完整预测窗，实际231人/1848锚点；MDD264人/2112锚点。排除名单与逐被试缓存只在gitignore的中间产物目录。未重训、未修改正式模型/损失/配置。
 
 图谱映射修订：原AAL表第25/26行将Frontal_Med_Orb_L/R误写为Frontal_Mid_Orb_L/R，与第9/10行重名。其编号、中文“眶内额上回”、ORBsupmed缩写及标准SPM12顺序相互印证。本分析只在读取副本中修正这两个英文转写；保持ROI信号列序、网络列及原始Excel只读。受影响的逐ROI统计已重新计算，后续空间检验按修订后的唯一标签匹配标准AAL索引。
 
 {markdown(pd.DataFrame(counts)[['模型','队列','被试数','锚点数']])}
 
-## I4：个体化与信度
+## 个体化与信度
 
 主口径为首锚点数据库对其余七个单锚点查询、双向Pearson检索取平均；补充口径是前4对后4锚点均值。相似度平局按平局人数分摊识别分数。模型表征不含被试ID输入。下表识别率高只能说明模型表示有个体信息，不能证明病理机制。
 
@@ -444,17 +445,17 @@ def report(out, datasets, status):
 
 单锚点主口径下，真实历史FC识别率约90%，预测FC约49%–55%；四锚点平均的补充口径可达约97%–99%，两者差距提示平均与窗口重叠对指纹结果的影响。完整双口径数据见个体指纹识别表，不以补充口径代替主结果。
 
-ICC为双向随机、绝对一致、单测量ICC(2,1)，负值保留。个体标记ICC低于0.5不得进入验证性关联；不对8锚点均值的信度偷换阈值。全脑/网络聚合的ACW只采用全部ROI、全部8锚点均完整的被试，避免删失值填零。真实历史及预测H32、历史加预测延拓、历史加真实延拓分别报告。详见[信度表](../../results/可解释与病理分析_20261117/表格/个体标记信度.csv)。
+ICC为双向随机、绝对一致、单测量ICC(2,1)，负值保留。个体标记ICC低于0.5不得进入验证性关联；不对8锚点均值的信度偷换阈值。全脑/网络聚合的ACW只采用全部ROI、全部8锚点均完整的被试，避免删失值填零。真实历史及预测H32、历史加预测延拓、历史加真实延拓分别报告。详见[信度表](../表格/个体标记信度.csv)。
 
 {markdown(global_icc)}
 
 全量结果显示，当前定义的个体有效时距未过ICC门槛，应只作描述；不能将其升级为稳定的个体病理标记。涉及有效时距的三角关联因此被门槛排除，不能宣称完成了验证性的三角闭环。预测FC与真实历史FC的识别率差亦直接列于上表，不能以显著高于随机机会替代保真评价。
 
-## P3：时间尺度、可预测性与不确定性
+## 时间尺度、可预测性与不确定性
 
 ACF先去均值、有偏估计；最大lag为窗长一半。ACW0/ACW50采用首次阈值交叉线性插值，未交叉记缺失并单列删失计数；单位TR，转换秒需乘正式TR=2。有效时距固定为逐时距空间PCC首次低于0.2前的连续TR数（0–32），不是逐ROI时间PCC，不用于重开长程预测优化。区间宽度增长率为H1–32宽度对时距的OLS斜率。
 
-验证性检验先过ICC门槛：真实历史组间差异以年龄/性别/站点固定效应调整；对全部测试集及既有1504对匹配名单成员与test的交集分别报告。该交集不是1504对全部都属于test，也不要求原配对双方恰好同时入test。模型输出的HC/MDD own-weight组差不作病理验证性结论，留待阶段2跨权重设计。
+验证性检验先过ICC门槛：真实历史组间差异以年龄/性别/站点固定效应调整；对全部测试集及既有1504对匹配名单成员与test的交集分别报告。该交集不是1504对全部都属于test，也不要求原配对双方恰好同时入test。模型输出的HC/MDD own-weight组差不作病理验证性结论；正式概率方案跨权重特征分析使用独立入口。
 
 临床关联仅在MDD内进行；模型标记由同时屏蔽HAMD/HAMA输入后的预测得到，真实历史标记直接取历史。HAMD作验证性关联，HAMA仅描述，不对其宣称检验力。站点内Freedman–Lane残差置换10000次，seed=2024；同一族共享置换，双侧检验、BH-FDR；CI为1000次站点内被试bootstrap并重拟合协变量。逐被试先平均，再跨被试等权；不把锚点当独立样本。
 
@@ -462,13 +463,13 @@ ACF先去均值、有偏估计；最大lag为窗长一半。ACW0/ACW50采用首�
 
 有效时距ICC约0.10–0.12，未过门槛，不能作为验证性个体病理标记；涉及它的三角验证按预定规则排除。其余时间尺度之间及时间尺度与宽度的相关只是剩余两变量关联，不能据此宣称完整三角验证成立。森林图区间为未做多重校正的95% CI，显著性结论以完整检验族的BH q为准。
 
-## I1：运行状态与解释边界
+## 归因运行状态与解释边界
 
 {markdown(pd.DataFrame(status))}
 
-完整I1按训练被试等权估计校准空间ROI均值，转换到每锚点固定RevIN坐标；32个梯形积分区间，并保留completeness残差。ROI×8个8TR时间块逐项遮挡，报告MAE与PSD/FC保真变化。注意力只重算SCGuidedROIAttention并检验与遮挡一致性及末层置换后的输出改变量，未经faithfulness验收只作描述。
+完整正式概率方案归因按训练被试等权估计校准空间ROI均值，转换到每锚点固定RevIN坐标；32个梯形积分区间，并保留completeness残差。ROI×8个8TR时间块逐项遮挡，报告MAE与PSD/FC保真变化。注意力只重算SCGuidedROIAttention并检验与遮挡一致性及末层置换后的输出改变量，未经faithfulness验收只作描述。
 
-Sanity对照对模型拷贝累计随机化CPM头及逆序4个主干层，不写回正式权重；正式IG与随机化IG同锚点比较。预登记的归因排名门槛为0.6。I1未全量完成前，不以部分批次显著性或首个样本作最终解释。
+Sanity对照对模型拷贝累计随机化CPM头及逆序4个主干层，不写回正式权重；正式IG与随机化IG同锚点比较。预登记的归因排名门槛为0.6。正式概率方案归因未全量完成前，不以部分批次显著性或首个样本作最终解释。
 
 ## 图形与复现
 
@@ -476,25 +477,28 @@ Sanity对照对模型拷贝累计随机化CPM头及逆序4个主干层，不写�
 
 ```bash
 python -m analysis.interpretability --device cuda:0 --batch_size 32 --part markers
-python -m analysis.interpretability --device cuda:0 --batch_size 8 --part attribution --models 去增强
+python -m analysis.interpretability --device cuda:0 --batch_size 8 --part attribution --models 正式概率方案
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m analysis.interpretability_report
 ```
 
-输出默认位于results/可解释与病理分析_20261117；已有缓存身份不符时拒绝复用。更换资源参数或代码后需要新输出目录，不静默混合不同身份的缓存。信度、描述表可从完整标记缓存重建；统计与PDF从此汇总入口重建。
+输出默认位于results/正式可解释与病理分析；已有缓存身份不符时拒绝复用。更换资源参数或代码后需要新输出目录，不静默混合不同身份的缓存。信度、描述表可从完整标记缓存重建；统计与PDF从此汇总入口重建。
 
-## 限制与阶段门槛
+## 限制与验收边界
 
-仅seed=2024；8锚点可能有历史/未来窗口重叠，split-half和ICC不是独立扫描重测信度。短窗ACW存在右删失及选择偏差，已保留删失表；常量序列不插补。所有结果属于输入重要性、个体化评价或横断面观察性关联；不能推断心境转折、因果机制或真实治疗响应。{'用户已要求继续；第一阶段全量归档后按队列自动接续I2/I3/P1/P2与P4。后续状态见同目录的可解释与病理分析_后续阶段_20261117.md；P5仍不启动。' if continuation else '阶段2需要在第一阶段全量验收后由用户确认推进；不自动启动后续分析。'}
+仅seed=2024；8锚点可能有历史/未来窗口重叠，split-half和ICC不是独立扫描重测信度。短窗ACW存在右删失及选择偏差，已保留删失表；常量序列不插补。所有结果属于输入重要性、个体化评价或横断面观察性关联；不能推断心境转折、因果机制或真实治疗响应。正式下游分析、常模标记、脑状态、虚拟扰动和临床预测按各自入口分别运行；本报告不自动启动其他分析。
 '''
-    path = ROOT / '废弃方案与文件/docs/分析结果/可解释与病理分析_阶段一_20261117.md'
+    path = out / '说明/可解释与病理分析.md'
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding='utf-8')
-    dump(out / '说明/阶段一运行协议.json', PROTOCOL)
+    protocol={key:value for key,value in PROTOCOL.items() if key!='阶段'}
+    protocol['方案']=OFFICIAL_NAME
+    dump(out / '说明/可解释与病理分析运行协议.json', protocol)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
-    parser.add_argument('--summary_only', action='store_true', help='仅更新I1归因状态与报告；复用已完成统计表')
+    parser.add_argument('--summary_only', action='store_true', help='仅更新正式概率方案归因状态与报告；复用已完成统计表')
     ns = parser.parse_args()
     out = ns.out_dir.resolve()
     with warnings.catch_warnings():
@@ -505,7 +509,7 @@ def main():
         status = attribution_summary(out, atlas)
         figures(out)
         report(out, datasets, status)
-    print('第一阶段汇总完成；I1状态见归因全量运行状态.csv', flush=True)
+    print('可解释与病理分析汇总完成；归因状态见归因全量运行状态.csv', flush=True)
 
 
 if __name__ == '__main__':

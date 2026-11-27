@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Phase 2B 概率分支统一评估：两阶段（HC pretrain / MDD finetune）及信号、网络与概率指标报告。"""
+"""正式概率方案统一评估：两阶段 HC 预训练与 MDD 微调的信号、网络、协方差及概率指标报告。"""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 from typing import Optional
 
 os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-prob-eval-mpl'))
@@ -25,7 +24,8 @@ import torch
 from tqdm import tqdm
 
 from main import build_data_loader, forecast_batch, split_hash
-from model import build_model_from_args, resolve_checkpoint_data_paths
+from model import (build_model_from_args, load_model_config, normalize_checkpoint_args,
+                   registered_weight_path, resolve_checkpoint_data_paths)
 from train.forecast_metrics import (
     H32_STAGE_LABELS,
     h32_stage_metrics,
@@ -126,9 +126,9 @@ def _cov_to_corr(cov: np.ndarray) -> np.ndarray:
 
 
 def _load_prob_checkpoint(path, device: torch.device):
-    """严格加载两阶段 B2 模型权重。"""
+    """严格加载两阶段概率预测模型权重。"""
     raw = read_checkpoint(path)
-    args = SimpleNamespace(**raw['config']['args'])
+    args = normalize_checkpoint_args(raw['config'])
     bundle = raw['config']['condition']
     model = build_model_from_args(args, device, bundle)
     model.load_state_dict(raw['state_dict'], strict=True)
@@ -653,11 +653,11 @@ def _write_cohort_compare_table(tables_dir: Path, hc: dict, mdd: dict, suffix: s
 def _write_markdown_report(path: Path, summary: dict) -> None:
     proto = summary['protocol']
     lines = [
-        '# 两阶段 B2 概率预测统一评估说明',
+        '# 两阶段概率预测统一评估说明',
         '',
         '## 1. 评估协议与模型身份',
         '',
-        f"- 训练范式：`{proto.get('training_paradigm', 'two_stage')}`（B2）；"
+        f"- 训练范式：`{proto.get('training_paradigm', 'two_stage')}`；"
         f"低秩维度 `cov_rank={proto['cov_rank']}`；跨时距平稳 AR(1) 潜变量",
         f"- 固定采样数：`S={proto['num_samples']}`；协议采样种子：`{proto['sample_seed']}`",
         '- 波形级数据增强：关闭；聚合口径：先按锚点计算，再在被试内求均值，最后跨被试等权汇总。',
@@ -757,7 +757,7 @@ def evaluate_two_stage_probabilistic(
         ckpt_identities[q] = {'path': str(path), 'sha256': sha, 'split_hash': bundle.get('split_hash')}
         ident_rows.append({
             '队列': q,
-            '模型名称': str(getattr(args, 'name', '') or f'B2_{q}'),
+            '模型名称': str(getattr(args, 'name', '') or f'正式概率_{q}'),
             '训练模式': args.mode,
             '条件分组': str(getattr(args, 'condition_group', '')),
             '权重路径': str(path),
@@ -855,9 +855,12 @@ def main():
     ns = parser.parse_args()
 
     splits = tuple(s.strip() for s in ns.splits.split(',') if s.strip())
+    cfg = load_model_config()
+    hc_ckpt = ns.hc_ckpt or (None if ns.mdd_ckpt else str(registered_weight_path(cfg, 'pretrain')))
+    mdd_ckpt = ns.mdd_ckpt or (None if ns.hc_ckpt else str(registered_weight_path(cfg, 'finetune')))
     res = evaluate_two_stage_probabilistic(
-        hc_ckpt=ns.hc_ckpt or None,
-        mdd_ckpt=ns.mdd_ckpt or None,
+        hc_ckpt=hc_ckpt,
+        mdd_ckpt=mdd_ckpt,
         out_dir=ns.out_dir,
         splits=splits,
         compare_hc_ckpt=ns.compare_hc_ckpt or None,

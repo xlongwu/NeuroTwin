@@ -10,12 +10,13 @@ import torch
 from analysis import next_point_eval as npe
 from analysis.long_horizon_ceiling import temporal_roi, write_csv
 from analysis.long_horizon_personal_oracle import DEFAULT_OUT as SOURCE_OUT, SUBSETS
+from analysis.official_inference import OFFICIAL_NAME
 from model import ROOT
 from utils.condition_schema import file_sha256
 
-OUT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价'
-REPORT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价/说明/短程可预测性末锚点评价.md'
-METHODS = ('被试内岭回归', '类比top1', '类比top5', 'P0')
+OUT = ROOT / 'results/短时距参考'
+REPORT = ROOT / 'results/短时距参考/说明/短程可预测性末锚点评价.md'
+METHODS = ('被试内岭回归', '类比top1', '类比top5', OFFICIAL_NAME)
 
 
 def summarize(source: Path) -> tuple[dict, list[dict], list[dict]]:
@@ -59,10 +60,10 @@ def summarize(source: Path) -> tuple[dict, list[dict], list[dict]]:
                                     '绝对差': difference})
             means = {name: stats['mean'] for name, stats in methods.items()}
             oracle = max(means['被试内岭回归'], means['类比top5'])
-            baseline = means['P0']
+            baseline = means[OFFICIAL_NAME]
             cohort_result['子集'][label] = {'人数': int(selected.sum()), '方法': methods, 'O': oracle,
                                           '同视图基准M': baseline, 'O减基准M': oracle-baseline,
-                                          '同视图最好模型': 'P0', '最好模型PCC': baseline,
+                                          '同视图最好模型': OFFICIAL_NAME, '最好模型PCC': baseline,
                                           'O减最好模型': oracle-baseline}
         result['队列'][cohort] = cohort_result
     result['回归最大绝对差'] = max(row['绝对差'] for row in comparisons)
@@ -73,14 +74,14 @@ def write_report(path: Path, out: Path, result: dict) -> None:
     lines = ['# 短程H1–8末锚点oracle正对照（2026-11-16）', '',
              '相同末锚点上，现有模型的H1–8 Temporal PCC约0.8，而原被试内岭回归仅约0.16。'
              '因此这组oracle对已知可预测的短程也提取不足，原长程低O不能单独支持“数据边界已确认”。', '',
-             '| 队列 | 子集 | 人数 | 岭回归 | 类比top-1 | 类比top-5 | P0 |',
+             f'| 队列 | 子集 | 人数 | 岭回归 | 类比top-1 | 类比top-5 | {OFFICIAL_NAME} |',
              '|---|---|---|---|---|---|---|']
     for cohort, item in result['队列'].items():
         for label, subset in item['子集'].items():
             means = {name: stats['mean'] for name, stats in subset['方法'].items()}
             lines.append(f'| {cohort} | {label} | {subset["人数"]} | '
                          f'{means["被试内岭回归"]:.4f} | {means["类比top1"]:.4f} | {means["类比top5"]:.4f} | '
-                         f'{means["P0"]:.4f} |')
+                         f'{means[OFFICIAL_NAME]:.4f} |')
     lines += ['', 'O仍取队列均值层面的max(被试内岭回归,类比top-5)，不逐被试挑优。', '',
               '| 队列 | 子集 | O | O−基准模型 |', '|---|---|---|---|']
     for cohort, item in result['队列'].items():
@@ -105,8 +106,8 @@ def write_report(path: Path, out: Path, result: dict) -> None:
     lines += [f'- [指标表]({relative}/表格/短程同锚点指标.csv)',
               f'- [回归表]({relative}/表格/短程指标回归.csv)',
               f'- [评价JSON]({relative}/评价/短程诊断汇总.json)',
-              '- [原末锚点方案](../方案计划/长程可预测性末锚点修订方案.md)',
-              '- [原末锚点长程报告](长程可预测性末锚点补充_20261116.md)', '']
+              '- [正式方案](../../../docs/方案计划/neurotwin改进方案.md)',
+              '- [原末锚点长程报告](../个体化长程参考/说明/个体化长程参考.md)', '']
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('\n'.join(lines), encoding='utf-8')
 

@@ -1,4 +1,4 @@
-"""I1 输入归因：四单元验收、表格、图件；负结果归档，不改变预登记参数。
+"""输入归因：四单元验收、表格、图件；负结果归档，不改变预登记参数。
 
 python -m analysis.attribution_acceptance --stage all
 只在四个“权重×目标队列”归因全量完成后生成验证性结论；未通过项只作描述。
@@ -26,7 +26,7 @@ from analysis.pathology_dynamics import anchor_cube, icc_absolute, split_half_ra
 from model import default_data_root
 from utils.site_subset import parse_site
 
-STAGE_ROOT = Path('中间产物/阶段一/归因')
+STAGE_ROOT = Path('中间产物/归因')
 SHARES = ('IG', '遮挡', '注意力')
 NETWORK_COLORS = {'SMN': '#7F9FCB', 'DMN': '#F4665B', 'DAN': '#E3B23C', 'VN': '#6FAE7E',
                   'LN': '#9B7FBF', 'SN': '#D98C5F', 'FN': '#7C8B99'}
@@ -68,10 +68,10 @@ def unit_folders(out):
     folders = []
     for folder in sorted(root.glob('*_权重*_目标*')):
         if not (folder / '归因完成.json').exists():
-            raise ValueError(f'I1 尚未全量完成：{folder.name}')
+            raise ValueError(f'输入归因尚未全量完成：{folder.name}')
         folders.append(folder)
     if len(folders) != 4:
-        raise ValueError(f'I1 需要 4 个权重×队列单元，当前 {len(folders)} 个')
+        raise ValueError(f'输入归因需要 4 个权重×队列单元，当前 {len(folders)} 个')
     return folders
 
 
@@ -177,7 +177,7 @@ def analyse_unit(identity, data, atlas):
         '随机化一致性下降最大q': max((row['q'] for row in sanity_rows), default=np.nan),
         '随机化达标': sanity,
         '网络集中达标': network_ok,
-        'I1整体验收': accepted,
+        '输入归因整体验收': accepted,
         '未通过处理': ('归因保留描述性；不进入验证性病理检验'
                      if not accepted else '个体标记仍需各自 ICC≥0.5'),
     }
@@ -220,12 +220,12 @@ def write_tables(out, results, atlas):
                     matrix_rows.append({'权重→目标': label, '方法': method, 'ROI序号': roi + 1,
                                         '中文名称': names[roi], '网络': network[roi],
                                         '块序号': block + 1, '重要度': values[roi, block]})
-    write_csv(out / '表格/I1_归因验收.csv', acceptance)
-    write_csv(out / '表格/I1_归因faithfulness与sanity.csv', local_rows)
-    write_csv(out / '表格/I1_脑区重要性.csv', roi_rows)
-    write_csv(out / '表格/I1_网络重要性.csv', network_rows)
-    write_csv(out / '表格/I1_历史时间块重要性.csv', block_rows)
-    write_csv(out / '表格/I1_脑区时间块矩阵.csv', matrix_rows)
+    write_csv(out / '表格/归因_归因验收.csv', acceptance)
+    write_csv(out / '表格/归因_归因faithfulness与sanity.csv', local_rows)
+    write_csv(out / '表格/归因_脑区重要性.csv', roi_rows)
+    write_csv(out / '表格/归因_网络重要性.csv', network_rows)
+    write_csv(out / '表格/归因_历史时间块重要性.csv', block_rows)
+    write_csv(out / '表格/归因_脑区时间块矩阵.csv', matrix_rows)
 
 
 # ----------------------------------------------------------------------------
@@ -411,7 +411,7 @@ def main():
         results[name] = (identity, data, analyse_unit(identity, data, atlas))
     if ns.stage in ('tables', 'all'):
         write_tables(out, results, atlas)
-        dump(out / '说明/I1_归因验收统计口径.json', {
+        dump(out / '说明/归因_归因验收统计口径.json', {
             '判据': 'completeness 相对残差中位数≤1e-3；IG 与遮挡正对齐 q<0.05；'
                     '随机化对照一致性下降 q<0.05；8 锚点 split-half ρ≥0.6；网络集中性置换 q<0.05',
             '置换': '10000 次；seed 2024；ROI 对齐共享标签置换；sanity 按站点簇配对符号翻转；逐单元 BH-FDR',
@@ -420,7 +420,7 @@ def main():
         })
     if ns.stage in ('figures', 'all'):
         write_figures(out, results, atlas)
-    print('I1 验收、表格与图件完成', flush=True)
+    print('输入归因验收、表格与图件完成', flush=True)
 
 
 if __name__ == '__main__':
