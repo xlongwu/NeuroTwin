@@ -11,47 +11,48 @@ from torch.optim.lr_scheduler import LambdaLR
 from models import ARCH_VERSION
 
 class ModelEMA:
-    """参数滑动平均（EMA），用于验证与最终权重保存。"""
+    """参数滑动平均（EMA），含早期步数 warmup，用于验证与最终权重保存。"""
 
     def __init__(self, model, decay=0.995):
         self.ema = deepcopy(model).eval()
-        self.decay = decay
+        self.decay = float(decay)
+        self.num_updates = 0
         for p in self.ema.parameters():
             p.requires_grad_(False)
-        ema_state = self.ema.state_dict()
-        ema_buffers = dict(self.ema.named_buffers())
-        self._buffer_names = [name for name in ema_buffers if name in ema_state]
-        self._ema_tensors = list(self.ema.parameters()) + [ema_buffers[name] for name in self._buffer_names]
-        self._source_model = None
-        self._float_dst, self._float_src = [], []
-        self._other_dst, self._other_src = [], []
+        self._cached_inner_id = None
+        self._float_dst = []
+        self._float_src = []
+        self._other_dst = []
+        self._other_src = []
+
+    def _bind(self, inner):
+        msd = inner.state_dict()
+        ema_sd = self.ema.state_dict()
+        float_dst, float_src, other_dst, other_src = [], [], [], []
+        for k, v in ema_sd.items():
+            src = msd[k].detach()
+            if v.dtype.is_floating_point:
+                float_dst.append(v)
+                float_src.append(src)
+            else:
+                other_dst.append(v)
+                other_src.append(src)
+        self._cached_inner_id = id(inner)
+        self._float_dst, self._float_src = float_dst, float_src
+        self._other_dst, self._other_src = other_dst, other_src
 
     @torch.no_grad()
     def update(self, model):
         # torch.compile 包装后 state_dict 键带 '_orig_mod.' 前缀，取内层原模型对齐 EMA 键
         inner = getattr(model, '_orig_mod', model)
-        if self._source_model is not inner:
-            self._float_dst.clear()
-            self._float_src.clear()
-            self._other_dst.clear()
-            self._other_src.clear()
-            source_buffers = dict(inner.named_buffers())
-            source = list(inner.parameters()) + [source_buffers[name] for name in self._buffer_names]
-            if len(source) != len(self._ema_tensors):
-                raise ValueError('EMA 与模型参数/缓冲数量不一致')
-            self._source_model = inner
-            for dst, src in zip(self._ema_tensors, source):
-                if dst.shape != src.shape or dst.dtype != src.dtype:
-                    raise ValueError('EMA 与模型参数/缓冲形状或精度不一致')
-                if dst.dtype.is_floating_point:
-                    self._float_dst.append(dst)
-                    self._float_src.append(src.detach())
-                else:
-                    self._other_dst.append(dst)
-                    self._other_src.append(src.detach())
+        if self._cached_inner_id != id(inner):
+            self._bind(inner)
+        self.num_updates += 1
+        decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        # _foreach_ 批量融合：避免逐键 mul_/add_ 产生数百次小 kernel launch
         if self._float_dst:
-            torch._foreach_mul_(self._float_dst, self.decay)
-            torch._foreach_add_(self._float_dst, self._float_src, alpha=1.0 - self.decay)
+            torch._foreach_mul_(self._float_dst, decay)
+            torch._foreach_add_(self._float_dst, self._float_src, alpha=1.0 - decay)
         if self._other_dst:
             torch._foreach_copy_(self._other_dst, self._other_src)
 
@@ -92,34 +93,93 @@ def prediction_adapter_param_names(model) -> List[str]:
     return sorted(name for name, _ in model.named_parameters() if name.startswith(prefixes))
 
 
+def probabilistic_head_prefixes(model) -> tuple:
+    return tuple(name + '.' for name, module in model.named_modules()
+                 if name and getattr(module, 'is_probabilistic_head', False))
+
+
+def probabilistic_head_param_names(model) -> List[str]:
+    prefixes = probabilistic_head_prefixes(model)
+    return sorted(name for name, _ in model.named_parameters() if name.startswith(prefixes))
+
+
 class _RelativeCosineLR(LambdaLR):
-    """相对余弦调度；同时覆盖训练中途追加的参数组。
+    """相对余弦调度；支持步级推进与解冻新增参数组的局部 warmup。
 
     finetune 的 backbone 组在冻结期结束后才加入 optimizer，构造 scheduler 时
-    还不存在。只按 ``base_lrs`` 调度的实现会漏掉它，使其学习率保持恒定。
+    还不存在。只按 ``base_lrs`` 调度的实现会漏掉它，使其学习率保持恒定；
+    若配置了 ``unfreeze_warmup_steps > 0``，新增组会按局部线性因子平滑接入
+    主余弦曲线，避免刚解冻时无一/二阶矩的权重受到高学习率冲击。
     """
+
+    def __init__(self, optimizer, lr_lambda, last_epoch=-1, *, unfreeze_warmup_steps: int = 0):
+        self._base_lambda = lr_lambda
+        self._unfreeze_warmup_steps = max(0, int(unfreeze_warmup_steps))
+        self._unfreeze_starts: dict[int, int] = {}
+        super().__init__(optimizer, lr_lambda=lr_lambda, last_epoch=last_epoch)
+
+    def _group_lambda(self, group_index: int):
+        if group_index not in self._unfreeze_starts or self._unfreeze_warmup_steps <= 0:
+            return self._base_lambda
+        start_step = self._unfreeze_starts[group_index]
+        warmup = self._unfreeze_warmup_steps
+        base_fn = self._base_lambda
+
+        def wrapped(step: int) -> float:
+            local = min(1.0, max(0.0, (step - start_step + 1) / warmup))
+            return base_fn(step) * local
+
+        return wrapped
 
     def sync_param_groups(self) -> None:
         """把新增 optimizer 组纳入当前进度，并立即按当前因子设置学习率。"""
         while len(self.base_lrs) < len(self.optimizer.param_groups):
-            group = self.optimizer.param_groups[len(self.base_lrs)]
+            idx = len(self.base_lrs)
+            group = self.optimizer.param_groups[idx]
             base_lr = float(group['lr'])
             self.base_lrs.append(base_lr)
-            self.lr_lambdas.append(self.lr_lambdas[0])
-            group['lr'] = base_lr * self.lr_lambdas[0](self.last_epoch)
+            if self._unfreeze_warmup_steps > 0:
+                self._unfreeze_starts[idx] = int(self.last_epoch)
+            fn = self._group_lambda(idx)
+            self.lr_lambdas.append(fn)
+            group['lr'] = base_lr * fn(self.last_epoch)
+
+    def state_dict(self):
+        state = {k: v for k, v in super().state_dict().items() if k != '_base_lambda'}
+        state['unfreeze_warmup_steps'] = self._unfreeze_warmup_steps
+        state['unfreeze_starts'] = {str(k): int(v) for k, v in self._unfreeze_starts.items()}
+        return state
+
+    def load_state_dict(self, state_dict):
+        data = dict(state_dict)
+        data.pop('_base_lambda', None)
+        if 'unfreeze_warmup_steps' in data:
+            self._unfreeze_warmup_steps = max(0, int(data.pop('unfreeze_warmup_steps')))
+        starts = data.pop('unfreeze_starts', {})
+        self._unfreeze_starts = {int(k): int(v) for k, v in starts.items()}
+        super().load_state_dict(data)
+        self.lr_lambdas = [self._group_lambda(i) for i in range(len(self.base_lrs))]
+        for idx in self._unfreeze_starts:
+            if idx < len(self.optimizer.param_groups):
+                self.optimizer.param_groups[idx]['lr'] = (
+                    self.base_lrs[idx] * self.lr_lambdas[idx](self.last_epoch)
+                )
 
     def step(self, epoch=None):
         self.sync_param_groups()
         return super().step(epoch)
 
 
-def build_scheduler(optimizer, args):
+def build_scheduler(optimizer, args, *, steps_per_epoch: int = 1,
+                    unfreeze_warmup_steps: int = 0):
     """Linear warmup + cosine decay with a per-group relative final LR.
 
     ``CosineAnnealingLR`` applies one absolute ``eta_min`` to every group.  A
     group whose base LR is below ``eta_min`` (e.g. the backbone at
     ``lr_peak * backbone_lr_scale``) would then be pushed *up* during decay.
     Using a relative factor keeps every group on its own peak-to-final path.
+    Passing ``steps_per_epoch > 1`` switches the schedule from epoch-level to
+    per-batch stepping while preserving the same epoch-based arguments.
     """
     if args.lr_peak <= 0:
         raise ValueError(f'lr_peak 必须 > 0，收到 {args.lr_peak}')
@@ -128,27 +188,31 @@ def build_scheduler(optimizer, args):
             f'lr_final 必须位于 [0, lr_peak]（lr_peak={args.lr_peak}，'
             f'lr_final={args.lr_final}）')
 
-    total_epochs = max(1, int(args.train_epochs))
-    warmup_epochs = max(0, int(args.warmup_epochs))
+    spe = max(1, int(steps_per_epoch))
+    total_steps = max(1, int(args.train_epochs) * spe)
+    warmup_steps = max(0, int(round(float(args.warmup_epochs) * spe)))
     start_factor = max(1e-4, args.lr_init / args.lr_peak)
     final_factor = args.lr_final / args.lr_peak
 
-    def lr_lambda(epoch: int) -> float:
-        if warmup_epochs > 0 and epoch < warmup_epochs:
-            return start_factor + (1.0 - start_factor) * (epoch / warmup_epochs)
-        progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return start_factor + (1.0 - start_factor) * (step / warmup_steps)
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
         progress = min(1.0, max(0.0, progress))
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return final_factor + (1.0 - final_factor) * cosine
 
-    return _RelativeCosineLR(optimizer, lr_lambda=lr_lambda)
+    return _RelativeCosineLR(
+        optimizer, lr_lambda=lr_lambda,
+        unfreeze_warmup_steps=max(0, int(unfreeze_warmup_steps)),
+    )
 
 
 def save_checkpoint(path, model, meta: dict) -> str:
     inner = getattr(model, '_orig_mod', model)
-    state = {name: tensor.detach().to(device='cpu', copy=True)
-             for name, tensor in inner.state_dict().items()}
-    torch.save({'state_dict': state, 'arch_version': ARCH_VERSION, 'config': meta}, path)
+    cpu_sd = {k: v.detach().cpu() for k, v in inner.state_dict().items()}
+    torch.save({'state_dict': cpu_sd,
+                'arch_version': ARCH_VERSION, 'config': meta}, path)
     return str(path)
 
 
@@ -158,48 +222,48 @@ def read_checkpoint(path) -> dict:
         raise ValueError('仅支持当前V2权重格式')
     if not isinstance(raw.get('state_dict'), dict) or not isinstance(raw.get('config'), dict):
         raise ValueError(f'权重缺少 state_dict/config: {path}')
-    required = {'phase_forecast.window_embed', 'cpm_head.future_temporal.out_proj.weight',
-                'cpm_head.dynamic_adapter.query_scales', 'multiscale_encoder.out_proj.weight'}
+    required = {
+        'phase_forecast.window_embed',
+        'phase_forecast.freq_logits',
+        'phase_forecast.log_scale_sec',
+        'cpm_head.future_temporal.out_proj.weight',
+        'cpm_head.dynamic_adapter.query_scales',
+        'multiscale_encoder.out_proj.weight',
+        'cov_head.factor_proj.weight',
+    }
     if not required.issubset(raw['state_dict']):
-        raise ValueError('仅支持完整V2结构权重，不支持旧方案')
+        raise ValueError('仅支持完整V2 B2概率结构权重，不支持旧方案')
     return raw
 
 
 def load_initial_weights(model, path, args) -> dict:
-    """显式复制相同键；允许HC→MDD临床字段和LoRA作为新增参数。"""
+    """HC→MDD 显式复制相同键；仅初始化 MDD 新增临床条件编码参数。"""
+    if args.mode != 'finetune':
+        raise ValueError('load_initial_weights 仅用于 HC→MDD 微调迁移')
     raw = read_checkpoint(path)
     saved, source = raw['config']['args'], raw['state_dict']
-    target = model.state_dict()
-    legacy_phase_constants = {'phase_forecast.bins', 'phase_forecast.future_steps'}
-    source = {key: value for key, value in source.items()
-              if key not in legacy_phase_constants or key in target}
     if saved['mode'] != 'pretrain':
-        raise ValueError('HC 初始化及 MDD 微调起点必须为 HC 权重')
+        raise ValueError('MDD 微调起点必须为 HC 预训练权重')
     keys = ('num_rois', 'context_max', 'tfm_dim', 'tfm_layers', 'tfm_heads',
             'tfm_ff_ratio', 'tfm_patch_len', 'cpm_horizon', 'cpm_layers',
             'norm', 'dropout', 'sc_prior_rank', 'sc_delta_a', 'sc_delta_rank',
             'sc_lambda_mode', 'sc_lambda_init', 'sc_sinkhorn_iters',
-            'multiscale_channels', 'phase_modes', 'tr_seconds')
+            'multiscale_channels', 'phase_modes', 'tr_seconds', 'cov_rank')
     mismatch = {k: (saved[k], getattr(args, k)) for k in keys if saved[k] != getattr(args, k)}
     if mismatch:
         raise ValueError(f'初始化结构不匹配: {mismatch}')
     condition = raw['config']['condition']
     layout = model.conditioner.layout()
     source_layout = condition['meta']['layout_hash']
-    if args.mode == 'pretrain':
-        if source_layout != layout['layout_hash'] or condition['stats'] != model.conditioner.stats.to_dict():
-            raise ValueError('HC 热启动条件布局或训练统计量未逐位继承')
-    elif source_layout != layout['demo_layout_hash']:
+    if source_layout != layout['demo_layout_hash']:
         raise ValueError('HC→MDD 共享三字段布局不匹配')
+    target = model.state_dict()
     extra = sorted(set(source) - set(target))
     new = sorted(set(target) - set(source))
-    lora_prefixes = tuple(name + '.' for name, module in model.named_modules()
-                          if getattr(module, 'is_lora_adapter', False))
-    condition_prefixes = (() if args.mode == 'pretrain' else ('conditioner.delta.',) + tuple(
+    condition_prefixes = ('conditioner.delta.',) + tuple(
         f'conditioner.features.{kind}.{name}.'
-        for name in model.conditioner.new_group for kind in ('continuous', 'categorical')))
-    new_prefixes = lora_prefixes + condition_prefixes
-    expected_new = {key for key in target if key.startswith(new_prefixes)}
+        for name in model.conditioner.new_group for kind in ('continuous', 'categorical'))
+    expected_new = {key for key in target if key.startswith(condition_prefixes)}
     if extra or set(new) != expected_new:
         raise ValueError(f'初始化存在未登记参数: extra={extra}, new={new}')
     conflicts = [key for key in source if source[key].shape != target[key].shape]
@@ -212,20 +276,9 @@ def load_initial_weights(model, path, args) -> dict:
             'copied': sorted(source), 'new_initialized': new}
 
 
-def reset_query_scales(model, value: float) -> None:
-    """P1-A：把 CPM 动态查询缩放重置为 value（保持可训练）。
-
-    热启动下 strict 加载会覆盖初始化，故"去除 query_scales 缩放瓶颈"须在
-    加载后显式干预；一次性调用，续训不应重复。
-    """
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError('query_scales_reset 必须为正且有限')
-    model.cpm_head.dynamic_adapter.query_scales.data.fill_(value)
-
-
 def set_trainability(model, mode: str, encoder_unfrozen: bool,
                      unfreeze_last_layers: int = 2) -> None:
-    """V2仅解冻末尾TFM层及输出模块；条件和预测适配器始终训练。"""
+    """V2仅解冻末尾TFM层及输出模块；条件、预测适配器与概率协方差头始终训练。"""
     inner = getattr(model, '_orig_mod', model)
     if not 0 <= unfreeze_last_layers <= len(inner.blocks):
         raise ValueError('unfreeze_last_layers 必须为有效的末尾层数')
@@ -233,10 +286,11 @@ def set_trainability(model, mode: str, encoder_unfrozen: bool,
         p.requires_grad_(False)
     cond_names = set(conditioning_param_names(inner))
     dynamics = set(prediction_adapter_param_names(inner))
+    prob_names = set(probabilistic_head_param_names(inner))
     tail = tuple(f'blocks.{i}.' for i in range(len(inner.blocks)-unfreeze_last_layers, len(inner.blocks)))
     output = ('cpm_head.', 'final_norm.', 'rev_norm.')
     for name, p in inner.named_parameters():
-        if (name in cond_names or name in dynamics
+        if (name in cond_names or name in dynamics or name in prob_names
                 or (mode == 'pretrain' and name.startswith('cpm_head.'))
                 or (encoder_unfrozen and name.startswith(tail + output))):
             p.requires_grad_(True)
@@ -257,25 +311,47 @@ def set_training_mode(model, encoder_unfrozen: bool, unfreeze_last_layers: int =
         if inner.rev_norm is not None:
             inner.rev_norm.train()
     for _, module in inner.named_modules():
-        if getattr(module, 'is_prediction_adapter', False):
+        if getattr(module, 'is_prediction_adapter', False) or getattr(module, 'is_probabilistic_head', False):
             module.train()
+
+
+def is_no_weight_decay_param(name: str, param: torch.Tensor) -> bool:
+    """1D 标量/偏置/归一化权重免除 weight decay，避免高 LR 下被衰减拉偏。"""
+    return param.ndim < 2 or name.endswith('.bias') or 'norm' in name.lower()
 
 
 def get_param_groups(model, args) -> list:
     inner = getattr(model, '_orig_mod', model)
     adapters = set(conditioning_param_names(inner))
     dynamics = set(prediction_adapter_param_names(inner))
-    buckets = {name: [] for name in ('encoder', 'cpm', 'condition', 'prediction')}
+    prob_names = set(probabilistic_head_param_names(inner))
+    bucket_names = ('encoder', 'cpm', 'condition', 'prediction', 'probabilistic')
+    decay_buckets = {name: [] for name in bucket_names}
+    no_decay_buckets = {name: [] for name in bucket_names}
     for name, p in inner.named_parameters():
         if p.requires_grad:
             group = ('condition' if name in adapters else
                      'prediction' if name in dynamics else
+                     'probabilistic' if name in prob_names else
                      'cpm' if name.startswith('cpm_head.') else 'encoder')
-            buckets[group].append(p)
+            if is_no_weight_decay_param(name, p):
+                no_decay_buckets[group].append(p)
+            else:
+                decay_buckets[group].append(p)
     scales = dict(encoder=args.backbone_lr_scale, cpm=args.cpm_lr_scale,
-                  condition=1.0, prediction=1.0)
-    return [{'params': params, 'lr': args.lr_peak * scales[name], 'name': name}
-            for name, params in buckets.items() if params]
+                  condition=1.0, prediction=1.0, probabilistic=1.0)
+    wd = float(getattr(args, 'weight_decay', 0.01))
+    groups = []
+    for name in bucket_names:
+        lr = args.lr_peak * scales[name]
+        decay_params = decay_buckets[name]
+        no_decay_params = no_decay_buckets[name]
+        if decay_params:
+            groups.append({'params': decay_params, 'lr': lr, 'name': name, 'weight_decay': wd})
+        if no_decay_params:
+            nd_name = f'{name}_no_decay' if decay_params else name
+            groups.append({'params': no_decay_params, 'lr': lr, 'name': nd_name, 'weight_decay': 0.0})
+    return groups
 
 
 def build_optimizer(model, criterion, args):
@@ -284,8 +360,11 @@ def build_optimizer(model, criterion, args):
     if uncertainty:
         groups.append({'params': uncertainty, 'lr': args.lr_peak,
                        'name': 'loss_uncertainty', 'weight_decay': 0.0})
-    fused = all(param.is_cuda for group in groups for param in group['params'])
-    return AdamW(groups, weight_decay=args.weight_decay, betas=(0.9, 0.95), fused=fused)
+    all_params = [p for g in groups for p in g['params']]
+    use_fused = (bool(all_params)
+                 and all(p.is_cuda and p.is_floating_point() for p in all_params))
+    return AdamW(groups, weight_decay=args.weight_decay, betas=(0.9, 0.95),
+                 fused=use_fused)
 
 
 def unfreeze_while_preserving_state(model, optimizer, args) -> tuple:

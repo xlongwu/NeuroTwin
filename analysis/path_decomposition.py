@@ -34,7 +34,7 @@ from analysis.interpretability import (check_metadata, denormalize_path, dump, l
 from analysis.mechanistic_features import mapped_condition
 from analysis.pathology_dynamics import icc_absolute
 from main import forecast_batch
-from model import ROOT
+from model import ROOT, default_data_root
 from train.forecast_metrics import h32_stage_metrics
 from utils.common import set_seed
 from utils.condition_schema import ConditionStats, file_sha256, schema_for
@@ -536,7 +536,7 @@ def main():
     parser.add_argument('--models', nargs='+', choices=list(MODELS), default=list(MODELS))
     parser.add_argument('--source_cohorts', nargs='+', choices=list(ROLES), default=list(ROLES))
     parser.add_argument('--target_cohorts', nargs='+', choices=list(ROLES), default=list(ROLES))
-    parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
+    parser.add_argument('--data_root', default=str(default_data_root()))
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     parser.add_argument('--stage', choices=['compute', 'tables', 'figures', 'all'], default='all')
     parser.add_argument('--limit_batches', type=int, default=None,

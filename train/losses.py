@@ -1,10 +1,9 @@
 # coding=utf-8
-"""V2六项预测损失：时距加权重建、FC、频域、差分及全局/局部相关。"""
+"""V2 七项预测损失：平滑时距加权重建、64 TR 静态 FC、滑窗 dFC、复合频域与时序相关约束。"""
 import math
-from functools import lru_cache
-
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 def spatial_pcc(pred: torch.Tensor, target: torch.Tensor,
                 eps: float = 1e-8) -> torch.Tensor:
@@ -25,10 +24,35 @@ def spatial_pcc(pred: torch.Tensor, target: torch.Tensor,
     return (pc * tc).sum(dim=1) / (n_p * n_t + eps)
 
 
+_OFF_DIAG_CACHE: dict[tuple, torch.Tensor] = {}
+_TRIU_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _get_off_diag(f: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (f, device, dtype)
+    cached = _OFF_DIAG_CACHE.get(key)
+    if cached is None:
+        if len(_OFF_DIAG_CACHE) >= 16:
+            _OFF_DIAG_CACHE.clear()
+        cached = 1.0 - torch.eye(f, device=device, dtype=dtype)
+        _OFF_DIAG_CACHE[key] = cached
+    return cached
+
+
+def _get_triu_indices(f: int, device: torch.device) -> torch.Tensor:
+    key = (f, device)
+    cached = _TRIU_CACHE.get(key)
+    if cached is None:
+        if len(_TRIU_CACHE) >= 16:
+            _TRIU_CACHE.clear()
+        cached = torch.triu_indices(f, f, offset=1, device=device)
+        _TRIU_CACHE[key] = cached
+    return cached
+
+
 def _temporal_pcc_loss_with_valid(pred: torch.Tensor, target: torch.Tensor,
                                   mask: torch.Tensor = None,
-                                  eps: float = 1e-8) -> tuple:
-    """返回时距 PCC 损失及 [B,F] 有效轨迹 mask，供损失与门控复用。"""
+                                  eps: float = 1e-8) -> tuple[torch.Tensor, torch.Tensor]:
     if pred.ndim != 3 or pred.shape != target.shape:
         raise ValueError('temporal PCC pred/target must share [B,F,H]')
     b, _, h = pred.shape
@@ -47,7 +71,7 @@ def _temporal_pcc_loss_with_valid(pred: torch.Tensor, target: torch.Tensor,
     denom = (p_ss + eps).sqrt() * (t_ss + eps).sqrt() + eps
     corr = ((pc * tc).sum(-1) / denom).clamp(-1.0, 1.0)
     loss = ((1.0 - corr) * valid).sum() / valid.sum().clamp_min(1)
-    return loss, valid
+    return loss, valid.any()
 
 
 def temporal_pcc_loss(pred: torch.Tensor, target: torch.Tensor,
@@ -128,33 +152,6 @@ def correlation_matrix(series: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return cov / (std.unsqueeze(-1) * std.unsqueeze(-2) + eps)
 
 
-@lru_cache(maxsize=128)
-def _off_diagonal_mask(features: int, device: torch.device,
-                       dtype: torch.dtype) -> torch.Tensor:
-    """缓存 FC 非对角权重；键包含 device/dtype，且不进入 state_dict。"""
-    return 1.0 - torch.eye(features, device=device, dtype=dtype)
-
-
-@lru_cache(maxsize=128)
-def _upper_triangle_indices(features: int, device: torch.device) -> torch.Tensor:
-    """缓存 FC 上三角边索引；键包含 device，且不进入 state_dict。"""
-    return torch.triu_indices(features, features, offset=1, device=device)
-
-
-def _fc_mse_and_pattern_pcc_from_matrices(p: torch.Tensor, t: torch.Tensor,
-                                          eps: float = 1e-8) -> tuple:
-    """由同一对 FC 矩阵同时计算 per-sample MSE 与模式 PCC。"""
-    f = p.shape[1]
-    off_diag = _off_diagonal_mask(f, p.device, p.dtype)
-    mse = ((p - t) ** 2 * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
-    iu = _upper_triangle_indices(f, p.device)
-    a, b = p[:, iu[0], iu[1]], t[:, iu[0], iu[1]]
-    a, b = a - a.mean(dim=1, keepdim=True), b - b.mean(dim=1, keepdim=True)
-    denom = ((a.square().sum(dim=1) + eps).sqrt()
-             * (b.square().sum(dim=1) + eps).sqrt())
-    return mse, (a * b).sum(dim=1) / denom
-
-
 def fc_mse_per_sample(pred: torch.Tensor, target: torch.Tensor,
                       eps: float = 1e-6) -> torch.Tensor:
     """Per-sample FC-matrix MSE ``[B]``; off-diagonal edges only."""
@@ -163,11 +160,11 @@ def fc_mse_per_sample(pred: torch.Tensor, target: torch.Tensor,
             f'fc_mse_per_sample expects matching [B,F,H] tensors, got '
             f'{tuple(pred.shape)} vs {tuple(target.shape)}')
     with torch.autocast(device_type=pred.device.type, enabled=False):
-        p = correlation_matrix(pred)
-        t = correlation_matrix(target)
+        p = correlation_matrix(pred, eps)
+        t = correlation_matrix(target, eps)
         f = pred.shape[1]
-        off_diag = _off_diagonal_mask(f, p.device, p.dtype)
-        return ((p - t) ** 2 * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
+        off_diag = _get_off_diag(f, p.device, p.dtype)
+        return ((p - t).square() * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
 
 
 def fc_mse(pred: torch.Tensor, target: torch.Tensor,
@@ -182,16 +179,12 @@ def fc_mse(pred: torch.Tensor, target: torch.Tensor,
         raise ValueError(
             f'fc_mse expects matching [B,F,H] tensors, got '
             f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    per_sample = fc_mse_per_sample(pred, target, eps)
     if mask is None:
-        valid = torch.ones(pred.shape[0], dtype=torch.bool, device=pred.device)
-    else:
-        valid = complete_sequence_mask(mask, pred.shape[-1])
-    # 先屏蔽不完整样本，避免其 NaN 进入 FC 计算；固定形状归约不读取 mask 到主机。
-    valid_bf = valid[:, None, None]
-    p = torch.where(valid_bf, pred, torch.zeros((), device=pred.device, dtype=pred.dtype))
-    t = torch.where(valid_bf, target, torch.zeros((), device=target.device, dtype=target.dtype))
-    values = fc_mse_per_sample(p, t, eps)
-    return values.masked_fill(~valid, 0.0).sum() / valid.sum().clamp_min(1)
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, pred.shape[-1])
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
 
 
 def frequency_l1_per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -217,15 +210,12 @@ def frequency_l1(pred: torch.Tensor, target: torch.Tensor,
         raise ValueError(
             f'frequency_l1 expects matching [B,F,H] tensors, got '
             f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    per_sample = frequency_l1_per_sample(pred, target)
     if mask is None:
-        valid = torch.ones(pred.shape[0], dtype=torch.bool, device=pred.device)
-    else:
-        valid = complete_sequence_mask(mask, pred.shape[-1])
-    valid_bf = valid[:, None, None]
-    p = torch.where(valid_bf, pred, torch.zeros((), device=pred.device, dtype=pred.dtype))
-    t = torch.where(valid_bf, target, torch.zeros((), device=target.device, dtype=target.dtype))
-    values = frequency_l1_per_sample(p, t)
-    return values.masked_fill(~valid, 0.0).sum() / valid.sum().clamp_min(1)
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, pred.shape[-1])
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
 
 
 def psd_shape_l1(pred: torch.Tensor, target: torch.Tensor,
@@ -249,6 +239,201 @@ def psd_shape_l1(pred: torch.Tensor, target: torch.Tensor,
         return (p - t).abs().mean()
 
 
+def smooth_rec_weights(horizon: int = 32, device=None,
+                       dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """平滑时域重建权重：H1≈0.990 / H8≈0.858 / H16≈0.198 / H32≈0.0004。"""
+    h = torch.arange(1, int(horizon) + 1, device=device, dtype=dtype)
+    return torch.sigmoid((12.5 - h) / 2.5)
+
+
+def smooth_delta_weights(horizon: int = 32, device=None,
+                         dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """平滑一阶差分权重：0.25 + 0.75 * sigmoid((12.5 - h) / 3.0)。"""
+    h = torch.arange(1, int(horizon) + 1, device=device, dtype=dtype)
+    return 0.25 + 0.75 * torch.sigmoid((12.5 - h) / 3.0)
+
+
+def smooth_stat_weights(horizon: int = 32, device=None,
+                        dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """平滑长程谱过渡权重：1 - smooth_rec_weights(h)。"""
+    return 1.0 - smooth_rec_weights(horizon=horizon, device=device, dtype=dtype)
+
+
+def complex_fft_l1_per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """逐样本正交 rFFT 复数实部+虚部 L1 误差 ``[B]``（保留相位信息，无零点奇异）。"""
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'complex_fft_l1_per_sample expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p = torch.fft.rfft(pred.float(), dim=-1, norm='ortho')
+        t = torch.fft.rfft(target.float(), dim=-1, norm='ortho')
+        return 0.5 * ((p.real - t.real).abs() + (p.imag - t.imag).abs()).mean(dim=(1, 2))
+
+
+def complex_fft_l1(pred: torch.Tensor, target: torch.Tensor,
+                   mask: torch.Tensor = None) -> torch.Tensor:
+    """完整观测未来轨迹的复数 rFFT 误差（同时约束幅值与相位）。"""
+    per_sample = complex_fft_l1_per_sample(pred, target)
+    if mask is None:
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, pred.shape[-1])
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
+
+
+def smooth_weighted_psd_l1(pred: torch.Tensor, target: torch.Tensor,
+                           horizon_weights: torch.Tensor,
+                           mask: torch.Tensor = None,
+                           eps: float = 1e-8) -> torch.Tensor:
+    """时距平滑加权下的相位不变归一化 PSD L1。"""
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'smooth_weighted_psd_l1 expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    if horizon_weights.ndim != 1 or horizon_weights.shape[0] != pred.shape[-1]:
+        raise ValueError(
+            f'horizon_weights 期望长度 {pred.shape[-1]}，收到 {tuple(horizon_weights.shape)}')
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        w = horizon_weights.to(device=pred.device, dtype=torch.float32).clamp_min(0.0).sqrt().view(1, 1, -1)
+        p = (pred.float() - pred.float().mean(-1, keepdim=True)) * w
+        t = (target.float() - target.float().mean(-1, keepdim=True)) * w
+        pp = torch.fft.rfft(p, dim=-1, norm='ortho').abs().square()[..., 1:]
+        tp = torch.fft.rfft(t, dim=-1, norm='ortho').abs().square()[..., 1:]
+        pp = pp / pp.sum(-1, keepdim=True).clamp_min(eps)
+        tp = tp / tp.sum(-1, keepdim=True).clamp_min(eps)
+        per_sample = (pp - tp).abs().mean(dim=(1, 2))
+    if mask is None:
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, pred.shape[-1])
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
+
+
+RSFMRI_BANDS = (
+    (0.010, 0.027),   # slow-5
+    (0.027, 0.073),   # slow-4
+    (0.073, 0.150),   # mid
+    (0.150, 0.250),   # high
+)
+
+
+def band_relative_power_l1(pred: torch.Tensor, target: torch.Tensor,
+                           mask: torch.Tensor = None,
+                           tr_seconds: float = 2.0,
+                           eps: float = 1e-8) -> torch.Tensor:
+    """H1–32 生理频带（Slow-5/Slow-4/Mid/High）相对功率 L1（与评估同口径）。"""
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'band_relative_power_l1 expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    if tr_seconds <= 0:
+        raise ValueError(f'tr_seconds 必须 > 0，收到 {tr_seconds}')
+    h = pred.shape[-1]
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        freqs = torch.fft.rfftfreq(h, d=float(tr_seconds), device=pred.device, dtype=torch.float32)
+        total_sel = (freqs >= 0.010) & (freqs <= 0.250)
+        if not total_sel.any():
+            return pred.new_zeros((), dtype=torch.float32)
+        p = pred.float() - pred.float().mean(-1, keepdim=True)
+        t = target.float() - target.float().mean(-1, keepdim=True)
+        pp = torch.fft.rfft(p, dim=-1, norm='ortho').abs().square()
+        tp = torch.fft.rfft(t, dim=-1, norm='ortho').abs().square()
+        total_p = pp[..., total_sel].sum(dim=-1).clamp_min(eps)
+        total_t = tp[..., total_sel].sum(dim=-1).clamp_min(eps)
+        errs = []
+        for low, high in RSFMRI_BANDS:
+            sel = (freqs >= low) & (freqs < high)
+            if not sel.any():
+                continue
+            rel_p = pp[..., sel].sum(dim=-1) / total_p
+            rel_t = tp[..., sel].sum(dim=-1) / total_t
+            errs.append((rel_p - rel_t).abs())
+        if not errs:
+            return pred.new_zeros((), dtype=torch.float32)
+        per_sample = torch.stack(errs, dim=0).mean(dim=(0, 2))
+    if mask is None:
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, h)
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
+
+
+def concat_static_fc_loss(pred: torch.Tensor, target: torch.Tensor,
+                          history_tail: torch.Tensor,
+                          mask: torch.Tensor = None,
+                          eps: float = 1e-6) -> torch.Tensor:
+    """历史 32 TR + 未来 32 TR 拼接后的 64 TR 静态 FC MSE + 0.5*(1 - FC PCC)。"""
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'concat_static_fc_loss expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    if history_tail is None or history_tail.ndim != 3 or history_tail.shape[:2] != pred.shape[:2] or history_tail.shape[-1] < 1:
+        raise ValueError(
+            f'history_tail 期望 [B,{pred.shape[1]},L_hist>=1]，收到 '
+            f'{None if history_tail is None else tuple(history_tail.shape)}')
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        ht = history_tail.float()
+        p_cat = torch.cat((ht, pred.float()), dim=-1)
+        t_cat = torch.cat((ht, target.float()), dim=-1)
+        per_sample = fc_mse_per_sample(p_cat, t_cat, eps) + 0.5 * (1.0 - fc_pattern_pcc(p_cat, t_cat))
+    if mask is None:
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, pred.shape[-1])
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
+
+
+def sliding_window_dfc_loss(pred: torch.Tensor, target: torch.Tensor,
+                            history_tail: torch.Tensor = None,
+                            mask: torch.Tensor = None,
+                            window: int = 8, stride: int = 4,
+                            eps: float = 1e-6) -> torch.Tensor:
+    """滑窗动态 FC 损失：同时约束各窗口上三角边拓扑与跨窗边变异性。"""
+    if pred.shape != target.shape or pred.ndim != 3:
+        raise ValueError(
+            f'sliding_window_dfc_loss expects matching [B,F,H], got '
+            f'{tuple(pred.shape)} vs {tuple(target.shape)}')
+    w = int(window)
+    s = int(stride)
+    if w < 3 or not 1 <= s <= w:
+        raise ValueError(f'dfc window/stride 非法: window={w}, stride={s}')
+    b, f, h = pred.shape
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p_seq, t_seq = pred.float(), target.float()
+        overlap = w - s
+        if history_tail is not None and overlap > 0:
+            if history_tail.ndim != 3 or history_tail.shape[:2] != (b, f) or history_tail.shape[-1] < overlap:
+                raise ValueError(
+                    f'history_tail 期望 [B,{f},>={overlap}]，收到 {tuple(history_tail.shape)}')
+            ht = history_tail[..., -overlap:].float()
+            p_seq = torch.cat((ht, p_seq), dim=-1)
+            t_seq = torch.cat((ht, t_seq), dim=-1)
+        if p_seq.shape[-1] < w:
+            raise ValueError(f'滑窗长度 {w} 大于序列长度 {p_seq.shape[-1]}')
+        pw = p_seq.unfold(-1, w, s).permute(0, 2, 1, 3)   # [B, W, F, w]
+        tw = t_seq.unfold(-1, w, s).permute(0, 2, 1, 3)
+        n_win = pw.shape[1]
+        fp = correlation_matrix(pw.reshape(b * n_win, f, w), eps)
+        ft = correlation_matrix(tw.reshape(b * n_win, f, w), eps)
+        iu = _get_triu_indices(f, pred.device)
+        ep = fp[:, iu[0], iu[1]].reshape(b, n_win, -1)
+        et = ft[:, iu[0], iu[1]].reshape(b, n_win, -1)
+        win_mse = (ep - et).square().mean(dim=(1, 2))
+        if n_win > 1:
+            vp = (ep.var(dim=1, unbiased=False) + eps).sqrt()
+            vt = (et.var(dim=1, unbiased=False) + eps).sqrt()
+            var_l1 = (vp - vt).abs().mean(dim=-1)
+            per_sample = win_mse + 0.5 * var_l1
+        else:
+            per_sample = win_mse
+    if mask is None:
+        return per_sample.mean()
+    valid = complete_sequence_mask(mask, h)
+    zero = per_sample.new_zeros(())
+    return torch.where(valid, per_sample, zero).sum() / valid.to(per_sample.dtype).sum().clamp_min(1.0)
+
+
 def fc_pattern_pcc(pred: torch.Tensor, target: torch.Tensor,
                    eps: float = 1e-8) -> torch.Tensor:
     """Per-sample Pearson correlation between upper-triangle FC edges ``[B]``."""
@@ -260,7 +445,7 @@ def fc_pattern_pcc(pred: torch.Tensor, target: torch.Tensor,
         p = correlation_matrix(pred)
         t = correlation_matrix(target)
         f = pred.shape[1]
-        iu = _upper_triangle_indices(f, p.device)
+        iu = _get_triu_indices(f, p.device)
         a, b = p[:, iu[0], iu[1]], t[:, iu[0], iu[1]]
         a = a - a.mean(dim=1, keepdim=True)
         b = b - b.mean(dim=1, keepdim=True)
@@ -353,259 +538,106 @@ def temporal_difference_huber(pred: torch.Tensor, target: torch.Tensor,
     return (hub * w3).sum() / (w3.sum().clamp_min(eps) * pred.shape[1])
 
 
-# 时距分段损失 profile（长程预测逐项优化方案 P0-A 表）：倍数相对基础 λ。
-# H1–8 波形可预测保持 L1；H9–16 过渡；H17–32 去 L1、只约束相位不变统计量。
-# corr/local_corr 本身是统计量，保持全 H32 不变。
-SEGMENT_BOUNDS = ((0, 8), (8, 16), (16, 32))
-SEGMENT_PROFILES = {
-    'rec': (1.0, 0.3, 0.0),
-    'freq': (1.0, 5.0, 10.0),
-    'fc': (1.0, 2.5, 5.0),
-    'delta': (1.0, 2.0 / 3.0, 1.0 / 3.0),
-}
-
-
-@lru_cache(maxsize=32)
-def _segment_weight_vector(profile: str, device: torch.device,
-                           dtype: torch.dtype) -> torch.Tensor:
-    """缓存分段剖面权重；device/dtype 变化时自动重建，不进入 state_dict。"""
-    return torch.cat([
-        torch.full((b - a,), mult, device=device, dtype=dtype)
-        for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES[profile])])
-
-
 class ForecastFidelityLoss(nn.Module):
-    """六项预测损失，使用可学习同方差对数方差进行自适应加权。
-
-    ``segmented=True`` 启用 P0-A 时距分段（SEGMENT_PROFILES）：长程去 L1、
-    提升谱/FC 约束，H17–32 的 freq 项并入 PSD 形状 L1。log_variances 六键
-    不变，分段倍数 fold 进各项标量；默认 False 与原版逐位一致。
-    """
+    """七项 A3 预测损失（重建、64 TR 静态 FC、滑窗 dFC、频域/频带、差分及全局/局部相关）。"""
 
     def __init__(self, lambda_rec: float, lambda_fc: float, lambda_freq: float,
                  lambda_delta: float, lambda_corr: float, lambda_local_corr: float,
-                 huber_delta: float = 1.0, horizon_weight_start: float = 1.,
-                 horizon_weight_end: float = 1.5, local_corr_window: int = 16,
-                 local_corr_stride: int = 8, segmented: bool = False):
+                 huber_delta: float = 1.0, local_corr_window: int = 16,
+                 local_corr_stride: int = 8, lambda_dfc: float = 0.08,
+                 dfc_window: int = 8, dfc_stride: int = 4,
+                 *, tr_seconds: float = 2.0, log_var_clamp: float = 4.0):
         super().__init__()
-        self.segmented = bool(segmented)
-        self.weights = dict(rec=lambda_rec, fc=lambda_fc, freq=lambda_freq,
-                            delta=lambda_delta, corr=lambda_corr,
+        self.tr_seconds = float(tr_seconds)
+        self.dfc_window = int(dfc_window)
+        self.dfc_stride = int(dfc_stride)
+        self.log_var_clamp = float(log_var_clamp)
+        self.weights = dict(rec=lambda_rec, fc=lambda_fc, dfc=float(lambda_dfc),
+                            freq=lambda_freq, delta=lambda_delta, corr=lambda_corr,
                             local_corr=lambda_local_corr)
         if any(not math.isfinite(v) or v <= 0 for v in self.weights.values()):
             raise ValueError('不确定性权重的初始值必须为正且有限')
+        if self.tr_seconds <= 0 or not math.isfinite(self.tr_seconds):
+            raise ValueError(f'tr_seconds 必须为正且有限，收到 {tr_seconds}')
+        if self.dfc_window < 3 or not 1 <= self.dfc_stride <= self.dfc_window:
+            raise ValueError(f'dfc_window/dfc_stride 非法: {dfc_window}/{dfc_stride}')
+        if not math.isfinite(self.log_var_clamp) or self.log_var_clamp <= 0:
+            raise ValueError(f'log_var_clamp 必须为正且有限，收到 {log_var_clamp}')
         self.log_variances = nn.ParameterDict({
             name: nn.Parameter(torch.tensor(-math.log(2 * weight), dtype=torch.float32))
             for name, weight in self.weights.items()})
         if not math.isfinite(huber_delta) or huber_delta <= 0:
             raise ValueError('huber_delta 必须为正且有限')
         self.huber_delta = float(huber_delta)
-        if any(not math.isfinite(v) or v <= 0 for v in (horizon_weight_start, horizon_weight_end)):
-            raise ValueError('horizon 权重必须为正且有限')
         if not 3 <= local_corr_window <= 32 or not 1 <= local_corr_stride <= local_corr_window:
             raise ValueError('local_corr_window/stride 必须形成有效的H32时间相关窗口')
-        self.horizon_weight_start, self.horizon_weight_end = horizon_weight_start, horizon_weight_end
         self.local_corr_window, self.local_corr_stride = local_corr_window, local_corr_stride
+        self.register_buffer('_rec_w', smooth_rec_weights(32), persistent=False)
+        self.register_buffer('_delta_w', smooth_delta_weights(32), persistent=False)
+        self.register_buffer('_stat_w', smooth_stat_weights(32), persistent=False)
 
     def get_loss_weights(self) -> dict:
-        return {name: float((0.5 * torch.exp(-value.detach())).cpu())
-                for name, value in self.log_variances.items()}
-
-    def _segmented_freq(self, pred: torch.Tensor, target: torch.Tensor,
-                        mask: torch.Tensor) -> torch.Tensor:
-        """分段谱约束：H1–16 rFFT 幅值 L1，H17–32 幅值 L1 + PSD 形状 L1。
-
-        PSD 形状 L1 是相位不变统计量（口径同 forecast_metrics.psd_shape_pcc），
-        替代长程逐点波形约束；倍数 10 来自 SEGMENT_PROFILES['freq'] 长程档。
-        """
-        terms = []
-        for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['freq']):
-            term = frequency_l1(pred[..., a:b], target[..., a:b], mask[:, a:b])
-            if a == SEGMENT_BOUNDS[-1][0]:
-                term = term + psd_shape_l1(pred[..., a:b], target[..., a:b])
-            terms.append(mult * term)
-        return torch.stack(terms).sum()
+        return {
+            name: float((0.5 * torch.exp(-value.detach().clamp(-self.log_var_clamp, self.log_var_clamp))).cpu())
+            for name, value in self.log_variances.items()
+        }
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor,
-                mask: torch.Tensor, context_last: torch.Tensor) -> tuple:
+                mask: torch.Tensor, context_last: torch.Tensor,
+                history_tail: torch.Tensor = None) -> tuple:
         if pred.ndim != 3 or pred.shape != target.shape:
             raise ValueError('预测和目标必须同为 [B,F,H]')
         if mask.shape != (pred.shape[0], pred.shape[-1]):
             raise ValueError('future mask 必须为 [B,H]')
-        if self.segmented:
-            if pred.shape[-1] != 32:
-                raise ValueError('分段损失需要 H32')
-            seg_w = _segment_weight_vector('rec', pred.device, pred.dtype)
-            raw = dict(
-                rec=masked_l1(pred, target, mask, horizon_weights=seg_w),
-                fc=torch.stack([
-                    mult * fc_mse(pred[..., a:b], target[..., a:b], mask[:, a:b])
-                    for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['fc'])]).sum(),
-                freq=self._segmented_freq(pred, target, mask))
-        else:
-            weights = None
-            if (self.horizon_weight_start, self.horizon_weight_end) != (1., 1.):
-                weights = torch.linspace(self.horizon_weight_start, self.horizon_weight_end,
-                                         pred.shape[-1], device=pred.device, dtype=pred.dtype)
-            raw = dict(rec=masked_l1(pred, target, mask, horizon_weights=weights),
-                       fc=fc_mse(pred, target, mask),
-                       freq=frequency_l1(pred, target, mask))
-        valid = (mask > 0).any()
-        complete = complete_sequence_mask(mask, pred.shape[-1]).any()
-        total = pred.sum() * 0.0
-        if self.segmented:
-            hub, w3 = _temporal_difference_elements(
-                pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
-            f = pred.shape[1]
-            raw['delta'] = torch.stack([
-                mult * (hub[..., a:b] * w3[..., a:b]).sum()
-                / (w3[..., a:b].sum().clamp_min(1e-8) * f)
-                for (a, b), mult in zip(SEGMENT_BOUNDS, SEGMENT_PROFILES['delta'])]).sum()
-        else:
-            raw['delta'] = temporal_difference_huber(
-                pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
-        raw['corr'], corr_valid = _temporal_pcc_loss_with_valid(pred, target, mask)
         if pred.shape[-1] != 32:
-            raise ValueError('局部时间 PCC 需要 H32')
-        local_losses, local_valids = [], []
-        for s in range(0, 33-self.local_corr_window, self.local_corr_stride):
-            loss, window_valid = _temporal_pcc_loss_with_valid(
-                pred[..., s:s+self.local_corr_window],
-                target[..., s:s+self.local_corr_window],
-                mask[:, s:s+self.local_corr_window])
-            local_losses.append(loss)
-            local_valids.append(window_valid)
-        raw['local_corr'] = torch.stack(local_losses).mean()
-        active = {'rec': valid, 'fc': complete, 'freq': complete,
-                  'delta': valid, 'corr': corr_valid.any(),
-                  'local_corr': torch.stack(local_valids).any()}
-        for name, value in raw.items():
-            s = self.log_variances[name]
-            # 设备端门控复刻 Python if：未激活项及其对数方差梯度都为零。
-            gated_value = torch.where(active[name], value, torch.zeros_like(value))
-            gate = active[name].to(s.dtype)
-            total = total + .5 * (torch.exp(-s) * gated_value + s * gate)
-        stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
-        stats['loss_total'] = total.detach()
-        return total, stats
-
-
-class QuantileLoss(nn.Module):
-    """概率预测变体的分位数（pinball）损失，替代 ForecastFidelityLoss。
-
-    ``pred [B,F,H,Q]``、``target [B,F,H]``、``mask [B,H]``。无学习权重
-    （``state_dict()`` 为空），中位数 0.5 须在 quantiles 中。按 mask 有效元素
-    归一（口径同 masked_l1），再在 Q 上平均。``context_last`` 仅为接口兼容。
-
-    ``segmented_fidelity=True`` 启用治本口径（默认 False 逐位等价）：长程
-    H17–32 去掉拉平中位数的 q50 pinball，改在中位数上加 P0-A 长程剖面的
-    谱/FC/差分/相关保真项（固定系数，无参数，保旧训练状态续训兼容）；
-    H1–16 三分位 pinball 保持，端点 q10/q90 全 H32 保持以维持区间校准。
-    """
-
-    def __init__(self, quantiles=(0.1, 0.5, 0.9), segmented_fidelity: bool = False,
-                 lambda_freq: float = 0.02, lambda_fc: float = 0.02,
-                 lambda_delta: float = 0.3, lambda_corr: float = 0.2,
-                 lambda_local_corr: float = 0.03, huber_delta: float = 1.0,
-                 local_corr_window: int = 16, local_corr_stride: int = 8):
-        super().__init__()
-        qs = tuple(float(q) for q in quantiles)
-        if not all(0.0 < q < 1.0 for q in qs):
-            raise ValueError('quantiles 必须位于 (0,1)')
-        if 0.5 not in qs:
-            raise ValueError('quantiles 必须包含中位数 0.5')
-        self.quantiles = qs
-        self.register_buffer('levels', torch.tensor(qs), persistent=False)
-        self.segmented_fidelity = bool(segmented_fidelity)
-        self.fidelity_weights = dict(freq=lambda_freq, fc=lambda_fc, delta=lambda_delta,
-                                     corr=lambda_corr, local_corr=lambda_local_corr)
-        if any(not math.isfinite(v) or v < 0 for v in self.fidelity_weights.values()):
-            raise ValueError('分段保真系数必须非负且有限（0 供消融）')
-        if not math.isfinite(huber_delta) or huber_delta <= 0:
-            raise ValueError('huber_delta 必须为正且有限')
-        if not 3 <= local_corr_window <= 32 or not 1 <= local_corr_stride <= local_corr_window:
-            raise ValueError('local_corr_window/stride 必须形成有效的H32时间相关窗口')
-        self.huber_delta = float(huber_delta)
-        self.local_corr_window = int(local_corr_window)
-        self.local_corr_stride = int(local_corr_stride)
-
-    def get_loss_weights(self) -> dict:
-        return {}
-
-    def _segmented_fidelity(self, pred, target, mask, context_last, pinball, w,
-                            per_q, stats) -> torch.Tensor:
-        """长程去 q50 pinball + 中位数谱/FC 保真；边界门控复刻 ForecastFidelityLoss。"""
-        i50 = self.quantiles.index(0.5)
-        outer = [i for i in range(len(self.quantiles)) if i != i50]
+            raise ValueError('A3 损失需要 H32')
+        if history_tail is None or history_tail.shape != (pred.shape[0], pred.shape[1], 32):
+            raise ValueError(
+                f'A3 损失需要 history_tail [B,{pred.shape[1]},32]，收到 '
+                f'{None if history_tail is None else tuple(history_tail.shape)}')
+        valid_any = (mask > 0).any()
+        complete_any = complete_sequence_mask(mask, pred.shape[-1]).any()
+        total = pred.sum() * 0.0
+        zero = total.detach()
+        hub, w3 = _temporal_difference_elements(
+            pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
         f = pred.shape[1]
 
-        def seg_pb(idx, a, b):
-            ww = w[..., a:b, 0]
-            return (pinball[..., a:b, idx] * ww).sum() / (ww.sum().clamp_min(1e-8) * f)
-
-        used = per_q[outer].mean() + 0.5 * seg_pb(i50, 0, 16)
-        m = pred[..., i50]
-        a, b = SEGMENT_BOUNDS[-1]
+        rec_w = self._rec_w if self._rec_w.dtype == pred.dtype else self._rec_w.to(pred.dtype)
+        w_delta = w3 * self._delta_w.view(1, 1, 32)
+        psd_long = psd_shape_l1(pred[..., 16:], target[..., 16:]) if complete_any else zero.float()
         raw = dict(
-            freq=frequency_l1(m[..., a:b], target[..., a:b], mask[:, a:b])
-            + psd_shape_l1(m[..., a:b], target[..., a:b]),
-            fc=fc_mse(m[..., a:b], target[..., a:b], mask[:, a:b]))
-        hub, w3 = _temporal_difference_elements(m, target, mask, context_last, self.huber_delta)
-        raw['delta'] = (hub[..., a:b] * w3[..., a:b]).sum() / (
-            w3[..., a:b].sum().clamp_min(1e-8) * f)
-        raw['corr'], corr_valid = _temporal_pcc_loss_with_valid(m, target, mask)
-        win, stride = self.local_corr_window, self.local_corr_stride
-        local_losses, local_valids = [], []
-        for s in range(0, 33-win, stride):
-            loss, window_valid = _temporal_pcc_loss_with_valid(
-                m[..., s:s+win], target[..., s:s+win], mask[:, s:s+win])
-            local_losses.append(loss)
-            local_valids.append(window_valid)
-        raw['local_corr'] = torch.stack(local_losses).mean()
+            rec=masked_l1(pred, target, mask, horizon_weights=rec_w),
+            fc=concat_static_fc_loss(pred, target, history_tail, mask),
+            dfc=sliding_window_dfc_loss(
+                pred, target, history_tail=history_tail, mask=mask,
+                window=self.dfc_window, stride=self.dfc_stride),
+            freq=(
+                complex_fft_l1(pred[..., :16], target[..., :16], mask[:, :16])
+                + 2.0 * smooth_weighted_psd_l1(pred, target, self._stat_w, mask)
+                + 2.0 * psd_long
+                + 2.0 * band_relative_power_l1(pred, target, mask, tr_seconds=self.tr_seconds)
+            ),
+            delta=(hub * w_delta).sum() / (w_delta.sum().clamp_min(1e-8) * f),
+        )
+        if not complete_any:
+            raw['freq'] = zero.float()
 
-        valid = (mask > 0).any()
-        complete = complete_sequence_mask(mask, 32).any()
-        active = {'freq': complete, 'fc': complete, 'delta': valid,
-                  'corr': corr_valid.any(),
-                  'local_corr': torch.stack(local_valids).any()}
-        mult = {'freq': SEGMENT_PROFILES['freq'][-1], 'fc': SEGMENT_PROFILES['fc'][-1],
-                'delta': SEGMENT_PROFILES['delta'][-1], 'corr': 1.0, 'local_corr': 1.0}
-        fid = pred.sum() * 0.0
+        raw['corr'], corr_any = _temporal_pcc_loss_with_valid(pred, target, mask)
+        local_pairs = [
+            _temporal_pcc_loss_with_valid(pred[..., s:s + self.local_corr_window],
+                                          target[..., s:s + self.local_corr_window],
+                                          mask[:, s:s + self.local_corr_window])
+            for s in range(0, 33 - self.local_corr_window, self.local_corr_stride)]
+        raw['local_corr'] = torch.stack([pair[0] for pair in local_pairs]).mean()
+        local_corr_any = torch.stack([pair[1] for pair in local_pairs]).any()
+        active = {'rec': valid_any, 'fc': complete_any, 'dfc': complete_any,
+                  'freq': complete_any, 'delta': valid_any,
+                  'corr': corr_any, 'local_corr': local_corr_any}
         for name, value in raw.items():
-            gated_value = torch.where(active[name], value, torch.zeros_like(value))
-            fid = fid + self.fidelity_weights[name] * mult[name] * gated_value
-        stats['loss_pinball_used'] = used.detach()
-        stats.update({f'loss_fid_{k}': v.detach() for k, v in raw.items()})
-        stats['loss_fid'] = fid.detach()
-        return used + fid
-
-    def forward(self, pred, target, mask, context_last) -> tuple:
-        qn = len(self.quantiles)
-        if pred.ndim != 4 or pred.shape[-1] != qn:
-            raise ValueError(f'QuantileLoss 期望 pred [B,F,H,{qn}]，收到 {tuple(pred.shape)}')
-        if tuple(target.shape) != tuple(pred.shape[:3]):
-            raise ValueError('target 须与 pred 的 [B,F,H] 一致')
-        pred = pred.float()
-        target = target.float()
-        e = target.unsqueeze(-1) - pred                       # [B,F,H,Q]
-        levels = self.levels.to(pred.device).view(1, 1, 1, qn)
-        pinball = torch.maximum(levels * e, (levels - 1.0) * e)
-        w = (pred.new_ones(pred.shape[0], 1, pred.shape[2], 1) if mask is None
-             else mask.to(pred.dtype)[:, None, :, None])
-        denom = w.sum().clamp_min(1e-8) * pred.shape[1]
-        per_q = (pinball * w).sum(dim=(0, 1, 2)) / denom      # [Q]
-        total = per_q.mean()
-        stats = {f'loss_pinball_q{int(round(q * 100))}': per_q[i].detach()
-                 for i, q in enumerate(self.quantiles)}
-        stats['loss_pinball'] = total.detach()
-        if self.segmented_fidelity:
-            if pred.shape[2] != 32:
-                raise ValueError('分段保真需要 H32')
-            if mask is None:
-                mask = pred.new_ones(pred.shape[0], pred.shape[2])
-            if context_last is not None:
-                context_last = context_last.float()
-            total = self._segmented_fidelity(pred, target, mask, context_last,
-                                             pinball, w, per_q, stats)
+            s = self.log_variances[name].clamp(-self.log_var_clamp, self.log_var_clamp)
+            term = .5 * (torch.exp(-s) * value + s)
+            total = total + torch.where(active[name], term, zero.to(term.dtype))
+        stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
         stats['loss_total'] = total.detach()
         return total, stats

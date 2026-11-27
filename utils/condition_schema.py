@@ -280,15 +280,14 @@ class MedicationConflict(RuntimeError):
 
 def load_merged_conditions(path, specs: Sequence[FieldSpec],
                            id_column: str = 'ID',
-                           df: Optional[pd.DataFrame] = None
-                           ) -> Tuple[np.ndarray, np.ndarray, List[str], LoadAudit]:
+                           df: Optional[pd.DataFrame] = None) -> Tuple[np.ndarray, np.ndarray, List[str], LoadAudit]:
     """读取 merged 表 → ``(values, mask, subject_ids, audit)``。
 
     Args:
         path: merged xlsx 路径（唯一允许的条件数据来源）。
         specs: 字段规格（决定列映射与替换规则）。
         id_column: 被试匹配列（只用于匹配，不进条件向量）。
-        df: 已读取的 merged 表；传入时复用该对象，不再调用 ``pd.read_excel``。
+        df: 可选已读取的 DataFrame，避免调用方重复解析同一 xlsx 文件。
 
     Returns:
         values: ``[N, K]`` float32。有效数值为**替换后**的类别码或原始连续值；

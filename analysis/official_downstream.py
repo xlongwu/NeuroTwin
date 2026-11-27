@@ -28,7 +28,7 @@ DEFAULT_OUT = ROOT / 'results/下游分析/正式模型_20261116'
 
 
 def point(pred: torch.Tensor) -> torch.Tensor:
-    return pred[..., 1] if pred.ndim == 4 else pred
+    return pred
 
 
 def partial_correlation(x: np.ndarray, y: np.ndarray, nuisance: np.ndarray) -> dict:
@@ -223,8 +223,8 @@ def main() -> None:
 def write_report(path: Path, payload: dict, roi_rows: list[dict]) -> None:
     primary = [row for row in payload['临床关联'] if row['口径'] == '屏蔽评分条件']
     significant = [row for row in primary if row['q_BH'] is not None and row['q_BH'] < .05]
-    lines = ['# 正式模型下游复核（2026-11-16）', '',
-             '当前 P0 与概率分段保真权重均重新计算了条件消融、个体输入敏感度及临床评分与预测误差的关联。'
+    lines = ['# 正式模型下游复核', '',
+             '对当前无数据增强两阶段基准权重重新计算条件消融、个体输入敏感度及临床评分与预测误差的关联。'
              '每名可评价测试被试取官方固定视图的首个完整 H32 锚点，模型间被试、锚点、真值逐项对齐。', '',
              f'临床主口径同时屏蔽 HAMD/HAMA 输入后计算预测误差，Age、Sex及站点调整后，'
              f'{len(primary)} 项偏相关检验中 {len(significant)} 项达到 BH q<0.05。'

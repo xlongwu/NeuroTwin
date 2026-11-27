@@ -6,10 +6,11 @@ python -m analysis.interpretability_report
 import argparse
 import json
 import os
+import tempfile
 from pathlib import Path
 import warnings
 
-os.environ.setdefault('MPLCONFIGDIR', '/tmp/neurotwin-interpretability-mpl')
+os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-interpretability-mpl'))
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -58,7 +59,7 @@ def features(data, atlas):
 def prepare(out):
     datasets, reliability, descriptive, fingers, exclusion = {}, [], [], [], []
     atlas = None
-    for model in ('P0', '概率分段保真'):
+    for model in ('P0',):
         for cohort in ('HC', 'MDD'):
             folder = out / '中间产物/阶段一' / f'{model}_{cohort}'
             if not (folder / '标记完成.json').exists():
@@ -197,7 +198,7 @@ def pathology_tests(out, datasets):
             bysite.append({'站点': site, '标记': label[0], '脑区或网络': label[1],
                            'HC人数': int(np.isfinite(a).sum()), 'MDD人数': int(np.isfinite(b).sum()),
                            'MDD减HC': np.nanmean(b)-np.nanmean(a) if np.isfinite(a).any() and np.isfinite(b).any() else np.nan})
-    for model in ('P0', '概率分段保真'):
+    for model in ('P0',):
         data = datasets[(model, 'MDD')]
         # HAMD/HAMA只能关联屏蔽评分后的模型输出；真实历史与评分无输入回流。
         selected = [j for j, (name, _) in enumerate(data['labels'])
@@ -219,8 +220,6 @@ def pathology_tests(out, datasets):
             prefix = '屏蔽评分_' if cohort == 'MDD' else ''
             keys = [('历史_lag1', '全脑'), ('历史_ACW0', '全脑'), ('历史_ACW50', '全脑'),
                     (prefix + '有效时距', '全脑')]
-            if model == '概率分段保真':
-                keys += [(prefix + '区间宽度增长率', '全脑'), (prefix + '长程区间宽度', '全脑')]
             for a in range(len(keys)):
                 ia = data['labels'].index(keys[a])
                 others = keys[a+1:]
@@ -246,7 +245,7 @@ def pathology_tests(out, datasets):
 
 def attribution_summary(out, atlas):
     status, faith, roi_summary, network_rows, time_rows = [], [], [], [], []
-    for model in ('P0', '概率分段保真'):
+    for model in ('P0',):
         for cohort in ('HC', 'MDD'):
             folder = out / '中间产物/阶段一' / f'{model}_{cohort}'
             done = (folder / '归因完成.json').exists()
@@ -331,9 +330,9 @@ def figures(out):
     rel = pd.read_csv(out / '表格/个体标记信度.csv')
     display = rel[rel['脑区或网络'].isin(['全脑', 'SMN', 'DMN', 'DAN', 'VN', 'LN', 'SN', 'FN'])]
     keys = ['历史_lag1', '历史_ACW0', '历史_ACW50', '预测延拓_lag1', '预测延拓_ACW50',
-            '短程MAE', '有效时距', '长程区间宽度', '区间宽度增长率']
-    fig, axes = plt.subplots(2, 2, figsize=(12, 7), layout='constrained')
-    for ax, (model, cohort) in zip(axes.flat, [('P0','HC'), ('P0','MDD'), ('概率分段保真','HC'), ('概率分段保真','MDD')]):
+            '短程MAE', '有效时距']
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout='constrained')
+    for ax, (model, cohort) in zip(axes.flat, [('P0','HC'), ('P0','MDD')]):
         sub = display[(display['模型']==model)&(display['队列']==cohort)&display['标记'].isin(keys)]
         matrix = sub.pivot(index='标记', columns='脑区或网络', values='ICC').reindex(keys)
         matrix = matrix.dropna(how='all')
@@ -352,12 +351,12 @@ def figures(out):
     fingers = pd.read_csv(out / '表格/个体指纹识别.csv')
     fingers = fingers[fingers['检索口径']=='首锚点对其余七锚点_双向均值']
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.7), sharey=True, layout='constrained')
-    colors = {'P0':'#3988c1', '概率分段保真':'#d08f85'}
+    colors = {'P0':'#3988c1'}
     labels = ['真实历史FC', '预测FC', 'A_eff', 'history_tokens']
     for ax, cohort in zip(axes, ['HC', 'MDD']):
-        for shift, model in [(-.18, 'P0'), (.18, '概率分段保真')]:
+        for shift, model in [(0.0, 'P0')]:
             sub = fingers[(fingers['队列']==cohort)&(fingers['模型']==model)].set_index('表征').reindex(labels)
-            ax.bar(np.arange(4)+shift, sub['识别率']*100, .32, color=colors[model], label=model)
+            ax.bar(np.arange(4)+shift, sub['识别率']*100, .45, color=colors[model], label=model)
             for i, value in enumerate(sub['识别率']*100):
                 ax.text(i+shift, value+1, f'{value:.1f}', ha='center', fontsize=8)
         ax.set(title=cohort, xticks=range(4), xticklabels=labels, ylim=(0,110), ylabel='识别率（%）')
@@ -467,7 +466,7 @@ ACF先去均值、有偏估计；最大lag为窗长一半。ACW0/ACW50采用首�
 
 {markdown(pd.DataFrame(status))}
 
-完整I1按训练被试等权估计校准空间ROI均值，转换到每锚点固定RevIN坐标；32个梯形积分区间，并保留completeness残差。ROI×8个8TR时间块逐项遮挡。P0报告MAE与PSD/FC保真变化；概率臂报告分位值、pinball、覆盖率和宽度变化。仅三分位数不足以唯一确定密度，因此不捏造KL，也不把本实现称为原始FIT分布估计器。注意力只重算SCGuidedROIAttention并检验与遮挡一致性及末层置换后的输出改变量，未经faithfulness验收只作描述。
+完整I1按训练被试等权估计校准空间ROI均值，转换到每锚点固定RevIN坐标；32个梯形积分区间，并保留completeness残差。ROI×8个8TR时间块逐项遮挡，报告MAE与PSD/FC保真变化。注意力只重算SCGuidedROIAttention并检验与遮挡一致性及末层置换后的输出改变量，未经faithfulness验收只作描述。
 
 Sanity对照对模型拷贝累计随机化CPM头及逆序4个主干层，不写回正式权重；正式IG与随机化IG同锚点比较。预登记的归因排名门槛为0.6。I1未全量完成前，不以部分批次显著性或首个样本作最终解释。
 
@@ -476,9 +475,8 @@ Sanity对照对模型拷贝累计随机化CPM头及逆序4个主干层，不写�
 使用plot技能的样例：oa-tech-pone-0255450-f01的双矩阵结构与低饱和蓝；oa-bio-plos-pcbi-1008657-f06的配对/打乱思路用于指纹比较；oa-bio-plos-pbio-3002856-f06的中心点与区间表达。森林图绘制频率学bootstrap CI，并未将其冒充样例的后验分布。最终只保留PDF，图片、表格分开，文件名中文。预览PNG仅写临时目录，不入成果目录或图库。
 
 ```bash
-python -m analysis.interpretability --device cuda:1 --batch_size 32 --part markers
-python -m analysis.interpretability --device cuda:0 --batch_size 8 --part attribution --models P0
-python -m analysis.interpretability --device cuda:1 --batch_size 8 --part attribution --models 概率分段保真
+python -m analysis.interpretability --device cuda:0 --batch_size 32 --part markers
+python -m analysis.interpretability --device cuda:0 --batch_size 8 --part attribution --models 去增强
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m analysis.interpretability_report
 ```
 

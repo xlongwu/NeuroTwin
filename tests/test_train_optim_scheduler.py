@@ -132,3 +132,106 @@ def test_extended_budget_restores_optimizer_and_schedule_position():
     _step(restored_opt, restored)
     factor = .5 + .5 * .5 * (1 + math.cos(math.pi * (7 - 5) / (150 - 5)))
     assert _lrs(restored_opt) == pytest.approx([2e-5 * factor, 1e-4 * factor])
+
+
+def test_step_level_scheduler_warmup_and_cosine_decay():
+    opt = _optimizer()
+    sched = build_scheduler(
+        opt, _args(train_epochs=10, warmup_epochs=2, lr_init=5e-6, lr_peak=1e-4, lr_final=5e-6),
+        steps_per_epoch=4,
+    )
+    assert _lrs(opt) == pytest.approx([1e-6, 5e-6])
+    for _ in range(8):
+        _step(opt, sched)
+    assert _lrs(opt) == pytest.approx([2e-5, 1e-4])
+    prev = _lrs(opt)
+    for _ in range(32):
+        _step(opt, sched)
+        cur = _lrs(opt)
+        assert cur[0] <= prev[0] + 1e-15 and cur[1] <= prev[1] + 1e-15
+        prev = cur
+    assert _lrs(opt) == pytest.approx([1e-6, 5e-6])
+
+
+def test_unfreeze_local_warmup_and_state_dict_resume():
+    opt = _optimizer()
+    sched = build_scheduler(
+        opt, _args(train_epochs=10, warmup_epochs=2, lr_init=5e-6, lr_peak=1e-4, lr_final=5e-6),
+        steps_per_epoch=2, unfreeze_warmup_steps=4,
+    )
+    for _ in range(4):
+        _step(opt, sched)
+    backbone = torch.nn.Parameter(torch.zeros(1))
+    opt.add_param_group({'params': [backbone], 'lr': 2e-5, 'name': 'backbone_late'})
+    sched.sync_param_groups()
+    # 解冻瞬间处于局部 warmup 第 1/4 档，不直接满峰值冲击预训练权重。
+    assert opt.param_groups[-1]['lr'] == pytest.approx(2e-5 * 0.25)
+    _step(opt, sched)
+    mid_lr = opt.param_groups[-1]['lr']
+
+    saved_sched = deepcopy(sched.state_dict())
+    opt2 = _optimizer()
+    opt2.add_param_group({'params': [torch.nn.Parameter(torch.zeros(1))], 'lr': 2e-5, 'name': 'backbone_late'})
+    sched2 = build_scheduler(
+        opt2, _args(train_epochs=10, warmup_epochs=2, lr_init=5e-6, lr_peak=1e-4, lr_final=5e-6),
+        steps_per_epoch=2, unfreeze_warmup_steps=4,
+    )
+    sched2.load_state_dict(saved_sched)
+    assert opt2.param_groups[-1]['lr'] == pytest.approx(mid_lr)
+    for _ in range(3):
+        _step(opt, sched)
+        _step(opt2, sched2)
+    assert opt2.param_groups[-1]['lr'] == pytest.approx(opt.param_groups[-1]['lr'])
+
+
+def test_model_ema_warmup_tracks_fast_initially_and_caps_at_decay():
+    from train.optim import ModelEMA
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.zeros_(model.weight)
+    ema = ModelEMA(model, decay=0.99)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+    ema.update(model)
+    # step 1: decay = 2/11 -> ema weight = 1 - 2/11 = 9/11，不再被 0.99 拖死在 0.01。
+    assert ema.num_updates == 1
+    assert ema.ema.weight.mean().item() == pytest.approx(9.0 / 11.0)
+
+
+def test_build_optimizer_exempts_1d_and_norm_from_weight_decay():
+    from train.optim import build_optimizer
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    args = SimpleNamespace(lr_peak=1e-4, backbone_lr_scale=0.2, cpm_lr_scale=0.3, weight_decay=0.01)
+    opt = build_optimizer(model, None, args)
+    by_name = {g['name']: g for g in opt.param_groups}
+    assert by_name['encoder']['weight_decay'] == pytest.approx(0.01)
+    assert by_name['encoder_no_decay']['weight_decay'] == pytest.approx(0.0)
+    decay_ids = {id(p) for p in by_name['encoder']['params']}
+    no_decay_ids = {id(p) for p in by_name['encoder_no_decay']['params']}
+    assert id(model[0].weight) in decay_ids
+    assert id(model[0].bias) in no_decay_ids
+    assert id(model[1].weight) in no_decay_ids and id(model[1].bias) in no_decay_ids
+
+
+def test_parse_args_mode_specific_optimized_defaults_and_override():
+    from main import parse_args
+
+    pre = parse_args(['--mode', 'pretrain'])
+    assert pre.name == 'HC' and pre.batch_size == 64
+    assert pre.train_epochs == 60 and pre.warmup_epochs == 2 and pre.patience == 8
+    assert pre.lr_init == pytest.approx(1e-5) and pre.lr_peak == pytest.approx(4e-4)
+    assert pre.lr_final == pytest.approx(1e-5) and pre.ema_decay == pytest.approx(0.99)
+    assert pre.freeze_backbone_epochs == 0 and pre.unfreeze_last_layers == 4
+    assert pre.backbone_lr_scale == pytest.approx(1.0) and pre.cpm_lr_scale == pytest.approx(1.0)
+
+    ft = parse_args(['--mode', 'finetune'])
+    assert ft.name == 'MDD' and ft.batch_size == 64 and ft.train_epochs == 40 and ft.patience == 8
+    assert ft.freeze_backbone_epochs == 3 and ft.warmup_epochs == 1
+    assert ft.lr_init == pytest.approx(1e-5) and ft.lr_peak == pytest.approx(1.6e-4)
+    assert ft.lr_final == pytest.approx(6e-6) and ft.unfreeze_warmup_epochs == 1
+    assert ft.unfreeze_last_layers == 2
+    assert ft.backbone_lr_scale == pytest.approx(0.15) and ft.cpm_lr_scale == pytest.approx(0.2)
+
+    overridden = parse_args(['--mode', 'pretrain', '--lr_peak', '5e-4', '--train_epochs', '80'])
+    assert overridden.lr_peak == pytest.approx(5e-4) and overridden.train_epochs == 80

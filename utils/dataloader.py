@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from numpy.lib import format as npy_format
 import pandas as pd
 import scipy.io as sio
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from utils.augmentation import BrainSignalAugmentation
 from utils.condition_schema import FieldSpec
 
 
@@ -47,10 +47,6 @@ def load_clinical_scores(data_root, clinical_file: str, fields: List[str],
         df[value_cols] = df[value_cols].fillna(0.0)
     values = df[value_cols].to_numpy(dtype=np.float32)
     out = {k: v for k, v in zip(df['ID'].tolist(), list(values))}
-    print(
-        f"成功加载临床评分表，共包含 {len(out)} 个被试的 "
-        f"{'/'.join(value_cols)} 数据（缺失策略: {missing}）。"
-    )
     return out
 
 
@@ -137,8 +133,7 @@ def load_condition_table(data_root, file_name: str, group: str,
             f'禁止改用单独的 V1/V2 源表（{file_name} 之外的文件不作为条件来源）。')
     specs = schema_for(group)
     df = pd.read_excel(path)
-    values, mask, ids, audit = load_merged_conditions(
-        path, specs, id_column=id_column, df=df)
+    values, mask, ids, audit = load_merged_conditions(path, specs, id_column=id_column, df=df)
     aux: Dict[str, np.ndarray] = {}
     wanted = [c for c in AUX_AUDIT_COLUMNS
               if str(c).strip().casefold() in
@@ -343,9 +338,18 @@ class NeuroTwinNextPointDataset(Dataset):
         self.cond_z: Optional[np.ndarray] = None           # 拟合后填充
         self.cond_code: Optional[np.ndarray] = None
         self.condition_stats = None
-        self._condition_tensors: Optional[Dict[str, torch.Tensor]] = None
-        self._target_indices_t = torch.tensor(self.offsets, dtype=torch.int64)
-        self._target_mask_t = torch.ones(len(self.offsets), dtype=torch.float32)
+        self._cond_z_t: Optional[torch.Tensor] = None
+        self._cond_code_t: Optional[torch.Tensor] = None
+        self._cond_mask_t: Optional[torch.Tensor] = None
+        self._cond_raw_t: Optional[torch.Tensor] = None
+        self._offsets_is_single_one = (self.offsets == (1,))
+        self._offsets_arr = np.asarray(self.offsets, dtype=np.int64)
+        self._target_mask_ones = torch.ones(len(self.offsets), dtype=torch.float32)
+        self._future_ones_cache: Dict[int, torch.Tensor] = {}
+        self._eye_sc = (np.eye(self.num_rois, dtype=np.float32)
+                        if self.bold_source == 'raw' and self.graph_source != 'legacy_mask'
+                        else None)
+        self._eye_sc_t = torch.from_numpy(self._eye_sc) if self._eye_sc is not None else None
 
         group_folder = 'HC' if mode == 'pretrain' else 'MDD'
         self.window_dir = self.data_root / 'ROISignals_window' / group_folder
@@ -367,7 +371,7 @@ class NeuroTwinNextPointDataset(Dataset):
         self.subject_to_score: Dict[str, float] = {}
         #: 影像队列里在临床表中**无整行记录**的被试（保留，不删人）
         self.no_clinical_subjects: List[str] = []
-        self._cache: Dict[str, Dict[str, object]] = {}
+        self._cache: Dict[str, Dict[str, np.ndarray]] = {}
         self._mat_cache: Dict[str, np.ndarray] = {}
         self._source_logged = False
         self._build_index()
@@ -388,6 +392,15 @@ class NeuroTwinNextPointDataset(Dataset):
             self.clinical_targets = np.nan_to_num(values[:, index], nan=0.0)
             self.clinical_target_mask = mask[:, index].astype(np.float32)
 
+    def _refresh_condition_tensors(self) -> None:
+        if self.cond_z is None:
+            self._cond_z_t = self._cond_code_t = self._cond_mask_t = self._cond_raw_t = None
+            return
+        self._cond_z_t = torch.from_numpy(np.ascontiguousarray(self.cond_z, dtype=np.float32))
+        self._cond_code_t = torch.from_numpy(np.ascontiguousarray(self.cond_code, dtype=np.int64))
+        self._cond_mask_t = torch.from_numpy(np.ascontiguousarray(self.cond_mask, dtype=np.float32))
+        self._cond_raw_t = torch.from_numpy(np.ascontiguousarray(self.cond_values, dtype=np.float32))
+
     def attach_condition_stats(self, stats) -> None:
         """附加 train-only 统计量并**一次性**编码整个队列（z / 类别索引）。
 
@@ -407,16 +420,8 @@ class NeuroTwinNextPointDataset(Dataset):
         z, code = stats.encode(self.cond_values, self.cond_mask)
         self.condition_stats = stats
         self.cond_z, self.cond_code = z, code
-        print(f'[condition] train-only 统计量已附加 | 连续字段 '
-              + ', '.join(f'{s.name}: mu={stats.get(s.name).mu:.3f} '
-                          f'scale={stats.get(s.name).scale:.3f} '
-                          f'({stats.get(s.name).scale_source}, n={stats.get(s.name).n_valid})'
-                          for s in table.specs if s.is_continuous))
-        for s in table.specs:
-            if not s.is_continuous:
-                print(f'[condition] {s.name} 类别词表={list(stats.get(s.name).codes)} '
-                      f'+ Unknown（n_valid={stats.get(s.name).n_valid}）')
         self._apply_condition_control()
+        self._refresh_condition_tensors()
 
     def _apply_condition_control(self) -> None:
         r"""新增组（MDD 五字段）的信息 / 容量对照变换（方案 §12）。
@@ -432,7 +437,6 @@ class NeuroTwinNextPointDataset(Dataset):
         """
         from utils.condition_schema import MDD_NEW_GROUP, group_indices
         if self.condition_control == 'none':
-            self._refresh_condition_tensors()
             return
         table = self.condition_table
         new_idx = group_indices(table.specs, MDD_NEW_GROUP)
@@ -464,36 +468,6 @@ class NeuroTwinNextPointDataset(Dataset):
                      else '保持真实（检验缺失模式的独立贡献）')
         print(f'[condition control] {self.condition_control}：新增组 {MDD_NEW_GROUP} '
               f'的值已固定为训练常量；mask {mask_note}；共享三字段保持逐人真实值')
-        self._refresh_condition_tensors()
-
-    def _refresh_condition_tensors(self) -> None:
-        """统计量或对照变换更新后，一次性重建条件张量并同步已有被试缓存。"""
-        keys = ('cond_z_t', 'cond_code_t', 'cond_mask_t', 'cond_raw_t')
-        if not self.condition_enabled or self.cond_z is None:
-            self._condition_tensors = None
-            for entry in self._cache.values():
-                for key in keys:
-                    entry.pop(key, None)
-            return
-        self._condition_tensors = {
-            'cond_z_t': torch.from_numpy(
-                np.ascontiguousarray(self.cond_z, dtype=np.float32)),
-            'cond_code_t': torch.from_numpy(
-                np.ascontiguousarray(self.cond_code, dtype=np.int64)),
-            'cond_mask_t': torch.from_numpy(
-                np.ascontiguousarray(self.cond_mask, dtype=np.float32)),
-            'cond_raw_t': torch.from_numpy(
-                np.ascontiguousarray(self.cond_values, dtype=np.float32)),
-        }
-        for subj_id, entry in self._cache.items():
-            self._cache_condition_row(entry, self._subject_pos[subj_id])
-
-    def _cache_condition_row(self, entry: Dict[str, object], subj_pos: int) -> None:
-        """把队列级条件张量的当前行复制进被试缓存，供样本阶段无 NumPy 转换。"""
-        if self._condition_tensors is None:
-            return
-        for key, tensor in self._condition_tensors.items():
-            entry[key] = tensor[subj_pos].clone(memory_format=torch.contiguous_format)
 
     def condition_matrix_for(self, subject_ids: Sequence[str]) -> Dict[str, np.ndarray]:
         """按被试 ID 取条件矩阵（供诊断/置换对照与逐被试评估使用）。"""
@@ -542,6 +516,29 @@ class NeuroTwinNextPointDataset(Dataset):
                 f"num_rois={self.num_rois}，无法取前 {self.num_rois} 列（{path}）")
         return arr
 
+    def _probe_npz_raw_shape(self, path: Path, subj_id: str) -> Tuple[int, ...]:
+        """仅读 .npz 内 bold.npy 文件头获取形状，避免建索引时解压完整数组。"""
+        with zipfile.ZipFile(path, 'r') as zf:
+            member = 'bold.npy' if 'bold.npy' in zf.namelist() else None
+            if member is None:
+                return self._load_raw_array(subj_id).shape
+            with zf.open(member, 'r') as fp:
+                major, minor = npy_format.read_magic(fp)
+                if (major, minor) == (1, 0):
+                    shape, _, _ = npy_format.read_array_header_1_0(fp)
+                elif (major, minor) == (2, 0):
+                    shape, _, _ = npy_format.read_array_header_2_0(fp)
+                else:
+                    return self._load_raw_array(subj_id).shape
+        if len(shape) != 2:
+            raise ValueError(
+                f"{subj_id} 的 Raw BOLD 期望二维 [T, F]，收到 {shape}（{path}）")
+        if shape[1] < self.num_rois:
+            raise ValueError(
+                f"{subj_id} 的 Raw BOLD 仅 {shape[1]} 列 ROI，少于 "
+                f"num_rois={self.num_rois}，无法取前 {self.num_rois} 列（{path}）")
+        return shape
+
     def _probe_series_length(self, subj_id: str) -> Optional[int]:
         """探测单被试连续序列长度 T（不读取全部数据，仅取 shape）。
 
@@ -556,38 +553,7 @@ class NeuroTwinNextPointDataset(Dataset):
             if not path.exists():
                 return None
             if self.raw_suffix == '.npz':
-                # NpzFile 的 ``bold`` 键对应 ZIP 成员 ``bold.npy``。这里只读到
-                # NPY header，既不解析 payload，也不触发对象数组反序列化。
-                try:
-                    with zipfile.ZipFile(path) as archive:
-                        if 'bold.npy' not in archive.namelist():
-                            raise ValueError("缺少 'bold.npy' 成员（NPZ 键 'bold'）")
-                        with archive.open('bold.npy') as member:
-                            version = np.lib.format.read_magic(member)
-                            if version == (1, 0):
-                                shape, fortran_order, _ = \
-                                    np.lib.format.read_array_header_1_0(member)
-                            elif version == (2, 0):
-                                shape, fortran_order, _ = \
-                                    np.lib.format.read_array_header_2_0(member)
-                            else:
-                                raise ValueError(f'不支持的 NPY header 版本 {version}')
-                except (KeyError, OSError, ValueError, zipfile.BadZipFile) as exc:
-                    raise ValueError(
-                        f'{subj_id} 的 Raw BOLD NPZ header 读取失败'
-                        f'（{path}，成员 bold.npy）：{exc}') from exc
-                if len(shape) != 2:
-                    raise ValueError(
-                        f'{subj_id} 的 Raw BOLD header 期望二维 [T, F]，'
-                        f'收到 {shape}（{path}，成员 bold.npy）')
-                if fortran_order:
-                    raise ValueError(
-                        f'{subj_id} 的 Raw BOLD 必须为 C order（fortran_order=False），'
-                        f'收到 {shape}（{path}，成员 bold.npy）')
-                if shape[1] < self.num_rois:
-                    raise ValueError(
-                        f'{subj_id} 的 Raw BOLD header 仅 {shape[1]} 列 ROI，少于 '
-                        f'num_rois={self.num_rois}（{path}，成员 bold.npy）')
+                shape = self._probe_npz_raw_shape(path, subj_id)
                 return int(shape[0])
             arr = self._load_raw_array(subj_id)
             return int(arr.shape[0])
@@ -684,22 +650,8 @@ class NeuroTwinNextPointDataset(Dataset):
             self._load_condition_columns()
         else:
             self.no_clinical_subjects = no_clinical
+        self._subject_index_t = torch.arange(len(self.subject_ids), dtype=torch.long)
 
-        series_lens = sorted(self.subject_n_tr.values())
-        print(
-            f"[next_timepoint] 数据集构建完毕 | 模式: {self.mode} | 有效被试数: "
-            f"{len(self.subject_ids)} | TR 数 min/median/max="
-            f"{series_lens[0]}/{int(np.median(series_lens))}/{series_lens[-1]}"
-        )
-        print(
-            f"[next_timepoint] 数据源={self.bold_source} | 图来源={self.graph_source}"
-            f" | 校准长度={self.calibration_length if self.calibration_length > 0 else 'off'}"
-            f" | 临床表无评分被试="
-            f"{len(self.no_clinical_subjects)}（**保留**，按无临床信息编码）| 跳过: "
-            f"数据缺失 {skipped_missing} | "
-            f"序列过短 {len(too_short)}（需 T >= {min_required}）"
-            + (f"（例如 {too_short[:3]}）" if too_short else "")
-        )
         if missing_examples:
             print(f"[next_timepoint] raw 缺失文件示例: {missing_examples[:3]}")
 
@@ -770,19 +722,6 @@ class NeuroTwinNextPointDataset(Dataset):
         self.condition_table = table
         v, m = table.align(self.subject_ids)
         self.cond_values, self.cond_mask = v, m
-        audit = table.audit
-        print(
-            f"[condition] merged={table.file_name} group={table.group} "
-            f"K={table.k} 行={audit.n_rows} | 影像队列={len(self.subject_ids)} "
-            f"（merged 无整行 {len(table.missing_row_subjects)} 人，保留并记全字段缺失）")
-        print(f"[condition] 有效观测数/被试队列 = {audit.n_valid}")
-        print(f"[condition] 实际来源列 = {audit.alias_sources}")
-        for name, info in audit.sentinel_counts.items():
-            if info.get('remap_applied'):
-                print(f"[condition] {name} 哨兵检测 原始={info['raw_sentinel_counts']} "
-                      f"映射后={info['mapped_sentinel_counts']}（-1→2、-9999→0，mask 恒为 1）")
-        if table.missing_row_subjects:
-            print(f"[condition] 无表行被试示例: {table.missing_row_subjects[:5]}")
 
     def stratify_value_by_subject(self, subj_id: str,
                                   key: Optional[str]) -> Optional[float]:
@@ -877,20 +816,14 @@ class NeuroTwinNextPointDataset(Dataset):
             mu0 = cal.mean(axis=1, keepdims=True)                       # [F, 1]
             s0 = np.sqrt(cal.var(axis=1, keepdims=True) + 1e-6)         # [F, 1]
             cal_stats = (mu0.astype(np.float32), s0.astype(np.float32))
-            if not self._source_logged:
-                print(f"[next_timepoint] raw 数据源: {self.raw_dir}"
-                      f"（[T,F] → 前 {self.num_rois} 列 → [F,T]，完整时间轴不截断，"
-                      f"最早 {self.calibration_length} TR 固定 mu0/s0 校准）")
-                self._source_logged = True
+            self._source_logged = True
             series = ((x - mu0) / s0).astype(np.float32, copy=False)
             return series, cal_stats
 
         if self.bold_source in ('auto', 'normlize'):
             path = self._normlize_path(subj_id)
             if path.exists():
-                if not self._source_logged:
-                    print(f"[next_timepoint] 连续 BOLD 数据源: {path.parent}（[T,F] → [F,T]）")
-                    self._source_logged = True
+                self._source_logged = True
                 return _orient(self._read_mat_array(
                     path, preferred_keys=['ROISignals', 'Data', 'bold']),
                     'Normlize'), None
@@ -930,7 +863,7 @@ class NeuroTwinNextPointDataset(Dataset):
             self._source_logged = True
         return series.astype(np.float32, copy=False), None
 
-    def _get_subject(self, subj_id: str) -> Dict[str, object]:
+    def _get_subject(self, subj_id: str) -> Dict[str, np.ndarray]:
         cached = self._cache.get(subj_id, None)
         if cached is not None:
             return cached
@@ -951,9 +884,10 @@ class NeuroTwinNextPointDataset(Dataset):
                         f"SC/mask must be square [F, F], got {sc_matrix.shape} for {subj_id}")
                 sc_matrix = self._normalize_sc(sc_matrix)
             else:
-                # history_fc：单位图占位以兼容现有 batch 拆包；模型实际图来自
-                # 当前可见历史（_history_fc_adj），不会把占位当实际图。
-                sc_matrix = np.eye(self.num_rois, dtype=np.float32)
+                # history_fc：复用共享只读单位图占位以兼容现有 batch 拆包；模型实际图
+                # 来自当前可见历史（_history_fc_adj），不会把占位当实际图。
+                sc_matrix = self._eye_sc
+                sc_tensor = self._eye_sc_t
         else:
             sc_path = self.sc_dir / f"Mask_{subj_id}.mat"
             sc_matrix = self._read_mat_array(
@@ -961,7 +895,11 @@ class NeuroTwinNextPointDataset(Dataset):
             if sc_matrix.ndim != 2 or sc_matrix.shape[0] != sc_matrix.shape[1]:
                 raise ValueError(f"SC/mask must be square [F, F], got {sc_matrix.shape} for {subj_id}")
             sc_matrix = self._normalize_sc(sc_matrix)
+            sc_tensor = torch.from_numpy(sc_matrix)
             n_rois = int(sc_matrix.shape[0])
+
+        if self.bold_source == 'raw' and self.graph_source == 'legacy_mask':
+            sc_tensor = torch.from_numpy(sc_matrix)
 
         series, cal_stats = self._load_series(subj_id, n_rois)
         if series.shape[0] != n_rois:
@@ -979,21 +917,18 @@ class NeuroTwinNextPointDataset(Dataset):
                 f"{subj_id} 只有 {T} 个 TR，不足以构成最小样本（需 T >= "
                 f"{self._min_series_len}）。")
 
-        entry: Dict[str, object] = {
-            'series': np.ascontiguousarray(series.astype(np.float32, copy=True)),  # [F, T]
+        series_arr = np.ascontiguousarray(series, dtype=np.float32)
+        series_t = torch.from_numpy(series_arr)
+        entry: Dict[str, np.ndarray] = {
+            'series': series_arr,                       # [F, T]
+            'series_t': series_t,                       # [F, T] 零拷贝张量视图
             'sc': sc_matrix,                            # [F, F]
+            'sc_t': sc_tensor,                          # [F, F] 张量视图
             'subj_id': subj_id,
             'series_len': T,
         }
-        # 最终统计量计算完成后预构建张量；make_sample 只做切片/克隆，不再做
-        # NumPy 转换或 contiguous 复制。原 NumPy 字段保留给既有只读访问器。
-        entry['series_t'] = torch.from_numpy(entry['series'])
-        entry['sc_t'] = torch.from_numpy(entry['sc'])
-        entry['subject_index_t'] = torch.tensor(
-            self._subject_pos[subj_id], dtype=torch.int64)
         if self.calibration_length > 0:
-            entry['cal_bold_t'] = entry['series_t'][:, :self.calibration_length].unsqueeze(1).clone(
-                memory_format=torch.contiguous_format)
+            entry['cal_bold_t'] = series_t[:, :self.calibration_length].unsqueeze(1).contiguous()
         if cal_stats is not None:
             # raw 前缀校准统计量（固定 mu0/s0，各 [F,1]）：供推理侧把新原始观测
             # 转换到同一数据尺度（inference_twin 复用，不再重新估计）。
@@ -1007,18 +942,6 @@ class NeuroTwinNextPointDataset(Dataset):
                 # 同口径）；分层标量保持缺失（None），由缺失桶确定性分配。
                 vec = np.zeros(self.pathology_input_dim, dtype=np.float32)
             entry['pathology_score'] = np.asarray(vec, dtype=np.float32)
-            entry['pathology_score_t'] = torch.from_numpy(entry['pathology_score'])
-        if self.clinical_target_field:
-            subj_pos = self._subject_pos[subj_id]
-            value = self.clinical_targets[subj_pos] if self.clinical_targets is not None else 0.0
-            mask = self.clinical_target_mask[subj_pos] if self.clinical_target_mask is not None else 0.0
-            entry['clinical_target_t'] = torch.tensor(float(value))
-            entry['clinical_target_mask_t'] = torch.tensor(float(mask))
-        if self.controls_by_subject is not None:
-            u = self.controls_by_subject.get(subj_id)
-            if u is not None:
-                entry['controls_t'] = torch.from_numpy(u)
-        self._cache_condition_row(entry, self._subject_pos[subj_id])
 
         if self.subject_cache_size > 0:
             if len(self._cache) >= self.subject_cache_size:
@@ -1034,9 +957,7 @@ class NeuroTwinNextPointDataset(Dataset):
         return len(self.subject_ids)
 
     def __getitem__(self, idx):
-        # 预构建的 ``*_t`` 是内部缓存，不改变既有被试级 Dataset 的返回键。
-        return {key: value for key, value in self._get_subject(self.subject_ids[idx]).items()
-                if not key.endswith('_t')}
+        return dict(self._get_subject(self.subject_ids[idx]))
 
     # ------------------------------------------------------------------
     # 只读访问器（供 split / 视图构造使用）
@@ -1156,73 +1077,89 @@ class NeuroTwinNextPointDataset(Dataset):
                 f"样本越界：{subj_id} K={context_len}, t={t} 不在合法区间 [{lo}, {hi}]"
                 f"（T={n}, max_offset={self.max_offset}）")
         entry = self._get_subject(subj_id)
-        series = entry['series_t']                     # [F, T]
+        series = entry['series']                       # [F, T]
+        series_t = entry['series_t']                   # [F, T]
+        x_t = series_t[:, t - context_len + 1: t + 1].unsqueeze(1).contiguous()  # [F,1,K]
+        if self._offsets_is_single_one:
+            y_t = series_t[:, t + 1: t + 2].contiguous()                         # [F,1]
+        else:
+            y_t = torch.from_numpy(np.ascontiguousarray(
+                series[:, t + self._offsets_arr], dtype=np.float32))             # [F,H]
         out = {
-            'x': series[:, t - context_len + 1: t + 1].unsqueeze(1).clone(
-                memory_format=torch.contiguous_format),                # [F,1,K]
-            'y': series.index_select(1, self._target_indices_t + t),   # [F,H]
-            'x_last': series[:, t].clone(memory_format=torch.contiguous_format),
-            'sc': entry['sc_t'].clone(),
+            'x': x_t,
+            'y': y_t,
+            'x_last': series_t[:, t].contiguous(),                               # [F]
+            'sc': entry['sc_t'],
             'subj_id': subj_id,
             'context_len': int(context_len),
             'cutoff': int(t),
-            'target_mask': self._target_mask_t.clone(),
+            'target_mask': self._target_mask_ones,
         }
         if self.calibration_length > 0:
             # 固定基线校准前缀（数据尺度 X）：独立于当前锚点，profile 与 Raw
             # 标准化使用同一前缀；锚点之后的样本不参与校准。
-            out['calibration_bold'] = entry['cal_bold_t'].clone(
-                memory_format=torch.contiguous_format)                # [F,1,L]
+            out['calibration_bold'] = entry['cal_bold_t']                        # [F,1,L]
         if self.stable_window_length:
             length = self.stable_window_length
             valid = t + 1 >= 2 * length
             # 不足两窗时只提供占位张量；训练端按 valid 筛掉，绝不读取未来。
             if valid:
-                second = series[:, length:2 * length].unsqueeze(1).clone(
-                    memory_format=torch.contiguous_format)
+                out['stable_bold_b'] = series_t[:, length:2 * length].unsqueeze(1).contiguous()
             else:
-                second = series.new_zeros((series.shape[0], 1, length), dtype=torch.float32)
-            out['stable_bold_b'] = second
+                out['stable_bold_b'] = torch.zeros(series.shape[0], 1, length, dtype=torch.float32)
             out['stable_pair_valid'] = torch.tensor(valid, dtype=torch.bool)
         if self.clinical_target_field:
-            out['clinical_target'] = entry['clinical_target_t'].clone()
-            out['clinical_target_mask'] = entry['clinical_target_mask_t'].clone()
+            value = self.clinical_targets[subj_pos] if self.clinical_targets is not None else 0.0
+            mask = self.clinical_target_mask[subj_pos] if self.clinical_target_mask is not None else 0.0
+            out['clinical_target'] = torch.tensor(float(value))
+            out['clinical_target_mask'] = torch.tensor(float(mask))
         if self.controls_by_subject is not None:
-            u = entry.get('controls_t')
+            u = self.controls_by_subject.get(subj_id, None)
             h = int(future_steps)
-            ctrl = series.new_zeros((h, self.num_rois), dtype=torch.float32)
+            ctrl = np.zeros((h, self.num_rois), dtype=np.float32)
             if u is not None and h > 0:
                 # u[t] 对应到达观测 t 的区间；锚点 t 的未来区间切片 u[t+1:t+H+1]，
                 # 缺尾区间随 future_mask 填零（方案 §4.3）。
                 avail = max(0, min(h, int(u.shape[0]) - (t + 1)))
                 if avail > 0:
-                    ctrl[:avail].copy_(u[t + 1: t + 1 + avail])
-            out['controls'] = ctrl                                    # [H, F]
+                    ctrl[:avail] = u[t + 1: t + 1 + avail]
+            out['controls'] = torch.from_numpy(ctrl)                   # [H, F]
         if future_steps > 0:
-            future_end = min(int(future_steps), n - 1 - t)
-            future = series.new_zeros(
-                (series.shape[0], int(future_steps)), dtype=torch.float32)
-            if future_end > 0:
-                future[:, :future_end].copy_(series[:, t + 1: t + 1 + future_end])
-            mask = torch.zeros(int(future_steps), dtype=torch.float32)
-            mask[:future_end] = 1.0
-            out['future'] = future
-            out['future_mask'] = mask
+            h_steps = int(future_steps)
+            future_end = min(h_steps, n - 1 - t)
+            if future_end == h_steps:
+                out['future'] = series_t[:, t + 1: t + 1 + h_steps].contiguous()
+                ones = self._future_ones_cache.get(h_steps)
+                if ones is None:
+                    ones = torch.ones(h_steps, dtype=torch.float32)
+                    self._future_ones_cache[h_steps] = ones
+                out['future_mask'] = ones
+            else:
+                future_t = torch.zeros(series.shape[0], h_steps, dtype=torch.float32)
+                if future_end > 0:
+                    future_t[:, :future_end] = series_t[:, t + 1: t + 1 + future_end]
+                mask_t = torch.zeros(h_steps, dtype=torch.float32)
+                mask_t[:future_end] = 1.0
+                out['future'] = future_t
+                out['future_mask'] = mask_t
         if self.condition_enabled:
             if self.cond_z is None:
                 raise RuntimeError(
                     '条件统计量尚未附加（attach_condition_stats 未调用）；'
                     'train-only 统计量必须在冻结划分后拟合，不能靠运行时默认值猜测。')
-            out['cond_z'] = entry['cond_z_t'].clone(memory_format=torch.contiguous_format)
-            out['cond_code'] = entry['cond_code_t'].clone(memory_format=torch.contiguous_format)
-            out['cond_mask'] = entry['cond_mask_t'].clone(memory_format=torch.contiguous_format)
+            if self._cond_z_t is None:
+                self._refresh_condition_tensors()
+            out['cond_z'] = self._cond_z_t[subj_pos]                   # [K]
+            out['cond_code'] = self._cond_code_t[subj_pos]             # [K]
+            out['cond_mask'] = self._cond_mask_t[subj_pos]             # [K]
             # 原值（替换后类别码 / 连续原始值，缺失=nan）只供诊断与置换对照，
             # 不直接进模型；模型消费 z/code/mask。
-            out['cond_raw'] = entry['cond_raw_t'].clone(memory_format=torch.contiguous_format)
-            out['subject_index'] = entry['subject_index_t'].clone()
+            out['cond_raw'] = self._cond_raw_t[subj_pos]               # [K]
+            out['subject_index'] = self._subject_index_t[subj_pos]
         elif self.mode == 'finetune':
-            out['pathology_score'] = entry['pathology_score_t'].clone(
-                memory_format=torch.contiguous_format)
+            out['pathology_score'] = torch.tensor(
+                np.asarray(entry['pathology_score'], dtype=np.float32),
+                dtype=torch.float32)
         return out
 
 
@@ -1245,12 +1182,10 @@ class NextPointTrainView(Dataset):
 
     def __init__(self, base: NeuroTwinNextPointDataset, subject_indices: List[int],
                  samples_per_subject: int = 0, seed: int = 2024,
-                 augmentation: Optional[BrainSignalAugmentation] = None,
                  random_context: bool = True, random_cutoff: bool = True,
                  future_steps: int = 0, anchor_max_offset: int = 0):
         self.base = base
         self.subject_indices = list(subject_indices)
-        self.augmentation = augmentation
         self.random_context = bool(random_context)
         self.random_cutoff = bool(random_cutoff)
         self.seed = int(seed)
@@ -1288,12 +1223,6 @@ class NextPointTrainView(Dataset):
                 "next_timepoint 训练视图为空：没有任何被试能构成合法 (K, t) 组合。")
         self.table = table
         self.labels = [K for _, K in table]
-        print(
-            f"[next_timepoint] 训练视图 | 被试数={len(self.subject_indices)} | "
-            f"样本数={len(table)} | K 分布="
-            f"{ {K: self.labels.count(K) for K in sorted(set(self.labels))} } | "
-            f"random_context={self.random_context} | random_cutoff={self.random_cutoff}"
-        )
 
     def __len__(self):
         return len(self.table)
@@ -1309,11 +1238,8 @@ class NextPointTrainView(Dataset):
             subj_id, K,
             max_offset=(self.anchor_max_offset or None))
         t = int(np.random.randint(lo, hi + 1)) if self.random_cutoff else int(hi)
-        sample = self.base.make_sample(subj_pos, K, t,
-                                       future_steps=self.future_steps)
-        if self.augmentation is not None:
-            sample['x'] = self.augmentation(sample['x'])
-        return sample
+        return self.base.make_sample(subj_pos, K, t,
+                                     future_steps=self.future_steps)
 
 
 class NextPointEvalView(Dataset):
@@ -1388,13 +1314,6 @@ class NextPointEvalView(Dataset):
                 f"next_timepoint 评估视图为空：没有任何被试能构成 K={self.context_length} 的评估任务。")
         self.tasks = tasks
         self.labels = [self.context_length] * len(tasks)
-        print(
-            f"[next_timepoint] 评估视图 | 被试数={len(per_subject)} | 任务数={len(tasks)} | "
-            f"每被试 anchor 数 min/median/max="
-            f"{min(per_subject.values())}/{int(np.median(list(per_subject.values())))}/"
-            f"{max(per_subject.values())} | K={self.context_length} | "
-            f"rollout 锚点数={n_rollout}（R={self.rollout_steps}）"
-        )
 
     def __len__(self):
         return len(self.tasks)
@@ -1536,7 +1455,6 @@ class NeuroTwinDataLoader:
         control_manifest: Optional[str] = None,
         stable_window_length: int = 0,
         clinical_target_field: str = '',
-        augmentation_config: Optional[dict] = None,
     ):
         task_mode = str(task_mode)
         if task_mode != 'next_timepoint':
@@ -1637,13 +1555,11 @@ class NeuroTwinDataLoader:
             stratify_key=self.stratify_key,
         )
 
-        augmentation = BrainSignalAugmentation(**(augmentation_config or {}))
-
-        # next-timepoint：训练视图动态采样 (K, t)，评估视图固定 K 与 anchor
+        # next-timepoint：训练视图动态采样 (K, t)，评估视图固定 K 与 anchor（无数据增强）
         self.train_dataset = NextPointTrainView(
             self.base_dataset, train_indices,
             samples_per_subject=self.train_samples_per_subject,
-            seed=self.sampling_seed, augmentation=augmentation,
+            seed=self.sampling_seed,
             random_context=self.random_context, random_cutoff=self.random_cutoff,
             future_steps=self.train_rollout_steps,
             anchor_max_offset=self.train_anchor_max_offset)
@@ -1686,33 +1602,13 @@ class NeuroTwinDataLoader:
             )
 
         print(
-            "Train/Val/Test split 完成 | "
-            f"train_subjects={len(train_subjects)} | val_subjects={len(val_subjects)} | test_subjects={len(test_subjects)} | "
-            f"train_samples={len(self.train_dataset)} | val_samples={len(self.val_dataset)} | test_samples={len(self.test_dataset)}"
+            f"[Data] mode={mode} | subjects={len(train_subjects)}/{len(val_subjects)}/{len(test_subjects)} "
+            f"| samples={len(self.train_dataset)}/{len(self.val_dataset)}/{len(self.test_dataset)}"
         )
 
         # 划分冻结**之后**才拟合预处理统计量（train-only；方案 §4 / 验收 E）
         if self.base_dataset.condition_enabled:
             self._fit_condition_stats()
-
-        if mode == 'finetune' and len(train_subjects) > 0 and len(val_subjects) > 0:
-            key = self.stratify_key
-            def _vals(sids):
-                if self.base_dataset.condition_enabled:
-                    return [v for v in (self.base_dataset.stratify_value_by_subject(s, key)
-                                        for s in sids) if v is not None]
-                return [s for s in (self.base_dataset.get_pathology_scalar_by_subject(sid)
-                                    for sid in sids) if s is not None]
-            train_scores = _vals(train_subjects)
-            val_scores = _vals(val_subjects)
-            test_scores = _vals(test_subjects)
-            if train_scores and val_scores:
-                print(
-                    f"{key} 分布 | "
-                    f"train mean={np.mean(train_scores):.3f}, std={np.std(train_scores):.3f} | "
-                    f"val mean={np.mean(val_scores):.3f}, std={np.std(val_scores):.3f} | "
-                    f"test mean={np.mean(test_scores):.3f}, std={np.std(test_scores):.3f}"
-                )
 
     def _fit_condition_stats(self) -> None:
         """冻结划分**之后**用 train 被试的有效观测拟合 train-only 统计量。
@@ -1748,7 +1644,6 @@ class NeuroTwinDataLoader:
             stats = fit_condition_stats(specs, v, m, train_rows, only_fields=[], base=base)
             self.condition_stats = stats
             ds.attach_condition_stats(stats)
-            print('[condition] inherit 模式：全部字段逐位复用传入统计量，未重新拟合')
             return
         if base is not None:
             if table.group != 'mdd8':
@@ -1774,8 +1669,6 @@ class NeuroTwinDataLoader:
                     raise AssertionError(
                         f'继承字段 {name} 的统计量被覆盖：{got} vs {src}。'
                         'HC→MDD 必须逐字段继承 Age/education 的 mu/scale 与类别协议。')
-            print(f'[condition] 继承 HC-train 统计量：{list(DEMO_GROUP)}；'
-                  f'仅在 MDD-train 拟合 {list(MDD_NEW_GROUP)}')
         else:
             if table.group == 'mdd8':
                 print('[condition] 警告: 未提供 HC 统计量（condition_base_stats=None），'
@@ -1814,9 +1707,6 @@ class NeuroTwinDataLoader:
 
         self.condition_stats = stats
         ds.attach_condition_stats(stats)
-        print('[condition] layout_hash='
-              f'{layout_hash(specs, stats=stats)} | merged_sha256='
-              f'{table.merged_sha256[:16]}… | 实际来源列={table.audit.alias_sources}')
 
     def _expand_subjects_to_sample_indices(self, subject_ids: List[str]) -> List[int]:
         indices: List[int] = []
@@ -1904,7 +1794,6 @@ class NeuroTwinDataLoader:
             cur = cohort
             train, val, test = old.get('train'), old.get('val'), old.get('test')
             if train and val and test and (set(train) | set(val) | set(test)) == cur:
-                print(f'[split] 复用版本化切分 manifest: {manifest_path}')
                 return sorted(train), sorted(val), sorted(test)
             raise RuntimeError(
                 f'切分 manifest 与当前被试集合不一致（{manifest_path}），'
@@ -1962,8 +1851,6 @@ class NeuroTwinDataLoader:
                 f'--split_file 未覆盖影像队列中的 {len(uncovered)} 个被试（{path}），'
                 f'例如 {uncovered[:5]}。所有对照臂必须共用同一完整队列；'
                 f'请补齐该划分文件或按预先固定规则重新生成完整队列划分。')
-        print(f'[split] 复用外部划分文件（已校验互斥/无重复/全覆盖）: {path} '
-              f'| train/val/test = {len(tr)}/{len(va)}/{len(te)}')
         return sorted(tr), sorted(va), sorted(te)
 
     def _split_manifest_path(self, mode: str):
@@ -2101,20 +1988,20 @@ class NeuroTwinDataLoader:
         sampler = LengthBucketBatchSampler(
             dataset.lengths(), batch_size=batch_size, shuffle=shuffle,
             seed=self.sampling_seed)
-        # 非随机评估且一次 batch 覆盖整个视图时，worker 进程的启动/通信成本
-        # 高于并行收益；仅在本次 loader 生效，不改变训练 loader 的配置。
-        single_full_batch = not shuffle and batch_size >= len(dataset)
-        num_workers = 0 if single_full_batch else self.num_workers
+        # 仅含单批（如验证集 eval_batch_size 覆盖全部样本）时无需拉起多进程 worker，
+        # 避免进程启动与跨进程 IPC 开销。
+        effective_workers = 0 if (not shuffle and len(sampler) <= 1) else self.num_workers
         kwargs = dict(
             dataset=dataset,
             batch_sampler=sampler,
-            num_workers=num_workers,
+            num_workers=effective_workers,
             pin_memory=self.pin_memory,
-            worker_init_fn=self._worker_init_fn,
+            worker_init_fn=self._worker_init_fn if effective_workers > 0 else None,
             generator=self.loader_generator,
-            persistent_workers=self.persistent_workers if num_workers > 0 else False,
-            prefetch_factor=self.prefetch_factor if num_workers > 0 else None,
+            persistent_workers=self.persistent_workers and effective_workers > 0,
         )
+        if effective_workers > 0 and self.prefetch_factor is not None:
+            kwargs['prefetch_factor'] = self.prefetch_factor
         return DataLoader(**kwargs)
 
     def get_train(self):

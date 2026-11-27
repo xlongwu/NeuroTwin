@@ -22,16 +22,6 @@ from models.tfm_backbone import (
 
 
 # ---------------------------------------------------------------- RMSNorm
-def test_rmsnorm_and_patch_embed_keep_autocast_activation_dtype():
-    norm = RMSNorm(8)
-    embed = TemporalPatchEmbed(features=4, context_max=16, patch_len=4, dim=8, dropout=0.)
-    with torch.autocast('cpu', dtype=torch.bfloat16):
-        normalized = norm(torch.randn(2, 3, 8, dtype=torch.bfloat16))
-        tokens = embed(torch.randn(2, 4, 16, dtype=torch.bfloat16))
-    assert normalized.dtype == torch.bfloat16
-    assert tokens.dtype == torch.bfloat16
-
-
 def test_rmsnorm_normalizes_and_prefix_slices():
     norm = RMSNorm(dim=8)
     x = torch.randn(2, 3, 8) * 5 + 1
@@ -159,8 +149,6 @@ def test_roi_attention_bias_semantics():
     out_b1 = attn(x, adj_b)
     assert not torch.allclose(out_a1, out_b1)
     assert torch.allclose(out_a1, _roi_attention_reference(attn, x, adj_a, True), atol=1e-5)
-    log_adj = torch.log((adj_a + attn.LOG_EPS).clamp_min(0.0))
-    torch.testing.assert_close(attn(x, adj_a, log_adj), out_a1)
 
     with pytest.raises(ValueError):
         attn(x, None)

@@ -77,12 +77,11 @@ def test_distribution_and_markers_keep_roi_shapes():
     rng = torch.Generator().manual_seed(2024)
     history = torch.randn((3, 5, 1, 64), generator=rng)
     target = torch.randn((3, 5, 32), generator=rng)
-    quantiles = torch.stack([target-1, target, target+1], -1)
-    result = marker_arrays(history, quantiles, target)
+    pred = target.clone()
+    result = marker_arrays(history, pred, target)
     assert result['历史_ACW0'].shape == (3, 5)
     assert result['有效时距'].shape == (3, 1)
-    np.testing.assert_allclose(result['区间宽度增长率'], 0, atol=1e-8)
-    delta = distribution_changes(quantiles, quantiles, target)
+    delta = distribution_changes(pred, pred, target)
     for value in delta.values():
         torch.testing.assert_close(value, torch.zeros(3))
 

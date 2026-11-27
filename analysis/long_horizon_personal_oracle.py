@@ -16,7 +16,7 @@ from analysis.long_horizon_ceiling import (
     ridge_stats, solve_ridge, temporal_roi, windows, write_csv,
 )
 from analysis.official_inference import COHORTS, CONFIGS, checked_loader
-from model import ROOT
+from model import ROOT, resolve_checkpoint_data_paths
 from utils.condition_schema import file_sha256
 
 DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性末锚点补充_20261116'
@@ -77,8 +77,7 @@ def personal_predict(series: np.ndarray, anchor: int, fallback_lambda: float) ->
 
 
 def read_cache(source: Path, name: str, cohort: str, identity: dict) -> tuple[dict, dict]:
-    suffix = '_含原始通道' if name != 'P0' else ''
-    stem = f'{name}_{cohort}_test{suffix}'
+    stem = f'{name}_{cohort}_test'
     metadata_path, array_path = source / '中间产物' / f'{stem}.json', source / '中间产物' / f'{stem}.npz'
     metadata = json.loads(metadata_path.read_text())
     if any(metadata.get(key) != value for key, value in identity.items()):
@@ -92,8 +91,6 @@ def read_cache(source: Path, name: str, cohort: str, identity: dict) -> tuple[di
     if file_sha256(ROOT / metadata['权重']) != metadata['权重SHA256']:
         raise ValueError(f'缓存权重SHA256不匹配：{stem}')
     keys = ['subjects', 'cutoff', 'target', 'mask', 'anchor', 'pred']
-    if name == '概率分段保真':
-        keys.append('unsorted')
     with np.load(array_path) as saved:
         data = {key: saved[key] for key in keys}
     selected = last_anchor_indices(data)
@@ -106,7 +103,7 @@ def load_owner(cohort: str):
     weight = json.loads(CONFIGS['P0'].read_text())['weights'][COHORTS[cohort]]
     saved = torch.load(ROOT / weight['path'], map_location='cpu', weights_only=True)['config']
     args = SimpleNamespace(**saved['args'])
-    args.data_root, args.split_file = str(ROOT / args.data_root), str(ROOT / args.split_file)
+    resolve_checkpoint_data_paths(args)
     args.num_workers, args.persistent_workers = 0, False
     torch.set_num_threads(args.num_threads)
     loader, _, owner = checked_loader(args, saved['condition'], 'test')
@@ -137,12 +134,10 @@ def verdict(methods: dict) -> dict:
     def value(name):
         return methods[name]['H17_32']['mean']
     oracle = max(value('被试内岭回归'), value('类比top5'))
-    historical = value('历史纯概率排序中位数')
-    model_names = ['P0', '概率分段保真排序中位数', '概率分段保真真中位数通道', '历史纯概率排序中位数']
-    best = max(model_names, key=value)
-    gap = oracle-historical
-    return {'O': oracle, 'M同视图历史纯概率': historical, 'O减M': gap,
-            '同视图最好模型': best, '同视图最好模型PCC': value(best), 'O减最好模型': oracle-value(best),
+    baseline = value('P0')
+    gap = oracle - baseline
+    return {'O': oracle, 'M同视图基准': baseline, 'O减M': gap,
+            '同视图最好模型': 'P0', '同视图最好模型PCC': baseline, 'O减最好模型': gap,
             'O不大于0.25': oracle <= .25, 'O不小于0.35': oracle >= .35,
             'O灰区': .25 < oracle < .35, '间隙不小于0.15': gap >= .15}
 
@@ -160,14 +155,6 @@ def diagnose(cohort: str, ns, previous: dict, tables: dict) -> dict:
         raise ValueError('缓存与官方视图被试不一致')
     predictions = {'P0': data['pred']}
     provenance = {'P0': p0_provenance}
-    for name in ('概率分段保真', '历史纯概率'):
-        cached, provenance[name] = read_cache(ns.source_dir, name, cohort, identities[name])
-        for key in ('subjects', 'cutoff', 'target', 'mask', 'anchor'):
-            if not np.array_equal(cached[key], data[key]):
-                raise ValueError(f'模型间诊断视图不一致：{cohort}/{name}/{key}')
-        predictions[name+'排序中位数'] = cached['pred'][..., 1]
-        if name == '概率分段保真':
-            predictions[name+'真中位数通道'] = cached['unsorted'][..., old['分位通道']['median_channel']]
     details = []
     personal = {name: [] for name in ('被试内岭回归', '类比top1', '类比top5')}
     fallback = old['群体拟合']['lambda']
@@ -220,16 +207,16 @@ def write_report(path: Path, result: dict, ns) -> None:
     findings = []
     for cohort, item in result['队列'].items():
         decision = item['子集']['全视图']['判据']
-        findings.append(f'{cohort}：O={decision["O"]:.4f}，同视图M={decision["M同视图历史纯概率"]:.4f}，'
+        findings.append(f'{cohort}：O={decision["O"]:.4f}，同视图M={decision["M同视图基准"]:.4f}，'
                         f'O−M={decision["O减M"]:+.4f}')
-    lines = ['# 长程可预测性末锚点补充诊断（2026-11-16）', '', '；'.join(findings)+'。', '',
+    lines = ['# 长程可预测性末锚点补充诊断', '', '；'.join(findings)+'。', '',
              '本次只补被试内岭回归、类比法和同锚点模型评分；模型输出全部复用已有缓存。'
              '群体岭回归、YW、频带和ROI分解未重跑，旧8锚点产物保留。', '',
              '## 同末锚点结果', '',
              '每被试一个末锚点；H17–32逐ROI相关后有效ROI平均，最后被试等权。'
-             'O在队列均值层面取max(被试内岭回归,类比top-5)，M取同视图历史纯概率；未逐被试挑优。', '',
-             '| 队列 | 子集 | 人数 | 被试内岭回归 | 类比top-1 | 类比top-5 | P0 | 保真排序/真通道 | 历史纯概率M | O | O−M |',
-             '|---|---|---|---|---|---|---|---|---|---|---|']
+             'O在队列均值层面取max(被试内岭回归,类比top-5)，M取同视图基准模型；未逐被试挑优。', '',
+             '| 队列 | 子集 | 人数 | 被试内岭回归 | 类比top-1 | 类比top-5 | P0 | O | O−M |',
+             '|---|---|---|---|---|---|---|---|---|']
     for cohort, item in result['队列'].items():
         for label, subset in item['子集'].items():
             values = subset['方法']
@@ -238,8 +225,7 @@ def write_report(path: Path, result: dict, ns) -> None:
             decision = subset['判据']
             lines.append(f'| {cohort} | {label} | {subset["人数"]} | {pcc("被试内岭回归"):.4f} | '
                          f'{pcc("类比top1"):.4f} | {pcc("类比top5"):.4f} | {pcc("P0"):.4f} | '
-                         f'{pcc("概率分段保真排序中位数"):.4f}/{pcc("概率分段保真真中位数通道"):.4f} | '
-                         f'{pcc("历史纯概率排序中位数"):.4f} | {decision["O"]:.4f} | {decision["O减M"]:+.4f} |')
+                         f'{decision["O"]:.4f} | {decision["O减M"]:+.4f} |')
     lines += ['', '## 判据', '']
     for label in SUBSETS:
         values = [item['子集'][label]['判据'] for item in result['队列'].values()]
@@ -283,7 +269,7 @@ def write_report(path: Path, result: dict, ns) -> None:
         for label, subset in item['子集'].items():
             decision = subset['判据']
             summary.append(f'| {cohort} | {label} | {subset["人数"]} | {decision["O"]:.4f} | '
-                           f'{decision["M同视图历史纯概率"]:.4f} | {decision["O减M"]:+.4f} |')
+                           f'{decision["M同视图基准"]:.4f} | {decision["O减M"]:+.4f} |')
     report_link = Path(os.path.relpath(path.resolve(), (ns.out_dir/'说明').resolve())).as_posix()
     summary += ['', '模型同锚点评分来自已有缓存，没有重新推理；群体/YW/频带/ROI分析未重跑。'
                 '低O只说明有限样本线性/类比估计器未提取出额外信号，不是严格上界证明。', '',

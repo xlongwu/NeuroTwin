@@ -5,17 +5,20 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+from time import monotonic
 
 import torch
 from tqdm import tqdm
 
 from model import build_model_from_args, load_model_config
 from models.conditioning import ConditioningConfig
-from train.losses import ForecastFidelityLoss, QuantileLoss
-from train.forecast_metrics import H32_STAGE_LABELS, h32_stage_metrics, horizon_metrics
+from models.probabilistic import DEFAULT_SAMPLE_SEED
+from train.forecast_metrics import (H32_STAGE_LABELS, h32_stage_metrics,
+                                    horizon_metrics, network_spectral_metrics)
 from train.optim import (ModelEMA, build_optimizer, build_scheduler, load_initial_weights,
-                         read_checkpoint, reset_query_scales, save_checkpoint, set_trainability,
-                         set_training_mode, unfreeze_while_preserving_state)
+                         read_checkpoint, save_checkpoint,
+                         set_trainability, set_training_mode, unfreeze_while_preserving_state)
+from train.prob_losses import ProbabilisticForecastLoss, compute_probabilistic_horizon_metrics
 from train.training_state import (TrainingState, load_training_state,
                                   read_training_state_metadata, restore_rng_state,
                                   save_training_state)
@@ -103,13 +106,8 @@ class CheckpointSelector:
 
 
 def check_seed_separation(args):
-    """方案 §四：模型 seed / 采样 seed / Condition Dropout seed 必须是三条独立随机流。
-
-    任意两者同值等于把两条流并为一条，「分离」名存实亡（``--seed`` 与 ``--sampling_seed``
-    的历史默认值都是 2024，正好撞车）。这里拒绝，而不是静默改默认值；登记值见
-    ``utils/condition_schema.py`` 的 MODEL_SEED / SAMPLING_SEED / DROPOUT_SEED。
-    """
-    flags = ('seed', 'sampling_seed', 'cond_dropout_seed')
+    """方案 §四：模型 seed / 采样 seed / Condition Dropout seed / 概率采样 sample_seed 必须是独立随机流。"""
+    flags = ('seed', 'sampling_seed', 'cond_dropout_seed', 'sample_seed')
     absent = [f for f in flags if not hasattr(args, f)]
     if absent:
         raise ValueError(
@@ -163,88 +161,136 @@ def build_data_loader(args, base_stats=None, inherit_all=False):
         eval_anchors_per_subject=args.eval_anchors_per_subject,
         train_rollout_steps=args.cpm_horizon, train_anchor_max_offset=args.cpm_horizon,
         eval_all_future_steps=args.cpm_horizon, eval_anchor_min_future_steps=args.cpm_horizon,
-        eval_rollout_tasks_per_subject=0, eval_rollout_steps=0,
-        augmentation_config=getattr(args, 'augmentation', None))
+        eval_rollout_tasks_per_subject=0, eval_rollout_steps=0)
 
 
 @torch.no_grad()
 def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
     model.eval()
-    values = defaultdict(lambda: defaultdict(list))
-    loss_totals, loss_batches = {}, 0
     amp = device.type == 'cuda' and bool(getattr(args, 'amp', False))
+    num_samples = int(getattr(args, 'num_samples', 24))
+    sample_seed = int(getattr(args, 'sample_seed', DEFAULT_SAMPLE_SEED))
+    val_gen = torch.Generator(device=device).manual_seed(sample_seed)
+    values = defaultdict(lambda: defaultdict(list))
+    loss_sums = {}
+    n_batches = 0
     for batch in data_loader:
         x, target, mask, anchor, cond = forecast_batch(batch, device)
+        history_tail = x[:, :, 0, -32:]
         with torch.amp.autocast(device_type=device.type, enabled=amp):
-            pred, _ = model(x, condition=cond)
-            loss, stats = criterion(pred, target, mask, anchor)
+            pred, aux = model(x, condition=cond, num_samples=num_samples, generator=val_gen)
+            loss, stats = criterion(
+                pred, aux['L'], aux['sigma'], target, mask, anchor, history_tail,
+                samples=aux['samples'],
+            )
+        n_batches += 1
         for name, val in {**stats, 'metric_total': loss.detach()}.items():
-            val = val.detach()
-            loss_totals[name] = loss_totals[name] + val if name in loss_totals else val
-        loss_batches += 1
-        point = pred[..., 1] if pred.ndim == 4 else pred
-        stages = h32_stage_metrics(point, target, mask, anchor, include_local=True)
-        steps = horizon_metrics(point, target, mask, anchor)
+            v_f = val.float()
+            loss_sums[name] = v_f if name not in loss_sums else loss_sums[name] + v_f
+        stages = h32_stage_metrics(pred, target, mask, anchor, include_local=True)
+        steps = horizon_metrics(pred, target, mask, anchor)
+        net_spec = network_spectral_metrics(
+            pred, target, mask, history_tail,
+            tr_seconds=float(getattr(args, 'tr_seconds', 2.0)),
+            dfc_window=int(getattr(args, 'dfc_window', 8)),
+            dfc_stride=int(getattr(args, 'dfc_stride', 4)),
+        )
+        prob_h, prob_s = compute_probabilistic_horizon_metrics(
+            pred, aux['L'], aux['sigma'], aux['samples'], target, mask
+        )
+        # 小批量搬到 CPU，避免逐指标触发设备同步。
+        stages = {k:v.cpu().tolist() for k,v in stages.items()}
+        steps = {k:v.cpu().tolist() for k,v in steps.items()}
+        net_spec = {k:v.cpu().tolist() for k,v in net_spec.items()}
+        prob_h_cpu = {k: v.cpu().tolist() for k, v in prob_h.items()}
+        prob_s_cpu = {k: v.cpu().tolist() for k, v in prob_s.items()}
         for i, sid in enumerate(batch['subj_id']):
+            skey = str(sid)
             for metric, rows in stages.items():
                 for j, label in enumerate(H32_STAGE_LABELS):
-                    if label != 'H1':
-                        values[f'metric_{metric}_{label.lower()}'][str(sid)].append(rows[i, j])
+                    if label == 'H1':
+                        continue
+                    val = rows[i][j]
+                    if math.isfinite(val):
+                        values[f'metric_{metric}_{label.lower()}'][skey].append(val)
             for metric, rows in steps.items():
-                for j in range(rows.shape[1]):
-                    values[f'metric_{metric}_h{j+1}'][str(sid)].append(rows[i, j])
-    pending = []
+                for j, val in enumerate(rows[i]):
+                    if math.isfinite(val):
+                        values[f'metric_{metric}_h{j+1}'][skey].append(val)
+            for metric, rows in net_spec.items():
+                val = rows[i]
+                if math.isfinite(val):
+                    values[f'metric_{metric}'][skey].append(val)
+            for metric, rows in prob_h_cpu.items():
+                finite_all = [v for v in rows[i] if math.isfinite(v)]
+                if finite_all:
+                    values[f'metric_{metric}'][skey].append(sum(finite_all) / len(finite_all))
+            for metric, rows in prob_s_cpu.items():
+                val = rows[i]
+                if math.isfinite(val):
+                    values[f'metric_{metric}'][skey].append(val)
+    metrics = {key: float((total / max(n_batches, 1)).cpu()) for key, total in loss_sums.items()}
     for name, subjects in values.items():
-        for sid, rows in subjects.items():
-            series = torch.stack(rows)
-            finite = torch.isfinite(series)
-            pending.append((name, sid, torch.where(finite, series, 0.).sum(), finite.sum()))
-    summary = [value / loss_batches for value in loss_totals.values()]
-    for _, _, total, count in pending:
-        summary.extend((total, count))
-    host = torch.stack(summary).cpu().tolist()
-    metrics = {key: value for key, value in zip(loss_totals, host)}
-    subject_means = defaultdict(list)
-    cursor = len(metrics)
-    for name, _, total, count in pending:
-        if host[cursor + 1] > 0:
-            subject_means[name].append(host[cursor] / host[cursor + 1])
-        cursor += 2
-    for name, means in subject_means.items():
-        metrics[name] = sum(means) / len(means)
+        means = [sum(rows)/len(rows) for rows in subjects.values()]
+        metrics[name] = sum(means)/len(means)
         metrics[f'{name}_n_subjects'] = len(means)
-    if getattr(args, 'selection_protocol', None) == 'staged':
-        # P2-B：短程波形精度为主、长程只考核相位不变谱形状；psd/pcc 缺失按
-        # 最坏惩罚（0），跨 epoch 量纲恒定。与 original 协议分数不可跨比。
-        metrics['metric_selection_h32'] = (
-            0.5 * metrics['metric_mae_h1_8'] + 0.3 * metrics['metric_mae_h9_16']
-            + 0.2 * (1 - metrics.get('metric_psd_shape_pcc_h17_32', 0.0))
-            + 0.15 * (1 - metrics.get('metric_temporal_pcc_h1_8', 0.0)))
-    else:
-        metrics['metric_selection_h32'] = (
-            metrics['metric_mae_h1_32'] + args.selection_corr_weight *
-            (1 - metrics['metric_temporal_pcc_h1_32']))
+    inner = getattr(model, '_orig_mod', model)
+    rho_z, rho_u = inner.cov_head.rho_values()
+    metrics['cov_rho_z_mean'] = float(rho_z.mean().cpu())
+    metrics['cov_rho_u_mean'] = float(rho_u.mean().cpu())
+    # FC/dFC 感知 staged 选模与联合概率选模
+    metrics['metric_selection_h32'] = (
+        0.40 * metrics['metric_mae_h1_8']
+        + 0.20 * metrics['metric_mae_h9_16']
+        + 0.15 * (1.0 - metrics.get('metric_psd_shape_pcc_h17_32', 0.0))
+        + 0.10 * (1.0 - metrics.get('metric_temporal_pcc_h1_8', 0.0))
+        + 0.15 * (1.0 - metrics.get('metric_fc64_pcc', 0.0))
+        + 0.10 * (1.0 - metrics.get('metric_dfc_pattern_pcc', 0.0))
+        + 0.05 * abs(1.0 - metrics.get('metric_dfc_variability_ratio', 0.0))
+    )
+    metrics['metric_selection_prob'] = (
+        0.50 * metrics['metric_selection_h32']
+        + 0.25 * metrics['metric_energy_score']
+        + 0.25 * metrics['metric_variogram_score']
+        + 0.10 * metrics['metric_nll']
+    )
     return metrics
 
 
 def _resume_argument_mismatches(saved: dict, current: dict) -> dict:
-    ignored = {'checkpoint_dir','name','init_weight','pretrained_weight',
-               'resume_training_state','save_training_state','eval_after_train','device'}
+    ignored = {'checkpoint_dir','name','pretrained_weight',
+               'resume','save_training_state',
+               'eval_after_train','device'}
     if current['train_epochs'] >= saved['train_epochs']:
         ignored.add('train_epochs')
     return {k:(saved.get(k),current.get(k)) for k in sorted(current)
             if k not in ignored and saved.get(k)!=current.get(k)}
 
 
+def _inspect_resume_file(path: str) -> tuple[str, dict]:
+    """识别 --resume 目标是完整训练状态（state）还是模型权重（checkpoint）。"""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f'续训文件不存在：{p}')
+    raw = torch.load(p, map_location='cpu', weights_only=False)
+    if isinstance(raw, dict) and 'plain' in raw and 'optimizer_layout' in raw:
+        return 'state', read_training_state_metadata(p)
+    return 'checkpoint', read_checkpoint(p)
+
+
 def parse_args(argv=None):
     cfg = load_model_config()
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument('--mode', choices=['pretrain', 'finetune'], default='pretrain')
+    known, _ = pre.parse_known_args(argv)
+    training_defaults = {**cfg['training'],
+                         **cfg.get('training_by_mode', {}).get(known.mode, {})}
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--mode', choices=['pretrain','finetune'], default='pretrain')
-    for section in ('architecture','loss','training','data_and_split'):
-        for key, val in cfg[section].items():
-            if key in ('conditioning',):
-                continue
-            if key in ('forecast_offsets',):
+    for section in ('architecture','loss','probabilistic','training','data_and_split'):
+        items = training_defaults if section == 'training' else cfg.get(section, {})
+        for key, val in items.items():
+            if key in ('conditioning', 'forecast_offsets'):
                 continue
             kind = str2bool if isinstance(val,bool) else int if val is None else type(val)
             parser.add_argument('--'+key, type=kind, default=val)
@@ -259,44 +305,23 @@ def parse_args(argv=None):
     parser.add_argument('--split_file', default='')
     parser.add_argument('--name', default='')
     parser.add_argument('--device', default='')
-    parser.add_argument('--init_weight', default='')
     parser.add_argument('--pretrained_weight', default='')
-    parser.add_argument('--resume_training_state', default='')
-    parser.add_argument('--from_scratch', action='store_true', help='HC 从随机初始化训练完整模型')
-    parser.add_argument('--augmentation', type=json.loads, default=cfg.get('augmentation'))
-    parser.add_argument('--save_training_state', action='store_true')
+    parser.add_argument('--resume', default='',
+                        help='断点续训：指定已有训练状态（*_state.pt）或权重文件（*_last.pt/*_best.pt），继续训练至最大 epoch 或早停')
+    parser.add_argument('--save_training_state', dest='save_training_state', action='store_true',
+                        help='每轮保存原子完整训练状态供断点续训（默认开启）')
+    parser.add_argument('--no_save_training_state', dest='save_training_state', action='store_false',
+                        help='关闭每轮完整训练状态保存')
     parser.add_argument('--no_eval_after_train', dest='eval_after_train', action='store_false')
-    # P0 三开关（loss_segmented/long_phase_primary/selection_protocol）已写入 json 默认配方，
-    # 由上方节循环自动提供；此处仅保留 CLI-only 的 P1-A 干预旗标。
-    parser.add_argument('--query_scales_reset', type=float, default=None,
-                        help='P1-A 加载后把CPM query_scales重置为该正值（保持可训练，续训不重复）')
-    # 参数高效适配为 CLI-only 研究开关，默认关闭以保持正式模型键集不变。
-    parser.add_argument('--lora_rank', type=int, default=0,
-                        help='注意力Q/K/V/O低秩适配秩；0表示关闭LoRA')
-    parser.add_argument('--lora_alpha', type=float, default=16.0,
-                        help='LoRA缩放系数alpha')
-    parser.add_argument('--lora_dropout', type=float, default=0.0,
-                        help='LoRA输入dropout概率')
-    # 概率预测变体（CLI-only，不进 configs/neurotwin.json；默认 None=点预测，
-    # 键集与正式模型一致；out_proj 形状变化无法热启动正式权重，须从头训练）
-    parser.add_argument('--probabilistic', type=str2bool, default=None,
-                        help='启用分位数回归概率预测（输出 [B,F,H,Q]，QuantileLoss）')
-    # 概率分段保真损失（CLI-only，默认 None=原 pinball 口径逐位等价；无学习权重，
-    # 键集与概率变体一致）：长程 H17–32 去 q50 pinball，改在中位数上加 P0-A 长程
-    # 剖面的谱/FC/差分/相关保真项（固定系数取自 json loss 节）。
-    parser.add_argument('--probabilistic_fidelity', type=str2bool, default=None,
-                        help='概率长程分段保真损失（需 --probabilistic True，且禁与 long_phase_primary 组合）')
-    parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True))
+    parser.set_defaults(eval_after_train=cfg['training'].get('eval_after_train', True),
+                        save_training_state=True)
     args = parser.parse_args(argv)
-    if args.selection_protocol not in ('original', 'staged'):
-        raise ValueError(
-            f"selection_protocol 仅支持 original/staged，收到 {args.selection_protocol!r}")
-    args.name = args.name or f'neurotwin_{args.mode}'
+    args.name = args.name or ('HC' if args.mode == 'pretrain' else 'MDD')
     args.condition_group = args.condition_group or condition[args.mode]['condition_group']
     args.condition_arm = args.condition_arm or condition[args.mode]['condition_arm']
     args.split_file = args.split_file or str(Path(args.data_root)/f'subject_split_{args.mode}.json')
-    args.init_weight = args.init_weight or cfg['weights']['initializer']['path']
-    args.pretrained_weight = args.pretrained_weight or cfg['weights']['pretrain']['path']
+    args.pretrained_weight = (args.pretrained_weight
+                              or str(Path(args.checkpoint_dir)/'HC'/'pretrain_best.pt'))
     args.model_arch, args.task_mode, args.bold_source, args.graph_source = 'tfm','next_timepoint','raw','history_fc'
     args.forecast_offsets = '1'
     return args
@@ -304,19 +329,11 @@ def parse_args(argv=None):
 
 def main(args):
     check_seed_separation(args)
-    if args.from_scratch and args.mode != 'pretrain':
-        raise ValueError('--from_scratch 仅用于 HC 预训练')
-    if args.from_scratch:
+    if args.mode == 'pretrain':
         args.freeze_backbone_epochs = 0
         args.unfreeze_last_layers = args.tfm_layers
     if args.cpm_horizon != 32 or args.context_min != 64 or args.context_max != 64 or args.random_context:
         raise ValueError('V2使用固定K64 / H32')
-    if args.probabilistic_fidelity:
-        if not args.probabilistic:
-            raise ValueError('--probabilistic_fidelity 需要 --probabilistic True 组合')
-        if args.long_phase_primary:
-            raise ValueError('--probabilistic_fidelity 禁止与 long_phase_primary 组合'
-                             '（避免混淆振荡来源）')
     torch.set_num_threads(args.num_threads)
     torch.multiprocessing.set_sharing_strategy('file_system')
     set_seed(args.seed)
@@ -326,20 +343,28 @@ def main(args):
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    resume_meta = read_training_state_metadata(args.resume_training_state) if args.resume_training_state else None
+    stage_key = 'pretrain' if args.mode == 'pretrain' else 'finetune'
+    resume_kind, resume_payload = _inspect_resume_file(args.resume) if args.resume else (None, None)
+    resume_meta = resume_payload if resume_kind == 'state' else None
     progress = resume_meta['progress'] if resume_meta else None
-    source = args.init_weight if args.mode == 'pretrain' else args.pretrained_weight
+    ckpt_cfg = resume_payload['config'] if resume_kind == 'checkpoint' else None
     if progress:
         mismatch = _resume_argument_mismatches(progress['study']['args'], vars(args))
         if mismatch:
             raise ValueError(f'续训配置不匹配: {mismatch}')
         base = ConditionStats.from_dict(schema_for(args.condition_group), progress['study']['condition_stats'])
-    elif args.from_scratch:
+    elif ckpt_cfg is not None:
+        if ckpt_cfg['args']['mode'] != args.mode:
+            raise ValueError(
+                f'续训权重阶段为 {ckpt_cfg["args"]["mode"]}，与当前 --mode {args.mode} 不一致；'
+                'HC→MDD 迁移请使用 --pretrained_weight')
+        base = ConditionStats.from_dict(schema_for(args.condition_group), ckpt_cfg['condition']['stats'])
+    elif args.mode == 'pretrain':
         base = None
     else:
-        payload = read_checkpoint(source)['config']['condition']['stats']
+        payload = read_checkpoint(args.pretrained_weight)['config']['condition']['stats']
         base = load_inherited_stats(payload, schema_for(args.condition_group), DEMO_GROUP)
-    loader = build_data_loader(args, base, inherit_all=bool(progress) or (args.mode=='pretrain' and not args.from_scratch))
+    loader = build_data_loader(args, base, inherit_all=bool(resume_kind))
     train_data, val_data = loader.get_train(), loader.get_val()
     stats = loader.get_condition_stats().to_dict()
     bundle = dict(config=ConditioningConfig(
@@ -351,33 +376,50 @@ def main(args):
     if progress and (progress['study']['condition_stats'] != stats or
                      progress['study']['split_hash'] != bundle['split_hash']):
         raise ValueError('续训条件统计量或被试划分不一致')
+    if ckpt_cfg is not None and (ckpt_cfg['condition']['stats'] != stats or
+                                 ckpt_cfg['condition']['split_hash'] != bundle['split_hash']):
+        raise ValueError('续训权重的条件统计量或被试划分不一致')
     model = build_model_from_args(args, device, bundle)
-    migration = (progress['study']['initialization'] if progress else
-                 {'source': 'random_initialization'} if args.from_scratch else
-                 load_initial_weights(model, source, args))
-    if args.query_scales_reset is not None and not progress:
-        reset_query_scales(model, args.query_scales_reset)
-        migration['query_scales_reset'] = float(args.query_scales_reset)
-    if args.probabilistic:
-        criterion = QuantileLoss(
-            segmented_fidelity=bool(args.probabilistic_fidelity),
-            **{k: getattr(args, k) for k in (
-                'lambda_freq', 'lambda_fc', 'lambda_delta', 'lambda_corr',
-                'lambda_local_corr', 'huber_delta', 'local_corr_window',
-                'local_corr_stride')}).to(device)
+    if progress:
+        migration = progress['study']['initialization']
+    elif ckpt_cfg is not None:
+        model.load_state_dict(resume_payload['state_dict'], strict=True)
+        migration = ckpt_cfg.get('initialization', {'source': str(args.resume)})
+    elif args.mode == 'pretrain':
+        migration = {'source': 'random_initialization'}
     else:
-        criterion = ForecastFidelityLoss(
-            **{k:getattr(args,k) for k in load_model_config()['loss']},
-            segmented=bool(args.loss_segmented)).to(device)
+        migration = load_initial_weights(model, args.pretrained_weight, args)
+    criterion = ProbabilisticForecastLoss(
+        a3_loss_kwargs={k: getattr(args, k) for k in load_model_config()['loss']},
+        tr_seconds=args.tr_seconds,
+        lambda_a3=args.lambda_a3,
+        lambda_nll=args.lambda_nll,
+        lambda_es=args.lambda_es,
+        lambda_vs=args.lambda_vs,
+        vs_order=args.vs_order,
+    ).to(device)
+    if ckpt_cfg is not None and isinstance(ckpt_cfg.get('loss_weights'), dict):
+        with torch.no_grad():
+            for name, weight in ckpt_cfg['loss_weights'].items():
+                if name in criterion.fidelity_loss.log_variances and weight > 0:
+                    criterion.fidelity_loss.log_variances[name].fill_(-math.log(2.0 * float(weight)))
     unfrozen = args.freeze_backbone_epochs == 0
     last_layers = args.unfreeze_last_layers
     set_trainability(model,args.mode,unfrozen,last_layers)
-    if args.from_scratch:
+    if args.mode == 'pretrain':
         for p in model.parameters():
             p.requires_grad_(True)
     optimizer = build_optimizer(model,criterion,args)
-    scheduler = build_scheduler(optimizer,args)
-    if progress and progress['backbone_unfrozen'] and not unfrozen:
+    steps_per_epoch = max(1, len(train_data))
+    unfreeze_warmup_epochs = max(0.0, float(getattr(args, 'unfreeze_warmup_epochs', 0)))
+    unfreeze_warmup_steps = int(round(unfreeze_warmup_epochs * steps_per_epoch))
+    scheduler = build_scheduler(
+        optimizer, args, steps_per_epoch=steps_per_epoch,
+        unfreeze_warmup_steps=unfreeze_warmup_steps,
+    )
+    resume_unfrozen = ((progress and progress['backbone_unfrozen'])
+                       or (ckpt_cfg is not None and bool(ckpt_cfg.get('backbone_unfrozen', False))))
+    if resume_unfrozen and not unfrozen:
         set_trainability(model,args.mode,True,last_layers)
         unfreeze_while_preserving_state(model,optimizer,args)
         scheduler.sync_param_groups()
@@ -386,14 +428,24 @@ def main(args):
     ema = ModelEMA(model,args.ema_decay)
     if args.compile and device.type=='cuda':
         model = torch.compile(model,dynamic=True)
-    selector = CheckpointSelector('metric_selection_h32',patience=args.patience)
+    selector = CheckpointSelector('metric_selection_prob',patience=args.patience)
     if progress:
-        run_dir = Path(args.resume_training_state).resolve().parent
-        restored = load_training_state(args.resume_training_state,model=model,criterion=criterion,
+        run_dir = Path(args.resume).resolve().parent
+        restored = load_training_state(args.resume,model=model,criterion=criterion,
             optimizer=optimizer,scheduler=scheduler,scaler=scaler,ema=ema,
             loader_generator=loader.loader_generator,restore_rng=False)
         start, global_step = restored.epoch, restored.global_step
         selector.best,selector.counter = restored.best_metric,restored.patience_counter
+    elif ckpt_cfg is not None:
+        run_dir = Path(args.resume).resolve().parent
+        start = int(ckpt_cfg.get('epoch_1based', int(ckpt_cfg.get('epoch', -1)) + 1))
+        global_step = start * steps_per_epoch
+        if math.isfinite(float(ckpt_cfg.get('val_metric', float('inf')))):
+            selector.best = float(ckpt_cfg['val_metric'])
+        ema.num_updates = global_step
+        scheduler.last_epoch = global_step
+        for group, base_lr, fn in zip(optimizer.param_groups, scheduler.base_lrs, scheduler.lr_lambdas):
+            group['lr'] = base_lr * fn(global_step)
     else:
         run_dir = Path(args.checkpoint_dir)/args.name
         if run_dir.exists():
@@ -402,65 +454,72 @@ def main(args):
             run_dir=Path(f'{run_dir}{index}')
         run_dir.mkdir(parents=True)
         start,global_step=0,0
-    stage_key = 'pretrain' if args.mode=='pretrain' else 'finetune'
     best_name = f'{stage_key}_best.pt'
-    if progress and not (run_dir/best_name).is_file():
-        legacy = run_dir/('base_best.pt' if args.mode=='pretrain' else 'finetuned_best.pt')
-        if legacy.is_file():
-            raise FileNotFoundError(
-                f'续训目录仍使用旧权重名 {legacy.name}；请按 README.md 的权重与状态命名约定改名后再续训')
-        raise FileNotFoundError('续训目录缺少原最佳权重')
+    tb_dir = run_dir / 'tensorboard'
     try:
         from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter(log_dir=str(run_dir/'tensorboard'),purge_step=start if progress else None)
+        writer = SummaryWriter(log_dir=str(tb_dir), purge_step=start if resume_kind else None)
     except ImportError:
         writer = None
     if resume_meta and not selector.should_stop:
         restore_rng_state(resume_meta['rng'])
     label = load_model_config()['_meta']['display_name']
-    print(f'[{label}] {args.mode} | run={run_dir} | K64 H32 | batch={args.batch_size}',flush=True)
+    tb_status = str(tb_dir) if writer is not None else 'disabled(未安装tensorboard)'
+    print(f'[{label}] {args.mode} | run={run_dir} | batch={args.batch_size} | epochs={args.train_epochs} | tb={tb_status}',flush=True)
+    if resume_kind:
+        print(f'[resume:{resume_kind}] from={args.resume} | epoch={start}->{args.train_epochs} '
+              f'| best={selector.best:.4f} | pat={selector.counter}/{selector.patience}', flush=True)
     epoch_limit = start if progress and progress['early_stopped'] else args.train_epochs
-    trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters())
-                        if p.requires_grad]
+    trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters()) if p.requires_grad]
     for epoch in range(start,epoch_limit):
+        epoch_start = monotonic()
         if not unfrozen and epoch>=args.freeze_backbone_epochs:
             set_trainability(model,args.mode,True,last_layers)
             added,names=unfreeze_while_preserving_state(model,optimizer,args)
             scheduler.sync_param_groups()
+            trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters()) if p.requires_grad]
             unfrozen=True;selector.counter=0
-            trainable_params = [p for p in list(model.parameters()) + list(criterion.parameters())
-                                if p.requires_grad]
             print(f'[unfreeze] epoch={epoch+1} added={added} groups={names}',flush=True)
         set_training_mode(model,unfrozen,last_layers)
-        if args.from_scratch:
+        if args.mode == 'pretrain':
             model.train()
         train_data.batch_sampler.set_epoch(epoch)
-        train_values, train_batches = {}, 0
+        train_gen = torch.Generator(device=device).manual_seed(int(args.sample_seed) + epoch * 10007)
+        train_sums = {}
+        n_train_batches = 0
         for batch in tqdm(train_data,desc=f'Epoch {epoch+1}/{args.train_epochs}',leave=False):
             optimizer.zero_grad(set_to_none=True)
             x,target,mask,anchor,cond=forecast_batch(batch,device)
-            with torch.amp.autocast('cuda',enabled=amp):
-                pred,_=model(x,condition=cond,condition_epoch=epoch)
-                loss,terms=criterion(pred,target,mask,anchor)
+            with torch.amp.autocast(device_type=device.type,enabled=amp):
+                pred,aux=model(
+                    x, condition=cond, condition_epoch=epoch,
+                    num_samples=int(args.num_samples),
+                    generator=train_gen,
+                )
+                loss,terms=criterion(
+                    pred, aux['L'], aux['sigma'], target, mask, anchor, x[:, :, 0, -32:],
+                    samples=aux.get('samples'),
+                )
             scaler.scale(loss).backward()
             if args.grad_clip>0:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(trainable_params,args.grad_clip)
+            scale_before = scaler.get_scale() if amp else None
             scaler.step(optimizer);scaler.update()
+            if not amp or scaler.get_scale() >= scale_before:
+                scheduler.step()
             ema.update(model)
             global_step+=1
-            for k, v in terms.items():
-                v = v.detach()
-                train_values[k] = train_values[k] + v if k in train_values else v
-            train_batches += 1
+            n_train_batches+=1
+            for k,v in terms.items():
+                vf=v.float()
+                train_sums[k]=vf if k not in train_sums else train_sums[k]+vf
         eval_model=ema.ema
         metrics=evaluate_tfm(eval_model,val_data,criterion,device,args)
         raw_metrics = evaluate_tfm(model,val_data,criterion,device,args)
-        scheduler.step()
         is_best,score=selector.step(metrics)
-        if not unfrozen:selector.counter=0
-        train_metrics = dict(zip(train_values, torch.stack([
-            value / train_batches for value in train_values.values()]).cpu().tolist()))
+        if not unfrozen or epoch < args.warmup_epochs:selector.counter=0
+        train_metrics={k:float((v/max(n_train_batches,1)).cpu()) for k,v in train_sums.items()}
         meta=dict(args=vars(args),epoch=epoch,epoch_1based=epoch+1,
                   val_metrics=metrics,val_metric=score,condition=bundle,
                   initialization=migration,backbone_unfrozen=unfrozen,
@@ -480,17 +539,21 @@ def main(args):
             for k,v in raw_metrics.items():writer.add_scalar('ValRaw/'+k,v,epoch)
             for k,v in train_metrics.items():writer.add_scalar('Train/'+k,v,epoch)
             for g in optimizer.param_groups:writer.add_scalar('LR/'+g['name'],g['lr'],epoch)
+            for k,v in meta['loss_weights'].items():writer.add_scalar('LossWeight/'+k,v,epoch)
+            writer.add_scalar('Training/best_score',selector.best,epoch)
+            writer.add_scalar('Training/patience_counter',selector.counter,epoch)
+            writer.add_scalar('Training/epoch_seconds',monotonic()-epoch_start,epoch)
             writer.flush()
-        print(f'[Val] epoch={epoch+1} MAE={metrics["metric_mae_h1_32"]:.6f} '
-              f'TemporalPCC={metrics["metric_temporal_pcc_h1_32"]:.6f} score={score:.6f} best={selector.best:.6f}',flush=True)
-        print(f'[Val raw] epoch={epoch+1} MAE={raw_metrics["metric_mae_h1_32"]:.6f} '
-              f'TemporalPCC={raw_metrics["metric_temporal_pcc_h1_32"]:.6f} '
-              f'score={raw_metrics["metric_selection_h32"]:.6f}', flush=True)
-        print('[Val stages] ' + ' | '.join(
-            f'{stage}: MAE={metrics["metric_mae_"+stage]:.6f} '
-            f'RMSE={metrics["metric_rmse_"+stage]:.6f} '
-            f'TemporalPCC={metrics["metric_temporal_pcc_"+stage]:.6f}'
-            for stage in ('h1_8', 'h9_16', 'h17_32', 'h1_32')), flush=True)
+        mark = '*' if is_best else ''
+        train_loss = train_metrics.get('loss_total', float('nan'))
+        print(f'[Epoch {epoch+1}/{args.train_epochs}] train={train_loss:.4f} '
+              f'| score={score:.4f} (best={selector.best:.4f}{mark}) '
+              f'| NLL={metrics["metric_nll"]:.4f} '
+              f'| ES={metrics["metric_energy_score"]:.4f} '
+              f'| VS={metrics["metric_variogram_score"]:.4f} '
+              f'| Cov90={metrics["metric_coverage_90"]:.3f} '
+              f'| MAE={metrics["metric_mae_h1_32"]:.4f} '
+              f'| pat={selector.counter}/{selector.patience}', flush=True)
         if args.save_training_state or progress:
             state=TrainingState(epoch=epoch+1,global_step=global_step,best_metric=selector.best,
                 best_metric_name=selector.metric_key,patience_counter=selector.counter,
@@ -503,7 +566,7 @@ def main(args):
         if stopped:break
     if writer:writer.close()
     print(f'[done] best={run_dir/best_name}',flush=True)
-    if args.mode=='finetune' and args.eval_after_train and start<epoch_limit and not args.probabilistic:
+    if args.mode=='finetune' and args.eval_after_train and start<epoch_limit:
         from analysis.evaluate import evaluate
         evaluate(run_dir/best_name,run_dir/'评估',device=device)
     return run_dir

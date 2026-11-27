@@ -274,7 +274,7 @@ def main():
     # 从实际登记数据根读取图谱，禁止稀疏NETWORK_GROUPS替代完整分组。
     atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
     checks,groups,clinical,reliability=[],[],[],[]
-    for model in ('P0','概率分段保真'):
+    for model in ('P0',):
         for source in ('HC','MDD'):
             c,g,l,r=analyze_reference(root,model,source,atlas)
             checks.extend(c);groups.extend(g);clinical.extend(l);reliability.extend(r)

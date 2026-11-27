@@ -1,75 +1,175 @@
-"""正式配置（P0点预测/概率不确定性）、实际权重身份及HC→MDD迁移。"""
+"""唯一正式配置（无数据增强两阶段B2概率方案）、权重契约校验及HC→MDD迁移。"""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from model import (MODEL_CONFIG, build_model, build_model_from_args, config_value,
-                   contract_fields, load_model_config, verify_checkpoint_contract)
+from model import (MODEL_CONFIG, build_model, build_model_from_args, config_for_mode,
+                   config_value, contract_fields, load_model_config, verify_checkpoint_contract)
+from models.conditioning import ConditioningConfig
 from models.phase_forecast import LocalGlobalPhaseForecast
+from models.tfm import NeuroTwinTFM
 from train import optim
+from utils.condition_schema import DEMO_GROUP, HC_FIELDS, MDD_FIELDS, fit_condition_stats, load_inherited_stats
 
 
-def test_official_configs_and_p0_training_recipe_are_active():
+def test_official_config_is_single_noaug_two_stage_recipe():
     cfg = load_model_config()
-    # 默认配置仍是 P0 点预测；概率不确定性模型是并存的第二份正式配置。
     assert MODEL_CONFIG.name == 'neurotwin.json'
-    assert sorted(p.name for p in MODEL_CONFIG.parent.glob('*.json')) == [
-        'neurotwin.json', 'neurotwin_probabilistic.json']
-    assert 'probabilistic' not in cfg['architecture']
-    assert cfg['architecture']['long_phase_primary'] is True
+    assert sorted(p.name for p in MODEL_CONFIG.parent.glob('*.json')) == ['neurotwin.json']
+    assert 'augmentation' not in cfg
+    for key in ('probabilistic', 'long_phase_primary', 'use_learnable_freq_basis',
+                'multiscale_phase', 'active_dynamic_init', 'local_global_phase', 'future_temporal'):
+        assert key not in cfg['architecture']
+    for key in ('loss_segmented', 'selection_protocol', 'use_a3_loss'):
+        assert key not in cfg['training']
+        assert key not in cfg['loss']
+    assert 'stage' not in cfg['probabilistic'] and 'temporal_ar1' not in cfg['probabilistic']
+    assert cfg['_meta']['display_name'] == '无数据增强两阶段B2概率方案'
     assert cfg['architecture']['context_min'] == cfg['architecture']['context_max'] == 64
     assert cfg['architecture']['cpm_horizon'] == 32
-    assert not {'multiscale_phase', 'active_dynamic_init', 'local_global_phase', 'future_temporal'} & cfg['architecture'].keys()
-    assert cfg['training']['ema_decay'] == .995 and cfg['training']['unfreeze_last_layers'] == 2
-    assert cfg['training']['backbone_lr_scale'] == cfg['training']['cpm_lr_scale'] == .1
-    assert cfg['weights']['initializer']['path'] == cfg['weights']['pretrain']['path']
-    assert cfg['loss'] == dict(lambda_rec=1., lambda_fc=.02, lambda_freq=.02,
-                              lambda_delta=.3, lambda_corr=.2, lambda_local_corr=.03,
-                              huber_delta=1., horizon_weight_start=1., horizon_weight_end=1.5,
-                              local_corr_window=16, local_corr_stride=8)
+    assert cfg['probabilistic'] == dict(
+        cov_rank=8, max_rho=0.98, min_sigma=0.001,
+        num_samples=24, sample_seed=20261010, lambda_a3=1.0, lambda_nll=0.5,
+        lambda_es=1.0, lambda_vs=1.0, vs_order=0.5,
+    )
+    assert cfg['training']['batch_size'] == 64
+    assert cfg['training']['ema_decay'] == .99
+    assert sorted(cfg['training_by_mode']) == ['finetune', 'pretrain']
+    assert cfg['training_by_mode']['pretrain']['backbone_lr_scale'] == 1.0
+    assert cfg['training_by_mode']['pretrain']['cpm_lr_scale'] == 1.0
+    assert cfg['training_by_mode']['pretrain']['freeze_backbone_epochs'] == 0
+    assert cfg['training_by_mode']['finetune']['train_epochs'] == 40
+    assert cfg['training_by_mode']['finetune']['backbone_lr_scale'] == .15
+    assert cfg['training_by_mode']['finetune']['cpm_lr_scale'] == .2
+    assert cfg['training_by_mode']['finetune']['unfreeze_last_layers'] == 2
+    assert sorted(cfg['weights']) == ['finetune', 'pretrain']
+    assert cfg['loss'] == dict(lambda_rec=1., lambda_fc=.1, lambda_freq=.05, lambda_dfc=.08,
+                               lambda_delta=.3, lambda_corr=.2, lambda_local_corr=.03,
+                               huber_delta=1., local_corr_window=16, local_corr_stride=8,
+                               dfc_window=8, dfc_stride=4)
 
 
-def test_contract_rejects_loss_and_training_drift():
+def test_contract_rejects_loss_and_probabilistic_drift():
     cfg = load_model_config()
-    args = SimpleNamespace(**{name: config_value(cfg, path) for path, name in contract_fields(cfg)},
-                           mode='finetune', condition_group='mdd8', condition_arm='cat',
-                           augmentation=cfg['augmentation'])
+    mode_cfg = config_for_mode(cfg, 'finetune')
+    base = {name: config_value(mode_cfg, path) for path, name in contract_fields(mode_cfg)}
+    args = SimpleNamespace(**base, mode='finetune', condition_group='mdd8', condition_arm='cat')
     verify_checkpoint_contract(args, cfg)
-    args.lambda_delta = .25
+
+    drifted = SimpleNamespace(**vars(args))
+    drifted.lambda_delta = .25
     with pytest.raises(ValueError, match='lambda_delta'):
-        verify_checkpoint_contract(args, cfg)
+        verify_checkpoint_contract(drifted, cfg)
+
+    drifted_dfc = SimpleNamespace(**vars(args))
+    drifted_dfc.lambda_dfc = .02
+    with pytest.raises(ValueError, match='lambda_dfc'):
+        verify_checkpoint_contract(drifted_dfc, cfg)
+
+    drifted_rank = SimpleNamespace(**vars(args))
+    drifted_rank.cov_rank = 4
+    with pytest.raises(ValueError, match='cov_rank'):
+        verify_checkpoint_contract(drifted_rank, cfg)
+
+    drifted_nll = SimpleNamespace(**vars(args))
+    drifted_nll.lambda_nll = 0.1
+    with pytest.raises(ValueError, match='lambda_nll'):
+        verify_checkpoint_contract(drifted_nll, cfg)
+
+    drifted_samples = SimpleNamespace(**vars(args))
+    drifted_samples.num_samples = 8
+    with pytest.raises(ValueError, match='num_samples'):
+        verify_checkpoint_contract(drifted_samples, cfg)
+
+    wrong_arm = SimpleNamespace(**vars(args))
+    wrong_arm.condition_arm = 'demo'
+    with pytest.raises(ValueError, match='condition_arm'):
+        verify_checkpoint_contract(wrong_arm, cfg)
 
 
-@pytest.mark.parametrize('role', ['pretrain', 'finetune'])
-def test_actual_v2_best_strict_load_and_forward(role):
+def test_adopted_b2_checkpoint_strict_load_and_pending_registry(tmp_path):
     torch.set_num_threads(1)
-    model, cfg = build_model(mode=role)
-    with torch.no_grad():
-        prediction, info = model(torch.randn(1, 116, 1, 64), return_tokens=True)
-    assert prediction.shape == (1, 116, 32) and torch.isfinite(prediction).all()
-    assert info['history_tokens'].shape == (1, 116, 8, 256)
-    assert info['phase_features'].shape == (1, 116, 32, 256)
-    assert isinstance(model.phase_forecast, LocalGlobalPhaseForecast)
-    assert model.cpm_head.future_temporal is not None
-    assert cfg['weights'][role]['epoch'] == (150 if role == 'pretrain' else 2)
+    with pytest.raises(FileNotFoundError, match='尚未登记'):
+        build_model(mode='pretrain')
 
-
-def test_hc_mdd_transfer_rejects_missing_shared_condition_weight(monkeypatch):
     cfg = load_model_config()
-    root = MODEL_CONFIG.parent.parent
-    hc, mdd = [root/cfg['weights'][role]['path'] for role in ('pretrain', 'finetune')]
-    source, destination = optim.read_checkpoint(hc), optim.read_checkpoint(mdd)
-    args = SimpleNamespace(**destination['config']['args'])
-    model = build_model_from_args(args, 'cpu', destination['config']['condition'])
-    report = optim.load_initial_weights(model, hc, args)
-    assert report['new_initialized'] and all(k.startswith('conditioner.') for k in report['new_initialized'])
-    corrupted = {**source, 'state_dict': dict(source['state_dict'])}
-    shared = next(k for k in corrupted['state_dict'] if k.startswith('conditioner.demo.'))
-    del corrupted['state_dict'][shared]
-    monkeypatch.setattr(optim, 'read_checkpoint', lambda _: corrupted)
-    with pytest.raises(ValueError, match='未登记参数'):
-        optim.load_initial_weights(model, hc, args)
+    mode_cfg = config_for_mode(cfg, 'pretrain')
+    base = {name: config_value(mode_cfg, path) for path, name in contract_fields(mode_cfg)}
+    args = SimpleNamespace(**base, mode='pretrain', condition_group='hc3', condition_arm='demo')
+    values = np.array([[1, 20, 12], [2, 30, 16], [1, 40, 14]], dtype=float)
+    stats = fit_condition_stats(HC_FIELDS, values, np.ones_like(values), np.arange(3))
+    cond_cfg = ConditioningConfig(group='hc3', arm='demo').to_dict()
+    bundle = dict(config=cond_cfg, stats=stats.to_dict(), meta={'layout_hash': None})
+    model = build_model_from_args(args, torch.device('cpu'), bundle)
+    bundle['meta']['layout_hash'] = model.conditioner.layout()['layout_hash']
+
+    ckpt_path = tmp_path / 'b2_hc.pt'
+    optim.save_checkpoint(ckpt_path, model, dict(args=vars(args), condition=bundle))
+
+    with pytest.raises(ValueError, match='SHA256'):
+        build_model(mode='pretrain', checkpoint_path=ckpt_path, verify_hash=True)
+
+    loaded, loaded_cfg = build_model(mode='pretrain', checkpoint_path=ckpt_path, verify_hash=False)
+    cond = dict(cond_z=torch.zeros(1, 3), cond_code=torch.ones(1, 3, dtype=torch.long), cond_mask=torch.ones(1, 3))
+    with torch.no_grad():
+        prediction, info = loaded(torch.randn(1, 116, 1, 64), condition=cond, return_tokens=True, num_samples=24)
+    assert prediction.shape == (1, 116, 32) and torch.isfinite(prediction).all()
+    assert info['L'].shape == (1, 32, 116, 8) and info['sigma'].shape == (1, 32, 116)
+    assert info['samples'].shape == (1, 24, 116, 32)
+    assert isinstance(loaded.phase_forecast, LocalGlobalPhaseForecast)
+    assert hasattr(loaded, 'cov_head')
+    assert loaded_cfg['_meta']['display_name'] == '无数据增强两阶段B2概率方案'
+
+
+def test_hc_mdd_transfer_strict_b2_only_and_rejects_missing_params(tmp_path, monkeypatch):
+    cfg = load_model_config()
+    pre_cfg = config_for_mode(cfg, 'pretrain')
+    pre_base = {name: config_value(pre_cfg, path) for path, name in contract_fields(pre_cfg)}
+    pre_base.update(num_rois=6, tfm_dim=16, tfm_layers=1, tfm_heads=2, cpm_layers=1,
+                    multiscale_channels=8, cov_rank=4, mode='pretrain',
+                    condition_group='hc3', condition_arm='demo')
+    hc_args = SimpleNamespace(**pre_base)
+
+    hc_vals = np.array([[1, 20, 12], [2, 30, 16], [1, 40, 14]], dtype=float)
+    hc_stats = fit_condition_stats(HC_FIELDS, hc_vals, np.ones_like(hc_vals), np.arange(3))
+    hc_cond_cfg = ConditioningConfig(group='hc3', arm='demo', d_demo=4, d_new=4, cond_dim=8, h_delta=12)
+    hc_bundle = dict(config=hc_cond_cfg.to_dict(), stats=hc_stats.to_dict(), meta={'layout_hash': None})
+    hc_model = build_model_from_args(hc_args, 'cpu', hc_bundle)
+    hc_bundle['meta']['layout_hash'] = hc_model.conditioner.layout()['layout_hash']
+    hc_path = tmp_path / 'b2_hc.pt'
+    optim.save_checkpoint(hc_path, hc_model, dict(args=vars(hc_args), condition=hc_bundle))
+
+    mdd_vals = np.array([
+        [1, 20, 12, 1, 12.0, 0, 20.0, 10.0],
+        [2, 30, 16, 2, 24.0, 1, 24.0, 14.0],
+        [1, 40, 14, 0, 36.0, 2, 18.0, 12.0],
+    ], dtype=float)
+    mdd_stats = load_inherited_stats(hc_stats.to_dict(), MDD_FIELDS, list(DEMO_GROUP))
+    mdd_stats.fit(mdd_vals, np.ones_like(mdd_vals), np.arange(3),
+                  only_fields=[s.name for s in MDD_FIELDS if s.name not in DEMO_GROUP])
+    mdd_cond_cfg = ConditioningConfig(group='mdd8', arm='cat', d_demo=4, d_new=4, cond_dim=8, h_delta=12)
+    mdd_bundle = dict(config=mdd_cond_cfg.to_dict(), stats=mdd_stats.to_dict(), meta={'layout_hash': None})
+    mdd_args = SimpleNamespace(**{**pre_base, 'mode': 'finetune', 'condition_group': 'mdd8', 'condition_arm': 'cat'})
+    mdd_model = build_model_from_args(mdd_args, 'cpu', mdd_bundle)
+
+    report = optim.load_initial_weights(mdd_model, hc_path, mdd_args)
+    assert report['new_initialized']
+    assert all(k.startswith('conditioner.') for k in report['new_initialized'])
+
+    source = optim.read_checkpoint(hc_path)
+    for bad_prefix in ('conditioner.demo.', 'cov_head.'):
+        corrupted = {**source, 'state_dict': dict(source['state_dict'])}
+        victim = next(k for k in corrupted['state_dict'] if k.startswith(bad_prefix))
+        del corrupted['state_dict'][victim]
+        monkeypatch.setattr(optim, 'read_checkpoint', lambda _: corrupted)
+        if bad_prefix == 'cov_head.':
+            with pytest.raises(ValueError):
+                optim.load_initial_weights(mdd_model, hc_path, mdd_args)
+        else:
+            with pytest.raises(ValueError, match='未登记参数'):
+                optim.load_initial_weights(mdd_model, hc_path, mdd_args)
 
 
 def test_incomplete_or_old_structure_checkpoint_is_rejected(tmp_path):

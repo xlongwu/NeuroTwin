@@ -434,7 +434,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     device = torch.device(ns.device) if ns.device else torch.device(
         'cuda:0' if torch.cuda.is_available() else 'cpu')
     model, args, bundle = load_model_checkpoint(ns.ckpt, device)
-    data_root = Path(ns.data_root) if ns.data_root else Path(args.data_root)
+    from model import resolve_checkpoint_data_paths
+    resolve_checkpoint_data_paths(args, data_root=ns.data_root)
+    data_root = Path(args.data_root)
     set_seed(int(args.seed))
 
     if ns.group == 'mdd':

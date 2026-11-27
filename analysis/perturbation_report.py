@@ -67,9 +67,8 @@ def summarize_cell(folder):
     meta=json.loads((folder/'身份.json').read_text())
     first=load_npz(folder/'单元_000_结果.npz')
     labels=[];values=[];reliability=[];rows=[];curves=[]
-    metrics=('短程绝对响应','长程PSD变化','长程FC变化','长程区间宽度变化')
+    metrics=('短程绝对响应','长程PSD变化','长程FC变化')
     base={'模型':meta['来源权重']['模型'],'来源权重队列':meta['来源权重']['队列'],'目标队列':meta['目标队列']}
-    if base['模型']=='P0': metrics=tuple(value for value in metrics if value!='长程区间宽度变化')
     for path in sorted(folder.glob('单元_*_结果.npz')):
         data=load_npz(path)
         if not np.array_equal(data['subjects'],first['subjects']): raise ValueError('I3输入单元的被试未对齐')
@@ -176,7 +175,7 @@ def main():
     write_csv(out/'表格/AAL脑区空间坐标.csv',[{'ROI':r,'MNI_x':x[0],'MNI_y':x[1],'MNI_z':x[2]}
                                         for r,x in zip(atlas['micro命名'],coordinates)])
     reliability=[];curves=[];group_rows=[];convergence=[];counterfactual=[];asymmetry_rows=[]
-    for model in ('P0','概率分段保真'):
+    for model in ('P0',):
         for source in ('HC','MDD'):
             cells={};asymmetries={}
             for cohort in ('HC','MDD'):
@@ -186,7 +185,7 @@ def main():
                 asymmetries[cohort]=network_asymmetry(folder,atlas)
                 cf=load_npz(folder/'反事实条件响应.npz')
                 for j,(metric,region) in enumerate(cf['labels']):
-                    if model=='P0' and metric=='长程区间宽度变化': continue
+                    if metric=='长程区间宽度变化': continue
                     counterfactual.append({'模型':model,'来源权重队列':source,'目标队列':cohort,
                        '目标模板队列':str(cf['template']),'指标':metric,'网络':region,
                        '均值':np.nanmean(cf['mean_markers'][:,j]),'ICC':cf['marker_icc'][j],

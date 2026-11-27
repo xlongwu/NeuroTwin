@@ -89,7 +89,9 @@ def main(argv: Optional[List[str]]=None) -> None:
     logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s')
     device = torch.device(ns.device) if ns.device else torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     model, args, bundle = load_model_checkpoint(ns.ckpt, device)
-    data_root = Path(ns.data_root) if ns.data_root else Path(args.data_root)
+    from model import resolve_checkpoint_data_paths
+    resolve_checkpoint_data_paths(args, data_root=ns.data_root)
+    data_root = Path(args.data_root)
     set_seed(int(args.seed))
     loader = _build_loader_with_condition(args, ns.group, data_root, ns.context_length, ns.batch_size, ns.num_workers, condition_loader_kwargs(args, bundle))
     subjects = get_split_subjects(loader, ns.split)

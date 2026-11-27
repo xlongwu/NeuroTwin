@@ -171,6 +171,7 @@ def save_training_state(path: os.PathLike | str, *, model, criterion, optimizer,
             'scaler': scaler.state_dict(),
             'ema_present': ema is not None,
             'ema_decay': None if ema is None else float(ema.decay),
+            'ema_num_updates': None if ema is None else int(getattr(ema, 'num_updates', 0)),
         }, ensure_ascii=False, sort_keys=True, allow_nan=False),
         'model': _unwrap(model).state_dict(),
         'criterion': criterion.state_dict(),
@@ -250,6 +251,11 @@ def load_training_state(path: os.PathLike | str, *, model, criterion, optimizer,
     loader_generator.set_state(payload['loader_generator'])
     if ema is not None:
         ema.ema.load_state_dict(payload['ema'], strict=True)
+        ema.num_updates = int(
+            plain.get('ema_num_updates')
+            if plain.get('ema_num_updates') is not None
+            else plain['progress']['global_step']
+        )
 
     if restore_rng:
         restore_rng_state(plain['rng'])

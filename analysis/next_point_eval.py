@@ -9,7 +9,7 @@ import torch
 from tqdm import tqdm
 
 from main import build_data_loader, condition_loader_kwargs, forecast_batch
-from train.forecast_metrics import H32_STAGE_LABELS, h32_stage_metrics
+from train.forecast_metrics import H32_STAGE_LABELS, h32_stage_metrics, network_spectral_metrics
 from utils.common import split_label
 
 EPS=1e-8
@@ -450,7 +450,8 @@ def run_inference(model,data_loader,device,save_history=False):
         x,target,mask,anchor,cond=forecast_batch(batch,device)
         pred,_=model(x,condition=cond)
         for name,tensor in dict(pred=pred,target=target,mask=mask,anchor=anchor,
-                                previous=x[:,:,0,-2],history_mean=x[:,:,0].mean(-1)).items():
+                                previous=x[:,:,0,-2],history_mean=x[:,:,0].mean(-1),
+                                history_tail=x[:,:,0,-32:]).items():
             chunks[name].append(tensor.float().cpu().numpy())
         if save_history:
             chunks['history'].append(x[:, :, 0, :].float().cpu().numpy())
@@ -490,23 +491,43 @@ def evaluate_split(model,data_loader,args,device,out_dir,split,ar1=None,save_arr
     out_dir=Path(out_dir);out_dir.mkdir(parents=True,exist_ok=True)
     tables=out_dir/'表格';tables.mkdir(exist_ok=True)
     data=run_inference(model,data_loader,device,save_history=save_arrays)
+    history_tail=data.pop('history_tail')
     pred,target,mask,anchor,subjects=(data[k] for k in ('pred','target','mask','anchor','subjects'))
     labels=[f'H{i}' for i in range(1,args.cpm_horizon+1)]
     steps=per_task_head_metrics(pred,target,mask,anchor)
     stages={k:v.numpy() for k,v in h32_stage_metrics(
         torch.as_tensor(pred),torch.as_tensor(target),torch.as_tensor(mask),
         torch.as_tensor(anchor),include_local=True).items()}
+    net_spec={k:v.numpy() for k,v in network_spectral_metrics(
+        torch.as_tensor(pred),torch.as_tensor(target),torch.as_tensor(mask),
+        torch.as_tensor(history_tail),tr_seconds=float(getattr(args, 'tr_seconds', 2.0)),
+        dfc_window=int(getattr(args, 'dfc_window', 8)),
+        dfc_stride=int(getattr(args, 'dfc_stride', 4))).items()}
+    subj_codes, subj_inv = np.unique(subjects, return_inverse=True)
+    net_spec_summary={}
+    for metric_name, vals in net_spec.items():
+        ok=np.isfinite(vals)
+        if not ok.any(): continue
+        subj_vals=_subject_mean(vals[ok], subj_inv[ok])
+        net_spec_summary[metric_name]={
+            'mean':float(subj_vals.mean()),'std':float(subj_vals.std()),
+            'median':float(np.median(subj_vals)),'task_mean':float(vals[ok].mean()),
+            'n_tasks':int(ok.sum()),'n_subjects':int(len(subj_vals)),
+        }
     report=dict(protocol=dict(model='V2',horizon=args.cpm_horizon,
         context_length=args.eval_context_length,split=split,
         mode=args.mode, tr_seconds=getattr(args, 'tr_seconds', 2.),
         calibration_length=args.calibration_length,
+        dfc_window=int(getattr(args, 'dfc_window', 8)),
+        dfc_stride=int(getattr(args, 'dfc_stride', 4)),
         checkpoint=checkpoint_identity, split_hash=split_identity,
         n_subjects=len(np.unique(subjects)),n_anchors=len(subjects),
         aggregation='per anchor → within subject mean → equal subject mean',
         normalization='Raw first-32TR calibration; context-only RevIN',
         pcc='spatial PCC along ROI at each horizon; temporal PCC along time within each stage'),
         horizon_metrics=aggregate_columns(steps,subjects,labels),
-        trajectory_metrics=aggregate_columns(stages,subjects,H32_STAGE_LABELS))
+        trajectory_metrics=aggregate_columns(stages,subjects,H32_STAGE_LABELS),
+        network_spectral_metrics=net_spec_summary)
     baselines=_trajectory_baselines(anchor,data['previous'],ar1,args.cpm_horizon,data['history_mean'])
     # trend 保留为可解释的外推对照；Persistence/历史均值/AR(1) 与模型共用锚点。
     report['baselines']={}

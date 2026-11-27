@@ -26,7 +26,7 @@ def test_multiscale_temporal_blocks_are_causal_and_latest_state_is_used():
     x = torch.randn(2, 4, 64)
     altered = x.clone(); altered[..., 41:] += 20
     for before, after in zip(encoder.temporal_features(x), encoder.temporal_features(altered)):
-        torch.testing.assert_close(before[:, :41], after[:, :41], rtol=0, atol=0)
+        torch.testing.assert_close(before[..., :41], after[..., :41], rtol=0, atol=0)
     assert not torch.allclose(encoder(x), encoder(altered))
 
 
@@ -35,11 +35,10 @@ def test_causal_window_linear_matches_conv_values_and_gradients(dilation):
     from torch.nn import functional as F
     torch.manual_seed(2024)
     block = CausalTemporalBlock(8, dilation).double()
-    x = torch.randn(2, 64, 8, dtype=torch.float64, requires_grad=True)
+    x = torch.randn(2, 8, 64, dtype=torch.float64, requires_grad=True)
     actual = block(x)
-    normed = block.norm(x)
-    reference = x + block.mix(F.silu(block.conv(
-        F.pad(normed.transpose(1, 2), (2*dilation, 0))))).transpose(1, 2)
+    normed = block.norm(x.transpose(1, 2)).transpose(1, 2)
+    reference = x + block.mix(F.silu(block.conv(F.pad(normed, (2*dilation, 0)))))
     torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
     inputs = (x, *block.parameters())
     ga = torch.autograd.grad(actual.square().mean(), inputs, retain_graph=True)
@@ -90,7 +89,9 @@ def test_fusion_is_in_one_revin_space_and_interfaces_remain_compatible():
     pred, aux = m(x, return_tokens=True)
     norm_hook.remove(); head_hook.remove()
     assert calls == ['norm', 'denorm']
-    normalized = head_outputs[0] + aux['oscillation_gate']*aux['oscillation_pred']
+    alpha = m._horizon_alpha(head_outputs[0][0] if isinstance(head_outputs[0], tuple) else head_outputs[0])
+    head_out = head_outputs[0][0] if isinstance(head_outputs[0], tuple) else head_outputs[0]
+    normalized = alpha * head_out + (1 - alpha) * aux['oscillation_pred'] + aux['oscillation_gate'] * aux['oscillation_pred']
     expected = m.rev_norm(normalized[..., None], 'denorm', stats=aux['norm_stats']).squeeze(-1)
     torch.testing.assert_close(pred, expected)
     assert pred.shape == (2, 4, 32) and aux['phase_features'].shape == (2, 4, 32, 16)
@@ -116,9 +117,10 @@ def test_weighted_all_horizon_loss_and_partial_mask_normalization():
 def test_local_pcc_uses_three_overlapping_sixteen_tr_windows():
     cfg = load_model_config()['loss']
     p, target, mask = torch.randn(2, 3, 32), torch.randn(2, 3, 32), torch.ones(2, 32)
-    _, terms = ForecastFidelityLoss(**cfg)(p, target, mask, torch.zeros(2, 3))
+    hist = torch.randn(2, 3, 32)
+    _, terms = ForecastFidelityLoss(**cfg)(p, target, mask, torch.zeros(2, 3), history_tail=hist)
     expected = torch.stack([temporal_pcc_loss(p[..., s:s+16], target[..., s:s+16], mask[:, s:s+16])
                             for s in (0, 8, 16)]).mean()
     torch.testing.assert_close(terms['loss_local_corr'], expected)
     args = parse_args(['--mode', 'finetune'])
-    assert args.selection_corr_weight == .15 and args.augmentation['scale_std'] == 0
+    assert not hasattr(args, 'augmentation') and args.cov_rank == 8 and args.num_samples == 24

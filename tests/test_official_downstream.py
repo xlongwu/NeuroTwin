@@ -31,7 +31,6 @@ def test_one_fixed_anchor_per_subject_without_reordering():
     assert first_anchor_indices(view) == [0, 2]
 
 
-def test_point_model_and_probabilistic_median_shapes():
-    pred = torch.arange(48.).reshape(2, 2, 4, 3)
-    assert torch.equal(point(pred), pred[..., 1])
-    assert torch.equal(point(pred[..., 0]), pred[..., 0])
+def test_point_model_shape_passthrough():
+    pred = torch.arange(16.).reshape(2, 2, 4)
+    assert torch.equal(point(pred), pred)

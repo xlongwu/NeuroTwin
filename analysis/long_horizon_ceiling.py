@@ -13,16 +13,15 @@ from threadpoolctl import threadpool_limits
 
 from analysis import next_point_eval as npe
 from analysis.official_inference import COHORTS, cached_inference, checked_loader, load_official
-from analysis.probabilistic_eval import quantile_permutation
-from model import ROOT, load_model_checkpoint
+from model import ROOT
 from train.forecast_metrics import H32_STAGE_LABELS, _pcc, h32_stage_metrics
 from utils.common import set_seed
 from utils.condition_schema import file_sha256
 
-DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性上限诊断_20261116'
-SOURCE = ROOT / 'results/模型优化/概率分段保真_全量_20261116/评价'
-PLAN = ROOT / '废弃方案与文件/docs/方案计划/长程可预测性上限诊断方案.md'
-ARMS = {'P0': 'P0对照', '概率分段保真': '概率保真', '历史纯概率': '纯概率'}
+DEFAULT_OUT = ROOT / 'results/训练数据分析/长程可预测性上限诊断'
+SOURCE = ROOT / 'results/模型优化/正式模型_评价'
+PLAN = ROOT / 'docs/方案计划/neurotwin改进方案.md'
+ARMS = {'P0': 'P0对照'}
 LAMBDAS = (0.1, 1., 10., 100.)
 FILTERS = ('原始', '主带0.01至0.1Hz', '敏感带0.01至0.08Hz',
            '敏感带0.01至0.15Hz', '高斯平滑1TR', '高斯平滑2TR')
@@ -243,23 +242,7 @@ def raw_regression(pred: np.ndarray, data: dict, registered: dict, key: str,
 
 
 def load_arm(name: str, cohort: str, device: str, batch_size: int):
-    if name != '历史纯概率':
-        return load_official(name, cohort, device, batch_size)
-    # 存档仅历史对照；按登记SHA定位存档副本，不修改正式配置。
-    archive = ROOT / '废弃方案与文件/configs/archive/neurotwin_probabilistic_superseded_20261115.json'
-    cfg = json.loads(archive.read_text())
-    weight = cfg['weights'][COHORTS[cohort]]
-    checkpoint = ROOT / '废弃方案与文件' / weight['path']
-    if file_sha256(checkpoint) != weight['sha256']:
-        raise ValueError('历史纯概率权重SHA256与存档登记不一致')
-    model, args, bundle = load_model_checkpoint(checkpoint, device)
-    args.data_root, args.split_file = str(ROOT / args.data_root), str(ROOT / args.split_file)
-    args.num_workers, args.persistent_workers, args.eval_batch_size = 0, False, batch_size
-    identity = {'模型': name, '队列': cohort, '身份': '历史对照',
-                '权重': checkpoint.relative_to(ROOT).as_posix(), '权重SHA256': weight['sha256'],
-                '划分哈希': bundle['split_hash'], '运行设备': device,
-                '训练seed': args.seed, '采样seed': args.sampling_seed}
-    return model, args, bundle, identity
+    return load_official(name, cohort, device, batch_size)
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -387,7 +370,7 @@ def diagnose_cohort(cohort: str, ns, atlas, tables: dict) -> dict:
         set_seed(arm_args.seed)
         print(f'[{cohort}] 推理{ name }', flush=True)
         data = cached_inference(model, arm_args, arm_bundle, arm_identity, 'test', ns.device,
-                                ns.out_dir / '中间产物', include_unsorted=name != 'P0')
+                                ns.out_dir / '中间产物')
         for key in ('subjects', 'cutoff', 'target', 'mask', 'anchor'):
             if not np.array_equal(data[key], reference[key]):
                 raise ValueError(f'官方锚点/数据尺度不一致：{name}/{key}')
@@ -398,15 +381,7 @@ def diagnose_cohort(cohort: str, ns, atlas, tables: dict) -> dict:
             raise ValueError('登记评价身份不一致')
         result['来源'].append({**arm_identity, '评价文件': source_path.relative_to(ROOT).as_posix(),
                                '评价文件SHA256': file_sha256(source_path)})
-        views = [(name if name == 'P0' else name+'排序中位数',
-                  data['pred'] if name == 'P0' else data['pred'][..., 1], 'trajectory_metrics')]
-        if name == '概率分段保真':
-            permutation = quantile_permutation(data['unsorted'])
-            if permutation['median_channel'] != registered['quantile_permutation']['median_channel']:
-                raise ValueError('真中位数通道与登记不一致')
-            result['分位通道'] = permutation
-            views.append((name+'真中位数通道', data['unsorted'][..., permutation['median_channel']],
-                          'trajectory_metrics_true_median'))
+        views = [(name, data['pred'], 'trajectory_metrics')]
         for view, point, metric_key in views:
             result['原始口径回归'][view] = raw_regression(point, data, registered, metric_key)
             result['方法'][view] = score_prediction(view, point, data, cohort, atlas, tables, args.tr_seconds)
@@ -446,10 +421,10 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
         plt.close(fig)
         frame = pd.DataFrame(tables['逐时距指标'])
         fig, axes = plt.subplots(1, len(results), figsize=(5*len(results), 3.6), squeeze=False)
-        names = ['P0', '概率分段保真排序中位数', '历史纯概率排序中位数', '群体岭回归']
+        names = ['P0', '群体岭回归']
         for ax, cohort in zip(axes[0], results):
-            for name, color, label in zip(names, ['#4169e1', '#ff8c01', '#888888', '#e27a54'],
-                                           ['P0', 'Fidelity median', 'Historical median', 'Population ridge']):
+            for name, color, label in zip(names, ['#4169e1', '#e27a54'],
+                                           ['Baseline', 'Population ridge']):
                 selected = frame[(frame['队列'] == cohort) & (frame['方法'] == name) & (frame['口径'] == '原始')]
                 ax.plot(selected['时距'], selected['spatial_pcc'], label=label, color=color)
             ax.set(title=cohort, xlabel='Horizon (TR)', ylabel='Spatial PCC', ylim=(-.05, 1.02))
@@ -458,7 +433,7 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
         fig.tight_layout()
         fig.savefig(out / '图片/逐时距空间相关对照.pdf')
         plt.close(fig)
-        labels = ['P0', 'Fidelity median', 'Historical median', 'Population ridge']
+        labels = ['Baseline', 'Population ridge']
         stage = pd.DataFrame(tables['分阶段频带指标'])
         fig, axes = plt.subplots(1, len(results), figsize=(5*len(results), 4), squeeze=False)
         for ax, cohort in zip(axes[0], results):
@@ -468,7 +443,7 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
             for (i, j), value in np.ndenumerate(grid):
                 ax.text(j, i, f'{value:.3f}', ha='center', va='center', fontsize=8,
                         color='white' if abs(value) > .6 else 'black')
-            ax.set(title=cohort, xticks=range(4), xticklabels=labels, yticks=range(6),
+            ax.set(title=cohort, xticks=range(len(names)), xticklabels=labels, yticks=range(6),
                    yticklabels=['Raw', '0.01–0.10 Hz', '0.01–0.08 Hz', '0.01–0.15 Hz', 'Gaussian σ=1 TR', 'Gaussian σ=2 TR'])
             ax.tick_params(axis='x', rotation=28)
         fig.subplots_adjust(left=.15, right=.86, bottom=.25, wspace=.7)
@@ -493,7 +468,7 @@ def make_figures(out: Path, tables: dict, results: dict) -> None:
                 for edge in edges[:-1]:
                     ax.axvline(edge-.5, color='white', lw=.5)
                 ax.set(title=f'{cohort}: '+('raw' if row == 0 else '0.01–0.10 Hz'),
-                       xticks=centers, xticklabels=NETWORKS, yticks=range(4), yticklabels=labels)
+                       xticks=centers, xticklabels=NETWORKS, yticks=range(len(names)), yticklabels=labels)
         fig.subplots_adjust(left=.15, right=.86, wspace=.65, hspace=.6)
         fig.colorbar(im, ax=list(axes.flat), label='H17–32 temporal PCC', shrink=.7)
         fig.savefig(out / '图片/长程脑区相关分布.pdf', bbox_inches='tight')

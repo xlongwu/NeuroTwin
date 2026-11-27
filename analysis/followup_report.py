@@ -2,9 +2,10 @@
 import argparse
 import json
 import os
+import tempfile
 from pathlib import Path
 
-os.environ.setdefault('MPLCONFIGDIR','/tmp/neurotwin-followup-mpl')
+os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-followup-mpl'))
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -36,10 +37,10 @@ def plots(out):
     p1=read_table(out,'常模偏离组间检验.csv')
     if p1 is not None and not p1.empty:
         regions=['全脑','DMN','FN','SN','LN','DAN','SMN','VN']
-        markers=['历史_lag1','历史_ACW50','相位reliability','oscillation_gate','PSD形状偏离','FC偏离','长程区间宽度']
-        fig,axes=plt.subplots(2,2,figsize=(12,7),layout='constrained')
+        markers=['历史_lag1','历史_ACW50','相位reliability','oscillation_gate','PSD形状偏离','FC偏离']
+        fig,axes=plt.subplots(1,2,figsize=(12,4),layout='constrained')
         cmap=plt.get_cmap('RdBu_r').copy();cmap.set_bad('#dddddd')
-        for ax,(model,source) in zip(axes.flat,[(m,c) for m in ('P0','概率分段保真') for c in ('HC','MDD')]):
+        for ax,(model,source) in zip(axes.flat,[(m,c) for m in ('P0',) for c in ('HC','MDD')]):
             sub=p1[(p1['模型']==model)&(p1['来源权重队列']==source)]
             sub=sub[sub['分析层级']=='标记常模']
             matrix=sub.pivot(index='标记',columns='脑区或网络',values='偏相关r').reindex(index=markers,columns=regions)
@@ -50,8 +51,8 @@ def plots(out):
         fig.savefig(out/'图片/跨权重常模偏离网络效应.pdf',bbox_inches='tight');plt.close(fig)
     p4=read_table(out,'P4_线性探针与独立临床预测.csv')
     if p4 is not None and not p4.empty and '相对静态FC差值' in p4:
-        fig,axes=plt.subplots(2,2,figsize=(12,9),layout='constrained')
-        for ax,(model,source) in zip(axes.flat,[(m,c) for m in ('P0','概率分段保真') for c in ('HC','MDD')]):
+        fig,axes=plt.subplots(1,2,figsize=(12,5),layout='constrained')
+        for ax,(model,source) in zip(axes.flat,[(m,c) for m in ('P0',) for c in ('HC','MDD')]):
             sub=p4[(p4['模型']==model)&(p4['来源权重队列']==source)&(p4['目标']=='HAMD')&
                    p4['协变量调整'].fillna(False)&(p4['状态']=='完成')]
             if sub.empty: ax.set_visible(False);continue
@@ -68,7 +69,7 @@ def plots(out):
         identity=json.loads((out/'中间产物/阶段一/P0_HC/身份_标记.json').read_text())
         atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
         order=atlas.sort_values('对应网络',kind='stable')['micro命名'].tolist()
-        for model in ('P0','概率分段保真'):
+        for model in ('P0',):
             for kind in ('平移','缩放','相位置乱'):
                 select=curves[(curves['模型']==model)&(curves['类型']==kind)&(curves['指标']=='短程绝对响应')&curves['输入单元'].isin(order)]
                 maximum=select['被试等权均值'].max()

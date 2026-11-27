@@ -1,6 +1,6 @@
 """用户授权后的阶段2/3持久接续；等待第一阶段全量归档，不改变预登记门槛。
 
-在持久tmux内运行：python -m analysis.continue_analysis --point_device cuda:0 --probability_device cuda:1
+在持久tmux内运行：python -m analysis.continue_analysis --point_device cuda:0
 """
 import argparse
 from datetime import datetime
@@ -19,7 +19,6 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir',type=Path,default=ROOT/'results/可解释与病理分析_20261117')
     parser.add_argument('--point_device',required=True)
-    parser.add_argument('--probability_device',required=True)
     ns=parser.parse_args();out=ns.out_dir.resolve()
     logs=out/'中间产物/运行记录/后续阶段';logs.mkdir(parents=True,exist_ok=True)
     status_path=out/'说明/后续阶段运行状态.json'
@@ -66,7 +65,7 @@ def main():
     try:
         while True:
             flags=[out/'中间产物/阶段一'/f'{model}_{cohort}'/'归因完成.json'
-                   for model in ('P0','概率分段保真') for cohort in ('HC','MDD')]
+                   for model in ('P0',) for cohort in ('HC','MDD')]
             final_log=out/'中间产物/阶段一持久会话.log'
             archived=final_log.exists() and '第一阶段全量计算及汇总完成' in final_log.read_text()
             if all(path.exists() for path in flags) and archived: break
@@ -78,8 +77,7 @@ def main():
         state['当前阶段']='第一阶段_全量归因验收';update();report()
         parallel([('第一阶段归因验收',command('analysis.attribution_acceptance'))])
         state['当前阶段']='第二阶段_跨权重特征提取';update();report()
-        parallel([('跨权重特征_P0',command('analysis.mechanistic_features','--device',ns.point_device,'--models','P0')),
-                  ('跨权重特征_概率',command('analysis.mechanistic_features','--device',ns.probability_device,'--models','概率分段保真'))])
+        parallel([('跨权重特征_P0',command('analysis.mechanistic_features','--device',ns.point_device,'--models','P0'))])
         state['当前阶段']='第二阶段_机制与病理全量计算'
         hpython=hmm_python()
         state['HMM']='环境已具备，按MAR-HMM执行' if hpython else '等待用户安装授权或可用GLHMM环境；不以其他HMM替代'
@@ -87,8 +85,7 @@ def main():
         tasks=[('I2线性探针',command('analysis.clinical_probes','--part','I2')),
                ('P1常模偏离',command('analysis.normative_markers')),
                ('P2_LEiDA',command('analysis.brain_states','--method','LEiDA')),
-               ('I3虚拟扰动_P0',command('analysis.virtual_perturbation','--device',ns.point_device,'--models','P0')),
-               ('I3虚拟扰动_概率',command('analysis.virtual_perturbation','--device',ns.probability_device,'--models','概率分段保真'))]
+               ('I3虚拟扰动_P0',command('analysis.virtual_perturbation','--device',ns.point_device,'--models','P0'))]
         if hpython: tasks.append(('P2_MAR_HMM',command('analysis.brain_states','--method','HMM',python=hpython)))
         parallel(tasks)
         parallel([('I3响应统计与空间收敛',command('analysis.perturbation_report'))])

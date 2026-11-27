@@ -9,6 +9,8 @@ dist/
 *.egg-info/
 .eggs/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
 env/
@@ -31,13 +33,15 @@ data/
 # ===== TensorBoard / 日志 =====
 runs/
 *.log
+*.tmp
 logs/
+tensorboard/
+events.out.tfevents.*
 
 # ===== 分析输出 =====
 analysis_results/
 interpretability/
 low_pcc_analysis/
-data/
 
 # ===== IDE / 编辑器 =====
 .trae/

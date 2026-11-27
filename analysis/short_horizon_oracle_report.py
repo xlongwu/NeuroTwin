@@ -13,10 +13,9 @@ from analysis.long_horizon_personal_oracle import DEFAULT_OUT as SOURCE_OUT, SUB
 from model import ROOT
 from utils.condition_schema import file_sha256
 
-OUT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价_20261116'
-REPORT = ROOT / '废弃方案与文件/docs/分析结果/短程可预测性末锚点评价_20261116.md'
-METHODS = ('被试内岭回归', '类比top1', '类比top5', 'P0', '概率分段保真排序中位数',
-           '概率分段保真真中位数通道', '历史纯概率排序中位数')
+OUT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价'
+REPORT = ROOT / 'results/训练数据分析/短程可预测性末锚点评价/说明/短程可预测性末锚点评价.md'
+METHODS = ('被试内岭回归', '类比top1', '类比top5', 'P0')
 
 
 def summarize(source: Path) -> tuple[dict, list[dict], list[dict]]:
@@ -60,12 +59,11 @@ def summarize(source: Path) -> tuple[dict, list[dict], list[dict]]:
                                     '绝对差': difference})
             means = {name: stats['mean'] for name, stats in methods.items()}
             oracle = max(means['被试内岭回归'], means['类比top5'])
-            historical = means['历史纯概率排序中位数']
-            best = max(METHODS[3:], key=means.get)
+            baseline = means['P0']
             cohort_result['子集'][label] = {'人数': int(selected.sum()), '方法': methods, 'O': oracle,
-                                          '同视图历史纯概率M': historical, 'O减历史M': oracle-historical,
-                                          '同视图最好模型': best, '最好模型PCC': means[best],
-                                          'O减最好模型': oracle-means[best]}
+                                          '同视图基准M': baseline, 'O减基准M': oracle-baseline,
+                                          '同视图最好模型': 'P0', '最好模型PCC': baseline,
+                                          'O减最好模型': oracle-baseline}
         result['队列'][cohort] = cohort_result
     result['回归最大绝对差'] = max(row['绝对差'] for row in comparisons)
     return result, rows, comparisons
@@ -75,22 +73,19 @@ def write_report(path: Path, out: Path, result: dict) -> None:
     lines = ['# 短程H1–8末锚点oracle正对照（2026-11-16）', '',
              '相同末锚点上，现有模型的H1–8 Temporal PCC约0.8，而原被试内岭回归仅约0.16。'
              '因此这组oracle对已知可预测的短程也提取不足，原长程低O不能单独支持“数据边界已确认”。', '',
-             '| 队列 | 子集 | 人数 | 岭回归 | 类比top-1 | 类比top-5 | P0 | 保真排序/真通道 | 历史纯概率 |',
-             '|---|---|---|---|---|---|---|---|---|']
+             '| 队列 | 子集 | 人数 | 岭回归 | 类比top-1 | 类比top-5 | P0 |',
+             '|---|---|---|---|---|---|---|']
     for cohort, item in result['队列'].items():
         for label, subset in item['子集'].items():
             means = {name: stats['mean'] for name, stats in subset['方法'].items()}
             lines.append(f'| {cohort} | {label} | {subset["人数"]} | '
                          f'{means["被试内岭回归"]:.4f} | {means["类比top1"]:.4f} | {means["类比top5"]:.4f} | '
-                         f'{means["P0"]:.4f} | {means["概率分段保真排序中位数"]:.4f}/'
-                         f'{means["概率分段保真真中位数通道"]:.4f} | {means["历史纯概率排序中位数"]:.4f} |')
-    lines += ['', 'O仍取队列均值层面的max(被试内岭回归,类比top-5)，不逐被试挑优。'
-              '短程最好模型为P0，因此并列与历史M、最好模型的差值。', '',
-              '| 队列 | 子集 | O | O−历史M | O−最好模型 |', '|---|---|---|---|---|']
+                         f'{means["P0"]:.4f} |')
+    lines += ['', 'O仍取队列均值层面的max(被试内岭回归,类比top-5)，不逐被试挑优。', '',
+              '| 队列 | 子集 | O | O−基准模型 |', '|---|---|---|---|']
     for cohort, item in result['队列'].items():
         for label, subset in item['子集'].items():
-            lines.append(f'| {cohort} | {label} | {subset["O"]:.4f} | {subset["O减历史M"]:+.4f} | '
-                         f'{subset["O减最好模型"]:+.4f} |')
+            lines.append(f'| {cohort} | {label} | {subset["O"]:.4f} | {subset["O减最好模型"]:+.4f} |')
     lines += ['', '本次是原H32 oracle的短程正对照：保持末个完整H32锚点（0基T−33）、'
               '评价目标隔离区间a−31至a+95、步长1、每被试T−127个保留窗及原λ。'
               '只评价已有H32输出的前8步；λ仍按H32任务选择，结果不能视为专门为H1–8优化后的最佳线性表现。'

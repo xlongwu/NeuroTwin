@@ -326,8 +326,7 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
     train,cohort_train,dt,vt,st,ct=stacked_data(root,model,source,cohorts,view,('train','val'))
     test,cohort_test,de,ve,se,ce=stacked_data(root,model,source,cohorts,view,('test',))
     if feature not in train or feature not in test:
-        status='不适用_点预测模型无概率区间' if model=='P0' and feature in ('标记_长程区间宽度','标记_区间宽度增长率') else '依赖特征未就绪'
-        return {'模型':model,'来源权重队列':source,'特征':feature,'目标':target,'协变量调整':adjust,'状态':status}
+        return {'模型':model,'来源权重队列':source,'特征':feature,'目标':target,'协变量调整':adjust,'状态':'依赖特征未就绪'}
     if target=='cohort': yt,ye=cohort_train,cohort_test
     elif target=='site':
         classes,counts=np.unique(st[vt],return_counts=True)
@@ -452,7 +451,7 @@ def main():
     rows=pd.read_csv(existing).to_dict('records') if ns.features and existing.exists() else []
     if ns.features:
         rows=[row for row in rows if row.get('特征') not in ns.features]
-    for model in ('P0','概率分段保真'):
+    for model in ('P0',):
         for source in ('HC','MDD'):
             selected=LAYERS if ns.part=='I2' else P4_FEATURES
             if ns.features:

@@ -1,7 +1,6 @@
 """Fixed-anchor H32 trajectory diagnostics shared by validation and evaluation."""
 import torch
-from train.losses import (_fc_mse_and_pattern_pcc_from_matrices, correlation_matrix,
-                          frequency_l1_per_sample)
+from train.losses import correlation_matrix, frequency_l1_per_sample, _get_off_diag, _get_triu_indices
 
 
 STAGES = ((0, 1), (0, 8), (8, 16), (16, 32), (0, 32))
@@ -35,6 +34,10 @@ def h32_stage_metrics(pred: torch.Tensor, target: torch.Tensor,
                'fc_mse', 'fc_pcc', 'freq_l1')}
     delta_p = torch.diff(torch.cat((anchor.unsqueeze(-1), pred), -1), dim=-1)
     delta_t = torch.diff(torch.cat((anchor.unsqueeze(-1), target), -1), dim=-1)
+    f = pred.shape[1]
+    off_diag = _get_off_diag(f, pred.device, pred.dtype)
+    off_diag_denom = max(f * (f - 1), 1)
+    iu = _get_triu_indices(f, pred.device)
     for start, end in STAGES + (((16, 24), (24, 32)) if include_local else ()):
         p, t = pred[..., start:end], target[..., start:end]
         err = p - t
@@ -48,12 +51,14 @@ def h32_stage_metrics(pred: torch.Tensor, target: torch.Tensor,
         values['direction_accuracy'] = values['direction_accuracy'].masked_fill(
             ~meaningful.flatten(1).any(-1), float('nan'))
         if end - start > 1:
-            # 预测/真值拼为同一静态批次，使每阶段只构造一次 FC 矩阵。
-            with torch.autocast(device_type=pred.device.type, enabled=False):
-                fc = correlation_matrix(torch.cat((p, t), dim=0))
-                p_fc, t_fc = fc.split(p.shape[0], dim=0)
-                values['fc_mse'], values['fc_pcc'] = (
-                    _fc_mse_and_pattern_pcc_from_matrices(p_fc, t_fc))
+            fc_p = correlation_matrix(p)
+            fc_t = correlation_matrix(t)
+            values['fc_mse'] = ((fc_p - fc_t).square() * off_diag).sum(dim=(1, 2)) / off_diag_denom
+            a_u, b_u = fc_p[:, iu[0], iu[1]], fc_t[:, iu[0], iu[1]]
+            a_u = a_u - a_u.mean(dim=1, keepdim=True)
+            b_u = b_u - b_u.mean(dim=1, keepdim=True)
+            values['fc_pcc'] = (a_u * b_u).sum(dim=1) / (
+                (a_u.square().sum(dim=1) + 1e-8).sqrt() * (b_u.square().sum(dim=1) + 1e-8).sqrt())
             values['freq_l1'] = frequency_l1_per_sample(p, t)
             varying = t.std(-1, correction=0) > 1e-8
             def roi_mean(value):
@@ -95,3 +100,74 @@ def horizon_metrics(pred: torch.Tensor, target: torch.Tensor,
            'direction_accuracy': direction.masked_fill(~meaningful.any(1), float('nan'))}
     return {k: v.masked_fill(~(pairs if k in ('delta_mae', 'direction_accuracy') else valid),
                               float('nan')) for k, v in out.items()}
+
+
+@torch.no_grad()
+def network_spectral_metrics(pred: torch.Tensor, target: torch.Tensor,
+                             mask: torch.Tensor, history_tail: torch.Tensor,
+                             tr_seconds: float = 2.0, dfc_window: int = 8,
+                             dfc_stride: int = 4) -> dict:
+    """计算选模与评价所需的 64 TR FC、滑窗 dFC 与 Slow-4/Slow-5 相对功率误差（每项 [B]）。"""
+    if pred.shape != target.shape or pred.ndim != 3 or pred.shape[-1] != 32:
+        raise ValueError('Network/spectral metrics require matching [B,F,32] predictions and targets')
+    if mask.shape != (pred.shape[0], 32):
+        raise ValueError('Network/spectral metrics require mask [B,32]')
+    if history_tail.ndim != 3 or history_tail.shape[:2] != pred.shape[:2] or history_tail.shape[-1] < 1:
+        raise ValueError('Network/spectral metrics require history_tail [B,F,L>=1]')
+    complete = (mask > 0).all(-1)
+    b, f, h = pred.shape
+    p, t, ht = pred.float(), target.float(), history_tail.float()
+
+    # 1. 64 TR 拼接静态 FC
+    p_cat = torch.cat((ht, p), dim=-1)
+    t_cat = torch.cat((ht, t), dim=-1)
+    fc_p = correlation_matrix(p_cat)
+    fc_t = correlation_matrix(t_cat)
+    off_diag = _get_off_diag(f, p.device, p.dtype)
+    fc64_mse = ((fc_p - fc_t).square() * off_diag).sum(dim=(1, 2)) / max(f * (f - 1), 1)
+    iu = _get_triu_indices(f, p.device)
+    fc64_pcc = _pcc(fc_p[:, iu[0], iu[1]], fc_t[:, iu[0], iu[1]])
+
+    # 2. H1-32 滑窗动态 FC（8 TR 窗 / 4 TR 步长，与 rsfmri_intrinsic_eval 同口径）
+    w, s = int(dfc_window), int(dfc_stride)
+    pw = p.unfold(-1, w, s).permute(0, 2, 1, 3)   # [B, W, F, w]
+    tw = t.unfold(-1, w, s).permute(0, 2, 1, 3)
+    n_win = pw.shape[1]
+    wfp = correlation_matrix(pw.reshape(b * n_win, f, w))
+    wft = correlation_matrix(tw.reshape(b * n_win, f, w))
+    ep = wfp[:, iu[0], iu[1]].reshape(b, n_win, -1)
+    et = wft[:, iu[0], iu[1]].reshape(b, n_win, -1)
+    dfc_pattern_pcc = _pcc(ep, et).mean(dim=-1)
+    sd_p = ep.std(dim=1, correction=0)
+    sd_t = et.std(dim=1, correction=0)
+    dfc_variability_pcc = _pcc(sd_p, sd_t)
+    dfc_variability_ratio = sd_p.mean(dim=-1) / sd_t.mean(dim=-1).clamp_min(1e-8)
+
+    # 3. H1-32 Slow-5 / Slow-4 相对功率绝对误差
+    freqs = torch.fft.rfftfreq(h, d=float(tr_seconds), device=p.device, dtype=torch.float32)
+    total_sel = (freqs >= 0.010) & (freqs <= 0.250)
+    pp = torch.fft.rfft(p - p.mean(-1, keepdim=True), dim=-1, norm='ortho').abs().square()
+    tp = torch.fft.rfft(t - t.mean(-1, keepdim=True), dim=-1, norm='ortho').abs().square()
+    total_p = pp[..., total_sel].sum(dim=-1).clamp_min(1e-8)
+    total_t = tp[..., total_sel].sum(dim=-1).clamp_min(1e-8)
+    slow5_sel = (freqs >= 0.010) & (freqs < 0.027)
+    slow4_sel = (freqs >= 0.027) & (freqs < 0.073)
+    band_slow5_error = (
+        (pp[..., slow5_sel].sum(-1) / total_p - tp[..., slow5_sel].sum(-1) / total_t).abs().mean(-1)
+        if slow5_sel.any() else p.new_full((b,), float('nan'))
+    )
+    band_slow4_error = (
+        (pp[..., slow4_sel].sum(-1) / total_p - tp[..., slow4_sel].sum(-1) / total_t).abs().mean(-1)
+        if slow4_sel.any() else p.new_full((b,), float('nan'))
+    )
+
+    out = {
+        'fc64_pcc': fc64_pcc,
+        'fc64_mse': fc64_mse,
+        'dfc_pattern_pcc': dfc_pattern_pcc,
+        'dfc_variability_pcc': dfc_variability_pcc,
+        'dfc_variability_ratio': dfc_variability_ratio,
+        'band_slow5_error': band_slow5_error,
+        'band_slow4_error': band_slow4_error,
+    }
+    return {k: v.masked_fill(~complete, float('nan')) for k, v in out.items()}

@@ -1,5 +1,5 @@
 # coding=utf-8
-"""正式配置（P0点预测 / 概率不确定性）的权重身份核对与严格模型加载。"""
+"""无数据增强两阶段 B2 概率方案正式配置的权重身份核对与严格模型加载。"""
 import argparse
 import hashlib
 import inspect
@@ -23,9 +23,64 @@ def load_model_config(path=None) -> dict:
         return json.load(f)
 
 
+def default_data_root(config_path=None) -> Path:
+    raw=load_model_config(config_path)['data_and_split']['data_root']
+    path=Path(raw)
+    return path if path.is_absolute() else ROOT/path
+
+
+def _resolve_existing_path(raw) -> Path:
+    path=Path(raw)
+    if path.exists():return path
+    joined=ROOT/path
+    return joined if joined.exists() else joined
+
+
+def _is_posix_absolute(raw) -> bool:
+    return isinstance(raw,(str,Path)) and str(raw).startswith('/')
+
+
+def resolve_checkpoint_data_paths(args,data_root=None,split_file=None,config_path=None):
+    """解析权重元数据中的 data_root/split_file，支持显式覆盖与默认数据目录回退。"""
+    if data_root:
+        root=Path(data_root)
+        if not root.is_absolute() and not root.exists():root=ROOT/root
+        args.data_root=str(root)
+        if split_file:
+            sf=Path(split_file)
+            args.split_file=str(sf if sf.is_absolute() or sf.exists() else ROOT/sf)
+        elif hasattr(args,'split_file'):
+            mode=getattr(args,'mode','')
+            name=f'subject_split_{mode}.json' if mode else Path(str(args.split_file)).name
+            args.split_file=str(root/name)
+        return args
+
+    saved_root=getattr(args,'data_root','')
+    resolved_root=_resolve_existing_path(saved_root) if saved_root else default_data_root(config_path)
+    migrated=False
+    if saved_root and not resolved_root.exists() and _is_posix_absolute(saved_root):
+        candidate=default_data_root(config_path)
+        if candidate.exists():
+            resolved_root=candidate
+            migrated=True
+    args.data_root=str(resolved_root)
+
+    if split_file:
+        sf=Path(split_file)
+        args.split_file=str(sf if sf.is_absolute() or sf.exists() else ROOT/sf)
+    elif hasattr(args,'split_file') and args.split_file:
+        saved_split=str(args.split_file)
+        resolved_split=_resolve_existing_path(saved_split)
+        if not resolved_split.exists() and (migrated or _is_posix_absolute(saved_split)):
+            name=Path(saved_split).name or (
+                f'subject_split_{args.mode}.json' if getattr(args,'mode','') else '')
+            resolved_split=resolved_root/name if name else resolved_split
+        args.split_file=str(resolved_split)
+    return args
+
+
 def config_for_mode(cfg: dict, mode: str) -> dict:
-    """展开 training_by_mode：同一配置下各角色的有效训练配方可以不同
-    （概率臂 HC 从头训练全层可训练，MDD 微调冻结主干后解冻末2层）。"""
+    """展开 training_by_mode，返回对应训练阶段的有效配置。"""
     overrides=cfg.get('training_by_mode',{}).get(mode)
     if not overrides:return cfg
     return {**cfg,'training':{**cfg['training'],**overrides}}
@@ -37,21 +92,17 @@ def config_value(cfg: dict, path):
     return value
 
 
-# 只核对影响有效计算、优化与选模的配方；路径及运行并发不参与身份约束。
-TRAINING_CONTRACT = ('seed','sampling_seed','cond_dropout_seed','batch_size','train_epochs',
-                    'lr_init','lr_peak','lr_final','warmup_epochs','weight_decay','grad_clip',
-                    'patience','freeze_backbone_epochs','backbone_lr_scale',
-                    'ema_decay','amp','selection_corr_weight','train_samples_per_subject',
-                    'random_context','random_cutoff','eval_context_length','eval_anchors_per_subject',
-                    'loss_segmented','selection_protocol')
+# 核对模型结构、损失与评估协议不变量；批大小、轮数与并发设置不限制跨硬件/数据规模加载。
+TRAINING_CONTRACT = ('seed','sampling_seed','cond_dropout_seed',
+                    'train_samples_per_subject','random_context','random_cutoff',
+                    'eval_context_length','eval_anchors_per_subject')
 
 
 def contract_fields(cfg):
     return ([(('architecture',k),k) for k in cfg['architecture']]
             + [(('loss',k),k) for k in cfg['loss']]
-            + [(('training',k),k) for k in TRAINING_CONTRACT]
-            + [(('training',k),k) for k in ('unfreeze_last_layers','cpm_lr_scale')
-               if k in cfg['training']])
+            + [(('probabilistic',k),k) for k in cfg.get('probabilistic',{})]
+            + [(('training',k),k) for k in TRAINING_CONTRACT])
 
 
 def verify_checkpoint_contract(args,cfg) -> None:
@@ -64,8 +115,6 @@ def verify_checkpoint_contract(args,cfg) -> None:
     expected=cfg['data_and_split']['conditioning'][args.mode]
     for key,val in expected.items():
         if getattr(args,key,None)!=val:mismatches.append(f'{key}: 角色条件不匹配')
-    if 'augmentation' in cfg and getattr(args, 'augmentation', None) != cfg['augmentation']:
-        mismatches.append('augmentation: checkpoint 与实验增强配置不一致')
     if mismatches:raise ValueError('正式配置与权重不一致:\n'+'\n'.join(mismatches))
 
 
@@ -102,26 +151,26 @@ def load_model_checkpoint(path,device='cpu'):
     return model.eval(),args,bundle
 
 
-def load_joint_checkpoint(path, device='cpu'):
-    """Load the analysis candidate and its shared HC conditioning contract."""
-    from models.joint_forecast import NeuroTwinJoint
-    payload = torch.load(path, map_location='cpu', weights_only=True)
-    if payload.get('version') != 1 or 'backbone_args' not in payload:
-        raise ValueError('联合模型权重格式不受支持')
-    args = SimpleNamespace(**payload['backbone_args'])
-    condition = payload['condition']
-    backbone = build_model_from_args(args, 'cpu', condition)
-    state = payload['state_dict']
-    model = NeuroTwinJoint(backbone, state['sketch'], state['dynamics.basis'])
-    model.load_state_dict(state, strict=True)
-    return model.to(device).eval(), args, condition
+def registered_weight_path(cfg: dict, mode: str) -> Path:
+    """获取 configs/neurotwin.json 中登记的完整数据正式权重路径，未登记时明确报错。"""
+    weight = cfg['weights'][mode]
+    raw = weight.get('path')
+    if not raw:
+        raise FileNotFoundError(
+            f'configs/neurotwin.json 尚未登记 {mode} 完整数据正式权重，请通过 --ckpt 指定权重路径或先完成完整数据训练')
+    return ROOT / raw
 
 
 def build_model(device='cpu',verify_hash=True,mode='finetune',checkpoint_path=None,config_path=None):
     cfg=load_model_config(config_path)
     weight=cfg['weights'][mode]
-    path=Path(checkpoint_path) if checkpoint_path is not None else ROOT/weight['path']
-    if verify_hash:verify_checkpoint_hash(path,weight['sha256'])
+    path=Path(checkpoint_path) if checkpoint_path is not None else registered_weight_path(cfg,mode)
+    if verify_hash:
+        expected_sha256=weight.get('sha256')
+        if not expected_sha256:
+            raise ValueError(
+                f'configs/neurotwin.json 尚未登记 {mode} 正式权重 SHA256；校验未登记权重契约请显式传 verify_hash=False 或 --no_verify_hash')
+        verify_checkpoint_hash(path,expected_sha256)
     model,args,_=load_model_checkpoint(path,device)
     verify_checkpoint_contract(args,cfg)
     return model,cfg
@@ -131,15 +180,18 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode',choices=['pretrain','finetune'],default='finetune')
     parser.add_argument('--device',default='cpu')
-    parser.add_argument('--ckpt',default='',help='显式指定已移动的权重，仍按所选配置核对SHA256和结构')
-    parser.add_argument('--config',default='',help='正式配置json（默认 configs/neurotwin.json 点预测P0；'
-                        '长程不确定性模型用 configs/neurotwin_probabilistic.json）')
+    parser.add_argument('--ckpt',default='',help='显式指定权重路径，按正式配置核对结构和（未关闭时）SHA256')
+    parser.add_argument('--config',default='',help='配置json（默认 configs/neurotwin.json）')
+    parser.add_argument('--no_verify_hash',dest='verify_hash',action='store_false',
+                        help='跳过正式配置 SHA256 校验，用于验证尚未登记完整数据正式哈希的本地权重契约')
+    parser.set_defaults(verify_hash=True)
     args=parser.parse_args()
-    model,cfg=build_model(args.device,mode=args.mode,checkpoint_path=args.ckpt or None,
-                          config_path=args.config or None)
+    model,cfg=build_model(args.device,verify_hash=args.verify_hash,mode=args.mode,
+                          checkpoint_path=args.ckpt or None,config_path=args.config or None)
     label=cfg['_meta']['display_name']
     print(f'[{label}] {args.mode}: {args.ckpt or cfg["weights"][args.mode]["path"]}')
-    print(f'[{label}] strict load + SHA256 通过；参数量={sum(p.numel() for p in model.parameters())}；H={model.cpm_horizon}')
+    status='strict load + SHA256 通过' if args.verify_hash else 'strict load + 配置契约通过（未校验正式 SHA256）'
+    print(f'[{label}] {status}；参数量={sum(p.numel() for p in model.parameters())}；H={model.cpm_horizon}')
 
 
 if __name__=='__main__':main()

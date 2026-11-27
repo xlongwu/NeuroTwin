@@ -6,10 +6,11 @@ python -m analysis.attribution_acceptance --stage all
 import argparse
 import json
 import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-os.environ.setdefault('MPLCONFIGDIR', '/tmp/neurotwin-attribution-mpl')
+os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-attribution-mpl'))
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -22,6 +23,7 @@ from analysis.interpretability import DEFAULT_OUT, dump, load_npz
 from analysis.interpretability_report import write_csv
 from analysis.next_point_eval import bh_fdr
 from analysis.pathology_dynamics import anchor_cube, icc_absolute, split_half_rank
+from model import default_data_root
 from utils.site_subset import parse_site
 
 STAGE_ROOT = Path('中间产物/阶段一/归因')
@@ -395,7 +397,7 @@ def write_figures(out, results, atlas):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
-    parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
+    parser.add_argument('--data_root', default=str(default_data_root()))
     parser.add_argument('--stage', choices=['tables', 'figures', 'all'], default='all')
     ns = parser.parse_args()
     out = ns.out_dir.resolve()

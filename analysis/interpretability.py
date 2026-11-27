@@ -36,7 +36,6 @@ PROTOCOL = {
     '有效时距': '逐时距空间PCC首次低于0.2前连续TR，0–32；固定描述性定义',
     '归因坐标': '固定原始历史RevIN统计量；基线为训练被试等权的校准后ROI均值',
     '归因目标': 'H1–8 MAE（固定原历史stdev标准化）',
-    '概率遮挡': '分位数pinball/覆盖率/宽度及分位值改变量；不由三分位数臆造KL',
     'Sanity': '原模型IG对照；CPM头、随后主干逆序4层累计随机化；历史时间置乱IG',
     '局限': '相邻锚点可能重叠；split-half不是独立重测；单seed；仅观察性关联',
 }
@@ -107,14 +106,6 @@ def marker_arrays(history, pred, target):
         result.update({source + '_' + key: value for key, value in autocorrelation_markers(series).items()})
     result['短程MAE'] = np.abs(p[:, :, :8] - t[:, :, :8]).mean(-1)
     result['有效时距'] = effective_horizon(p, t)[:, None]
-    if pred.ndim == 4:
-        quantiles = pred.detach().float().cpu().numpy()
-        width = quantiles[..., 2] - quantiles[..., 0]
-        result['短程区间宽度'] = width[:, :, :8].mean(-1)
-        result['长程区间宽度'] = width[:, :, 16:].mean(-1)
-        time_axis = np.arange(1, width.shape[-1] + 1, dtype=float)
-        centered = time_axis - time_axis.mean()
-        result['区间宽度增长率'] = np.einsum('bfh,h->bf', width, centered) / (centered @ centered)
     result['有效时距右删失'] = (result['有效时距'] == 32)
     return result
 
@@ -282,7 +273,7 @@ def permuted_attention(module, generator):
 
 
 def distribution_changes(base, changed, target):
-    """每锚点归因遮挡指标；概率指标保留q维，点模型不伪造分布。"""
+    """每锚点归因遮挡指标。"""
     p, q = point(base), point(changed)
     result = {'ΔMAE': (q - target).abs().mean((1, 2)) - (p - target).abs().mean((1, 2)),
               '输出改变量': (q - p).abs().mean((1, 2))}
@@ -298,17 +289,6 @@ def distribution_changes(base, changed, target):
         return matrix[:, i, j]
     result['ΔPSD保真'] = (psd(q) - psd(target)).abs().mean((1, 2)) - (psd(p) - psd(target)).abs().mean((1, 2))
     result['ΔFC保真'] = (fc(q) - fc(target)).abs().mean(1) - (fc(p) - fc(target)).abs().mean(1)
-    if base.ndim == 4:
-        tau = base.new_tensor([.1, .5, .9])
-        def pinball(z):
-            error = target[..., None] - z
-            return torch.maximum(tau * error, (tau - 1) * error).mean((1, 2, 3))
-        def coverage(z):
-            return ((target >= z[..., 0]) & (target <= z[..., 2])).float().mean((1, 2))
-        result.update({'Δpinball': pinball(changed) - pinball(base),
-                       'Δ覆盖率': coverage(changed) - coverage(base),
-                       'Δ区间宽度': (changed[..., 2] - changed[..., 0] - base[..., 2] + base[..., 0]).mean((1, 2)),
-                       '分位值改变量': (changed - base).abs().mean((1, 2, 3))})
     return result
 
 

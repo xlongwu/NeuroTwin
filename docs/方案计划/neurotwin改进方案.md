@@ -88,6 +88,11 @@ export DATA_ROOT=/path/to/Neurotwin_data
 
 ### Phase 2A：两阶段分支的方法改进
 
+> **执行状态记录（2026-11-26）**：
+> - **A1**：已验证无效，不再采用。
+> - **A2（Trait–State 解耦）**：在 10% 子集完成 45 轮 MDD 微调验证，相对 A0 仅约 0.0005 量级差异，已完整回退代码并清理实验权重。
+> - **A3（频域/64 TR 静态 FC/滑窗 dFC 损失 + FC/dFC 感知选模 + `Δt=TR` 可学习 Slow-4/Slow-5 高斯小波基底）**：已在 10% 子集完成 100 轮 MDD 微调验证（`checkpoints/A3_Full_10pct/MDD/finetune_best.pt`），现已正式采纳并合入 `configs/neurotwin.json` 与主线代码；当前默认训练预算为 HC 60 轮、MDD 40 轮，batch size 为 64，学习率按 batch 16→64 的平方根比例缩放，warmup 分别设置为 2 轮、全局 1 轮加解冻 1 轮。完整数据重训完成后再登记 `configs/neurotwin.json` 的正式 `weights` 路径与 SHA256。
+
 #### A1：参数高效微调
 
 以 A0 的 HC 预训练权重为起点，比较：

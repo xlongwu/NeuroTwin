@@ -21,7 +21,7 @@ from analysis.official_downstream import point
 from analysis.official_inference import COHORTS, CONFIGS, checked_loader, load_official
 from analysis.pathology_dynamics import anchor_cube, fc_edges
 from main import forecast_batch
-from model import ROOT, verify_checkpoint_hash
+from model import ROOT, resolve_checkpoint_data_paths, verify_checkpoint_hash
 from utils.condition_schema import ConditionStats, file_sha256, schema_for
 
 VIEWS = ('屏蔽评分', '仅共享人口学')
@@ -44,8 +44,7 @@ def target_loader(name, cohort, split, batch_size):
     verify_checkpoint_hash(path, weight['sha256'])
     saved = torch.load(path, map_location='cpu', weights_only=True)['config']
     args = SimpleNamespace(**saved['args'])
-    args.data_root = str(ROOT / args.data_root)
-    args.split_file = str(ROOT / args.split_file)
+    resolve_checkpoint_data_paths(args)
     args.num_workers, args.persistent_workers = 0, False
     args.eval_batch_size = batch_size
     loader, _, owner = checked_loader(args, saved['condition'], split)

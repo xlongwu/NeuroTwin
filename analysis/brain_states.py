@@ -323,7 +323,7 @@ def pathology_statistics(out,method):
     folder=out/'中间产物/阶段二/状态'
     rel=pd.read_csv(out/'表格'/f'{method}_状态标记信度.csv')
     group_rows=[];clinical_rows=[]
-    for model in ('P0','概率分段保真'):
+    for model in ('P0',):
         for source in ('HC','MDD'):
             cells={}
             for cohort in ('HC','MDD'):

@@ -29,6 +29,8 @@ import pandas as pd
 from scipy import stats
 from scipy.stats import rankdata
 
+from model import default_data_root
+
 EPS = 1e-8
 TR_SECONDS = 2.0
 STAGE_ORDER = ('H1', 'H1_8', 'H9_16', 'H17_32', 'H1_32', 'H17_24', 'H25_32')
@@ -1324,7 +1326,7 @@ def main():
     parser.add_argument('--root', type=Path,
                         default=Path('results/模型性能综合评估_20261123'))
     parser.add_argument('--atlas', type=Path,
-                        default=Path('/home/user/Neurotwin_data/AAL116.xlsx'))
+                        default=default_data_root() / 'AAL116.xlsx')
     parser.add_argument('--queues', default='HC,MDD')
     ns = parser.parse_args()
     root = ns.root

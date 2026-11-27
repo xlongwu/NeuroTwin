@@ -10,7 +10,7 @@ import torch
 
 from analysis.interpretability import checked_source
 from analysis.official_inference import checked_loader
-from model import ROOT, build_model_from_args, verify_checkpoint_hash
+from model import ROOT, build_model_from_args, resolve_checkpoint_data_paths, verify_checkpoint_hash
 
 MODELS = {
     '去增强': {
@@ -49,10 +49,9 @@ def _checkpoint(name, role):
     return path, entry, payload, bundle
 
 
-def _evaluation_args(saved, batch_size):
+def _evaluation_args(saved, batch_size, data_root=None):
     args = SimpleNamespace(**saved['args'])
-    args.data_root = str(ROOT / args.data_root)
-    args.split_file = str(ROOT / args.split_file)
+    resolve_checkpoint_data_paths(args, data_root=data_root)
     args.num_workers, args.persistent_workers = 0, False
     args.eval_batch_size = batch_size
     return args

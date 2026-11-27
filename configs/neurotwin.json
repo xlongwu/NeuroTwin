@@ -2,9 +2,8 @@
   "_meta": {
     "name": "neurotwin",
     "status": "official",
-    "description": "唯一正式长程P0方案：时距分段损失（长程去L1+相位不变谱约束）+ 长程振荡主路径 + 分段选模。HC/MDD EMA best 按 staged 选模，测试集评价见 废弃方案与文件/results/模型优化/正式模型_测试集评价_20261116/（20261114 旧评价已归档，仅本地）。",
-    "display_name": "长程P0分段损失与主路径方案",
-    "previous_label": "多尺度相位协同预测方案（V2）"
+    "description": "唯一正式路线：不采用数据增强的两阶段 B2 概率预测训练（HC 从头预训练 → MDD 条件微调），在 A3（Δt=TR 可学习 Slow-4/Slow-5 小波基底、七项平滑频域/静态FC/滑窗dFC损失）基础上叠加逐时距低秩空间协方差、平稳 AR(1) 跨时距潜变量、FP32 Woodbury 精确 NLL 与 S=24 重参数采样 Energy Score / Variogram Score 联合优化。",
+    "display_name": "无数据增强两阶段B2概率方案"
   },
   "architecture": {
     "num_rois": 116,
@@ -30,21 +29,33 @@
     "sc_sinkhorn_iters": 64,
     "multiscale_channels": 64,
     "phase_modes": 13,
-    "tr_seconds": 2.0,
-    "long_phase_primary": true
+    "tr_seconds": 2.0
   },
   "loss": {
     "lambda_rec": 1.0,
-    "lambda_fc": 0.02,
-    "lambda_freq": 0.02,
+    "lambda_fc": 0.1,
+    "lambda_freq": 0.05,
+    "lambda_dfc": 0.08,
     "lambda_delta": 0.3,
     "lambda_corr": 0.2,
     "lambda_local_corr": 0.03,
     "huber_delta": 1.0,
-    "horizon_weight_start": 1.0,
-    "horizon_weight_end": 1.5,
     "local_corr_window": 16,
-    "local_corr_stride": 8
+    "local_corr_stride": 8,
+    "dfc_window": 8,
+    "dfc_stride": 4
+  },
+  "probabilistic": {
+    "cov_rank": 8,
+    "max_rho": 0.98,
+    "min_sigma": 0.001,
+    "num_samples": 24,
+    "sample_seed": 20261010,
+    "lambda_a3": 1.0,
+    "lambda_nll": 0.5,
+    "lambda_es": 1.0,
+    "lambda_vs": 1.0,
+    "vs_order": 0.5
   },
   "data_and_split": {
     "data_root": "data/",
@@ -74,76 +85,87 @@
     "sampling_seed": 20261009,
     "cond_dropout_seed": 20261008,
     "batch_size": 64,
-    "train_epochs": 150,
-    "lr_init": 2e-05,
-    "lr_peak": 5e-05,
+    "train_epochs": 60,
+    "lr_init": 1e-05,
+    "lr_peak": 0.0004,
     "lr_final": 1e-05,
-    "warmup_epochs": 3,
+    "warmup_epochs": 2,
+    "unfreeze_warmup_epochs": 0,
     "weight_decay": 0.01,
     "grad_clip": 1.0,
-    "patience": 12,
-    "freeze_backbone_epochs": 10,
-    "backbone_lr_scale": 0.1,
-    "ema_decay": 0.995,
+    "patience": 8,
+    "freeze_backbone_epochs": 0,
+    "backbone_lr_scale": 1.0,
+    "cpm_lr_scale": 1.0,
+    "unfreeze_last_layers": 4,
+    "ema_decay": 0.99,
     "amp": true,
-    "checkpoint_dir": "checkpoints/P0正式模型_20261114",
+    "checkpoint_dir": "checkpoints/B2两阶段概率方案",
     "random_context": false,
     "eval_context_length": 64,
     "eval_anchors_per_subject": 8,
-    "selection_corr_weight": 0.15,
-    "loss_segmented": true,
-    "selection_protocol": "staged",
     "train_samples_per_subject": 8,
     "compile": false,
     "num_workers": 6,
     "num_threads": 4,
-    "pin_memory": false,
+    "pin_memory": true,
     "persistent_workers": true,
     "prefetch_factor": 2,
-    "eval_batch_size": 256,
+    "eval_batch_size": 32,
     "subject_cache_size": 4096,
     "cache_in_memory": false,
     "random_cutoff": true,
     "stratify_bins": 5,
     "tf32": true,
-    "cpm_lr_scale": 0.1,
-    "unfreeze_last_layers": 2,
     "eval_after_train": false
   },
-  "evaluation_protocol": {
-    "primary": "staged 分段选模：0.5*MAE_h1_8 + 0.3*MAE_h9_16 + 0.2*(1-PSD_Shape_PCC_h17_32) + 0.15*(1-Temporal_PCC_h1_8)，越低越好。",
-    "aggregation": "先按锚点计算，再被试内平均，最后跨被试等权。",
-    "selection_note": "验证集按 staged 指标选择 EMA best；长程以相位不变统计量（谱/FC）考核，与 original 协议分数不可跨比；原始权重指标仅记录。",
-    "validation_summary": "废弃方案与文件/results/模型优化/长程P0分段损失与主路径_20261113/说明/实验总结.md"
-  },
-  "weights": {
-    "initializer": {
-      "path": "checkpoints/P0正式模型_20261114/HC/pretrain_best.pt",
-      "sha256": "4c42f8fbbcc0c4e587f56fd24bef2d1e5726124c1174c8a93805db327df1749f",
-      "epoch": 150,
-      "epoch_indexing": "1-based",
-      "note": "HC训练仅从当前P0 HC权重热启动；P0三开关已写入默认配方。"
-    },
+  "training_by_mode": {
     "pretrain": {
-      "path": "checkpoints/P0正式模型_20261114/HC/pretrain_best.pt",
-      "sha256": "4c42f8fbbcc0c4e587f56fd24bef2d1e5726124c1174c8a93805db327df1749f",
-      "epoch": 150,
-      "epoch_indexing": "1-based",
-      "note": "P0 HC 150轮 staged 选模 EMA best（best@150）；长程分段损失+振荡主路径。"
+      "train_epochs": 60,
+      "lr_init": 1e-05,
+      "lr_peak": 0.0004,
+      "lr_final": 1e-05,
+      "warmup_epochs": 2,
+      "unfreeze_warmup_epochs": 0,
+      "freeze_backbone_epochs": 0,
+      "unfreeze_last_layers": 4,
+      "backbone_lr_scale": 1.0,
+      "cpm_lr_scale": 1.0,
+      "ema_decay": 0.99
     },
     "finetune": {
-      "path": "checkpoints/P0正式模型_20261114/MDD/finetune_best.pt",
-      "sha256": "69f39c1a678297086d425d5a011d9a711789d24f3f226693858b5b9588ee35ce",
-      "epoch": 2,
-      "epoch_indexing": "1-based",
-      "note": "P0 MDD 微调 staged 选模 EMA best（best@2，22轮早停）；继承HC适应后的query_scales。"
+      "train_epochs": 40,
+      "lr_init": 1e-05,
+      "lr_peak": 0.00016,
+      "lr_final": 6e-06,
+      "warmup_epochs": 1,
+      "unfreeze_warmup_epochs": 1,
+      "freeze_backbone_epochs": 3,
+      "unfreeze_last_layers": 2,
+      "backbone_lr_scale": 0.15,
+      "cpm_lr_scale": 0.2,
+      "ema_decay": 0.99
     }
   },
-  "augmentation": {
-    "noise_std": 0.005,
-    "scale_std": 0.0,
-    "channel_drop_prob": 0.0,
-    "time_mask_prob": 0.0,
-    "max_mask_ratio": 0.1
+  "evaluation_protocol": {
+    "primary": "联合概率与 FC/dFC 选模（metric_selection_prob）：0.50*metric_selection_h32 + 0.25*metric_energy_score + 0.25*metric_variogram_score + 0.10*metric_nll，其中 metric_selection_h32=0.40*MAE_h1_8 + 0.20*MAE_h9_16 + 0.15*(1-PSD_Shape_PCC_h17_32) + 0.10*(1-Temporal_PCC_h1_8) + 0.15*(1-FC64_PCC) + 0.10*(1-dFC_Pattern_PCC) + 0.05*|1-dFC_VarRatio|，越低越好。",
+    "aggregation": "先按锚点计算，再被试内平均，最后跨被试等权。",
+    "selection_note": "验证集固定使用 S=24、sample_seed=20261010 采样，按 metric_selection_prob 选择 EMA best；同时记录 metric_selection_h32、高斯/经验覆盖率与原始权重指标。"
+  },
+  "weights": {
+    "pretrain": {
+      "path": null,
+      "sha256": null,
+      "epoch": null,
+      "epoch_indexing": "1-based",
+      "note": "待完整数据 B2 HC 预训练完成后登记"
+    },
+    "finetune": {
+      "path": null,
+      "sha256": null,
+      "epoch": null,
+      "epoch_indexing": "1-based",
+      "note": "待完整数据 B2 MDD 微调完成后登记"
+    }
   }
 }

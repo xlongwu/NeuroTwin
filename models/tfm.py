@@ -12,11 +12,8 @@ from models.conditioning import ARMS, ConditioningConfig, build_condition_encode
 from models.graph_prior import SoftAnatomicalPrior
 from models.temporal_multiscale import MultiScaleTemporalEncoder, CausalTemporalBlock
 from models.phase_forecast import LocalGlobalPhaseForecast
-from models.tfm_backbone import (RMSNorm, SCGuidedROIAttention, TFMEncoderBlock,
-                                 TemporalPatchEmbed, build_context_grid)
-
-# 概率预测变体的分位数水平（中位数索引 1）；仅 probabilistic=True 时启用。
-QUANTILES = (0.1, 0.5, 0.9)
+from models.probabilistic import DEFAULT_SAMPLE_SEED, HorizonLowRankCovHead, reparameterized_ar1_sample
+from models.tfm_backbone import RMSNorm, TFMEncoderBlock, TemporalPatchEmbed, build_context_grid
 
 @contextmanager
 def isolated_global_rng():
@@ -42,7 +39,7 @@ class ConditionFiLM(nn.Module):
     条件向量 ``c ∈ R^C`` 经线性层映射为逐通道 (scale, shift)，以
     ``h ← h·(1+scale) + shift`` 的形式调制特征（广播到 ROI / patch 轴）。
     权重零初始化 → 初始为恒等调制，保证「无条件 → 有条件」切换不破坏
-    预训练主干的数值行为（与 LoRA / 零初始化 ΔA 的稳定起步策略一致）。
+    预训练主干的数值行为（与零初始化 ΔA 的稳定起步策略一致）。
 
     ``lam`` 是**固定的**注入强度 :math:`\\lambda_\\ell`（默认 1）：
     :math:`h'=(1+\\lambda\\gamma(c))\\odot h+\\lambda\\beta(c)`。因为
@@ -95,11 +92,14 @@ class DynamicForecastAdapter(nn.Module):
 
     def forward(self, context: torch.Tensor, roi_embed: torch.Tensor,
                 state: torch.Tensor, phase: torch.Tensor) -> tuple:
-        memory = self.memory_proj(state) + roi_embed.to(dtype=state.dtype)[None]
-        scales = self.query_scales.to(dtype=state.dtype)
-        delta = (scales[0]*self.multiscale_query(state).unsqueeze(2)
-                 + scales[1]*self.phase_query(phase))
-        return memory, delta, self.memory_logit.to(dtype=state.dtype).sigmoid()
+        mem_proj = self.memory_proj(state)
+        roi_e = roi_embed if roi_embed.dtype == mem_proj.dtype else roi_embed.to(mem_proj.dtype)
+        memory = mem_proj + roi_e[None]
+        mq = self.multiscale_query(state)
+        pq = self.phase_query(phase)
+        qs = self.query_scales if self.query_scales.dtype == mq.dtype else self.query_scales.to(mq.dtype)
+        delta = qs[0] * mq.unsqueeze(2) + qs[1] * pq
+        return memory, delta, self.memory_logit.sigmoid()
 
 
 class FutureTemporalAdapter(nn.Module):
@@ -115,8 +115,11 @@ class FutureTemporalAdapter(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, f, h, d = x.shape
-        z = self.blocks(x.reshape(b*f, h, d))
-        return x + self.out_proj(z).reshape(b, f, h, d)
+        z = x.reshape(b * f, h, d)
+        for block in self.blocks:
+            z = block.forward_channels_last(z)
+        out = self.out_proj(z).reshape(b, f, h, d)
+        return x + out if x.dtype == out.dtype else x.to(out.dtype) + out
 
 
 class CPMHorizonHead(nn.Module):
@@ -139,19 +142,13 @@ class CPMHorizonHead(nn.Module):
                  num_layers: int = 2, dropout: float = 0.1,
                  cond_dim: Optional[int] = None,
                  cond_lambda: float = 1.0,
-                 cond_rng_isolated: bool = False,
-                 num_quantiles: Optional[int] = None):
+                 cond_rng_isolated: bool = False):
         super().__init__()
         if horizon < 1:
             raise ValueError(f"cpm_horizon 必须 >= 1，收到 {horizon}")
         self.dim = int(dim)
         self.horizon = int(horizon)
-        self.num_quantiles = None if num_quantiles is None else int(num_quantiles)
         self.horizon_embed = nn.Parameter(torch.zeros(self.horizon, self.dim))
-        h_norm = torch.arange(1, self.horizon + 1, dtype=torch.float32) / self.horizon
-        self.register_buffer('_horizon_alpha_buf',
-                             1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10),
-                             persistent=False)
         nn.init.trunc_normal_(self.horizon_embed, std=0.02)
 
         self.layers = nn.ModuleList()
@@ -166,7 +163,7 @@ class CPMHorizonHead(nn.Module):
                     nn.Dropout(dropout), nn.Linear(4 * self.dim, self.dim)),
                 'drop': nn.Dropout(dropout),
             }))
-        self.out_proj = nn.Linear(self.dim, 1 if self.num_quantiles is None else self.num_quantiles)
+        self.out_proj = nn.Linear(self.dim, 1)
         # 条件 FiLM 的构造不推进全局 RNG（条件注入实验下 H0/H1 非条件参数逐位一致）
         with _rng_scope(cond_rng_isolated):
             self.film = (ConditionFiLM(cond_dim, self.dim, lam=cond_lambda)
@@ -189,19 +186,25 @@ class CPMHorizonHead(nn.Module):
         """
         b, f, p, d = context.shape
         h_out = self.horizon
-        # 查询 [B, F, H, D] = e^ROI + e^horizon
-        q = (roi_embed.to(dtype=context.dtype).view(1, f, 1, d)
-             + self.horizon_embed.to(dtype=context.dtype).view(1, 1, h_out, d))
-        queries = q.expand(b, f, h_out, d)
         extra_memory, delta, memory_scale = self.dynamic_adapter(
             context, roi_embed, multiscale_state, phase_features)
-        queries = queries + delta
+        # 查询 [B, F, H, D] = e^ROI + e^horizon，保持与动态查询同精度（避免 AMP 下无意升回 FP32）
+        q_dtype = delta.dtype
+        roi_q = roi_embed if roi_embed.dtype == q_dtype else roi_embed.to(q_dtype)
+        hor_q = self.horizon_embed if self.horizon_embed.dtype == q_dtype else self.horizon_embed.to(q_dtype)
+        q = roi_q.view(1, f, 1, d) + hor_q.view(1, 1, h_out, d)
+        queries = q.expand(b, f, h_out, d) + delta
         if self.film is not None and cond is not None:
             scale, shift = self.film(cond)
+            if scale.dtype != queries.dtype:
+                scale, shift = scale.to(queries.dtype), shift.to(queries.dtype)
             queries = queries * (1.0 + scale.view(b, 1, 1, d)) \
                 + shift.view(b, 1, 1, d)
         # 额外记忆以小门控残差读取；两组记忆都只来自可见历史。
-        m_base = torch.cat((context.reshape(b, -1, d), extra_memory), 1)
+        ctx_flat = context.reshape(b, -1, d)
+        if ctx_flat.dtype != extra_memory.dtype:
+            extra_memory = extra_memory.to(ctx_flat.dtype)
+        m_base = torch.cat((ctx_flat, extra_memory), 1)
         q_flat = queries.reshape(b, f * h_out, d)
         for layer in self.layers:
             attn_out = layer['attn'](layer['norm_q'](q_flat),
@@ -210,11 +213,7 @@ class CPMHorizonHead(nn.Module):
             q_flat = q_flat + layer['drop'](attn_out)
             q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
         features = self.future_temporal(q_flat.reshape(b, f, h_out, d))
-        out = self.out_proj(features.reshape(b, f*h_out, d))
-        if self.num_quantiles is None:
-            out = out.view(b, f, h_out)
-        else:
-            out = out.view(b, f, h_out, self.num_quantiles)
+        out = self.out_proj(features.reshape(b, f*h_out, d)).view(b, f, h_out)
         return (out, features) if return_features else out
 
 
@@ -248,7 +247,8 @@ class _CrossAttention(nn.Module):
         split = kh.shape[2] - extra_memory_count
         out = F.scaled_dot_product_attention(qh, kh[:, :, :split], vh[:, :, :split], dropout_p=dropout)
         extra = F.scaled_dot_product_attention(qh, kh[:, :, split:], vh[:, :, split:], dropout_p=dropout)
-        out = out + memory_scale.to(dtype=out.dtype) * extra
+        ms = memory_scale if memory_scale.dtype == out.dtype else memory_scale.to(out.dtype)
+        out = out + ms * extra
         out = out.transpose(1, 2).reshape(b, nq, self.dim)
         return self.out_proj(out)
 
@@ -268,10 +268,9 @@ class NeuroTwinTFM(nn.Module):
                  condition_arm: Optional[str] = None, use_revin: bool = True,
                  multiscale_channels: int = 64,
                  phase_modes: int = 13, tr_seconds: float = 2.,
-                 long_phase_primary: Optional[bool] = None,
-                 probabilistic: Optional[bool] = None,
-                 lora_rank: int = 0, lora_alpha: float = 16.0,
-                 lora_dropout: float = 0.0):
+                 cov_rank: int = 8,
+                 max_rho: float = 0.98, min_sigma: float = 1e-3,
+                 sample_seed: int = DEFAULT_SAMPLE_SEED):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -279,11 +278,8 @@ class NeuroTwinTFM(nn.Module):
         self.patch_len, self.dim = int(patch_len), int(dim)
         self.cpm_horizon = int(cpm_horizon)
         self.use_revin = bool(use_revin)
-        self.register_buffer('_roi_eye', torch.eye(self.features, dtype=torch.bool),
-                             persistent=False)
-        # P0-B 长程主路径切换：纯属性（非参数/缓冲），不进 state_dict，
-        # 旧权重反射重建时缺省 None→False 保持原混合行为。
-        self.long_phase_primary = bool(long_phase_primary)
+        self.cov_rank = int(cov_rank)
+        self.default_sample_seed = int(sample_seed)
         self.condition_cfg_dict = dict(condition_config) if condition_config else None
         cfg_arm = (condition_config or {}).get('arm')
         if condition_arm is not None and condition_arm not in ARMS:
@@ -317,19 +313,23 @@ class NeuroTwinTFM(nn.Module):
             dim=dim, dropout=dropout)
         self.blocks = nn.ModuleList([
             TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio,
-                            dropout=dropout, lora_rank=lora_rank,
-                            lora_alpha=lora_alpha, lora_dropout=lora_dropout)
+                            dropout=dropout)
             for _ in range(num_layers)])
         self.final_norm = RMSNorm(dim)
         self.cpm_head = CPMHorizonHead(
             dim=dim, horizon=cpm_horizon, num_heads=num_heads,
             num_layers=cpm_layers, dropout=dropout, cond_dim=cond_dim or None,
-            cond_rng_isolated=self.conditioning_on,
-            num_quantiles=len(QUANTILES) if probabilistic else None)
-        self.probabilistic = bool(probabilistic)
-        self.quantiles = QUANTILES if probabilistic else None
+            cond_rng_isolated=self.conditioning_on)
         self.multiscale_encoder = MultiScaleTemporalEncoder(multiscale_channels, dim)
-        self.phase_forecast = LocalGlobalPhaseForecast(context_max, cpm_horizon, dim, phase_modes, tr_seconds)
+        self.phase_forecast = LocalGlobalPhaseForecast(
+            context_max, cpm_horizon, dim, phase_modes, tr_seconds)
+        self.cov_head = HorizonLowRankCovHead(
+            dim=dim, num_rois=features, horizon=cpm_horizon,
+            cov_rank=self.cov_rank,
+            max_rho=max_rho, min_sigma=min_sigma)
+        self.register_buffer('_roi_eye', torch.eye(self.features, dtype=torch.bool), persistent=False)
+        h_norm = torch.arange(1, self.cpm_horizon + 1, dtype=torch.float32) / self.cpm_horizon
+        self.register_buffer('_horizon_alpha_buf', 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10), persistent=False)
 
     def _prepare_condition(self, condition, condition_epoch=None):
         if condition is None:
@@ -346,27 +346,43 @@ class NeuroTwinTFM(nn.Module):
         num = torch.bmm(r, r.transpose(1, 2))
         denom = torch.sqrt((r * r).sum(-1, keepdim=True) + 1e-6)
         corr = num / (denom * denom.transpose(1, 2))
-        return corr.masked_fill(self._roi_eye, 0.0)
+        n = x_grid.shape[1]
+        eye = self._roi_eye if n == self.features else torch.eye(n, dtype=torch.bool, device=x_grid.device)
+        return corr.masked_fill(eye, 0.0)
 
     def _history_fc_adj(self, x_grid: torch.Tensor) -> torch.Tensor:
         return self._history_fc_signed(x_grid).abs()
 
     def _encode(self, x_grid: torch.Tensor):
         graph = self.sc_prior(x_grid.unsqueeze(2), self._history_fc_adj(x_grid))
-        log_adj = torch.log((graph['A_eff'] + SCGuidedROIAttention.LOG_EPS).clamp_min(0.0))
         tokens = self.patch_embed(x_grid)
+        adj = graph['A_eff']
+        log_adj = torch.log((adj + 1e-6).clamp_min(0.0))
         for block in self.blocks:
-            tokens = block(tokens, graph['A_eff'], log_adj)
+            tokens = block(tokens, adj, log_adj=log_adj)
         return self.final_norm(tokens), graph
 
     def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
         """P0-B 无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
-        return self.cpm_head._horizon_alpha_buf.to(dtype=reference.dtype)
+        buf = self._horizon_alpha_buf
+        return buf if buf.dtype == reference.dtype else buf.to(dtype=reference.dtype)
+
+    def _revin_channel_scale(self, norm_stats) -> Optional[torch.Tensor]:
+        if self.rev_norm is None or norm_stats is None:
+            return None
+        _, stdev = norm_stats
+        scale = stdev.squeeze(-1).squeeze(-1).float()
+        if self.rev_norm.affine:
+            w = self.rev_norm.affine_weight.float().view(1, -1) + self.rev_norm.eps
+            scale = scale / w
+        return scale
 
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,
-                return_tokens: bool = False, *, return_future_features: bool = False) -> tuple:
-        """输出完整 [B,F,H] 预测及图、条件表示等辅助信息；不读取未来。"""
+                return_tokens: bool = False, *, return_future_features: bool = False,
+                num_samples: int = 0, generator: Optional[torch.Generator] = None,
+                sample_seed: Optional[int] = None) -> tuple:
+        """输出完整 [B,F,H] 预测均值及低秩空间协方差、采样轨迹与图/条件辅助信息；不读取未来。"""
         x_grid, _ = build_context_grid(x)
         norm_stats = None
         if self.rev_norm is not None:
@@ -376,56 +392,66 @@ class NeuroTwinTFM(nn.Module):
         tokens, graph = self._encode(x_grid)
         state = self.multiscale_encoder(x_grid)
         phase_features, oscillation = self.phase_forecast(x_grid, state)
-        decoded = self.cpm_head(tokens, self.patch_embed.roi_embed, cond, state, phase_features,
-                                return_features=return_future_features)
-        if return_future_features:
-            prediction, future_features = decoded
-            cpm_prediction = prediction
-        else:
-            prediction = decoded
+        prediction, future_features = self.cpm_head(
+            tokens, self.patch_embed.roi_embed, cond, state, phase_features,
+            return_features=True)
+        cpm_prediction = prediction
         gate = self.phase_forecast.correction_gate(state, phase_features)
-        if prediction.ndim == 4:
-            # 概率变体：振荡/门控广播到所有分位数（共同平移，保持区间宽度）。
-            osc = oscillation.unsqueeze(-1)
-            g = gate.unsqueeze(-1)
-            if self.long_phase_primary:
-                alpha = self._horizon_alpha(prediction).view(1, 1, -1, 1)
-                prediction = alpha * prediction + (1 - alpha) * osc + g * osc
-            else:
-                prediction = prediction + g * osc
-        elif self.long_phase_primary:
-            # P0-B：时距依赖的无参混合 alpha(h)，长程以 FFT 锚定振荡为主、
-            # CPM 为辅（方案 §P0-B）。
-            alpha = self._horizon_alpha(prediction)
-            prediction = alpha * prediction + (1 - alpha) * oscillation + gate * oscillation
-        else:
-            prediction = prediction + gate * oscillation
+        # 时距依赖无参混合 alpha(h)：短程以 CPM 为主，长程以 FFT 锚定振荡为主。
+        alpha = self._horizon_alpha(prediction)
+        prediction = alpha * prediction + (1 - alpha) * oscillation + gate * oscillation
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
-        unsorted = prediction if prediction.ndim == 4 else None
         if self.rev_norm is not None:
-            if prediction.ndim == 4:
-                # 逐分位数 denorm（RevIN 仅支持 4-D 输入），再排序修复仿射权重为负时的交叉。
-                unsorted = torch.stack([
-                    self.rev_norm(prediction[..., q].unsqueeze(-1), 'denorm',
-                                  stats=norm_stats).squeeze(-1)
-                    for q in range(prediction.shape[-1])], dim=-1)
-                prediction = unsorted.sort(dim=-1).values
-            else:
-                prediction = self.rev_norm(
-                    prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
-        aux = {'sc_prior': graph, 'norm_stats': norm_stats}
+            prediction = self.rev_norm(
+                prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
+        channel_scale = self._revin_channel_scale(norm_stats)
+        cov = self.cov_head(future_features, channel_scale=channel_scale)
+        aux = {
+            'sc_prior': graph,
+            'norm_stats': norm_stats,
+            'L': cov['L'],
+            'sigma': cov['sigma'],
+            'rho_z': cov['rho_z'],
+            'rho_u': cov['rho_u'],
+            'channel_scale': channel_scale,
+        }
+        if int(num_samples) > 0:
+            aux['samples'] = reparameterized_ar1_sample(
+                prediction, cov['L'], cov['sigma'], cov['rho_z'], cov['rho_u'],
+                num_samples=int(num_samples), generator=generator, seed=sample_seed)
         if return_future_features:
             aux.update(future_features=future_features, cpm_prediction=cpm_prediction)
-        if unsorted is not None:
-            # 排序使 head 各索引的分位角色可被训练置换，逸出度量须用排序前的通道顺序。
-            aux['quantiles_unsorted'] = unsorted
         if cond is not None:
             aux['condition_embedding'] = cond
         if return_tokens:
             aux['history_tokens'] = tokens
             aux.update(dynamic)
         return prediction, aux
+
+    def sample(self, x: torch.Tensor, condition: Optional[dict] = None,
+               num_samples: int = 24, *, generator: Optional[torch.Generator] = None,
+               seed: Optional[int] = None, return_dist: bool = False):
+        """固定或显式种子的平稳 AR(1) 重参数采样接口，默认返回 [B, S, F, H]。"""
+        effective_seed = (
+            self.default_sample_seed
+            if (seed is None and generator is None and not self.training)
+            else seed
+        )
+        mu, aux = self.forward(
+            x, condition=condition, num_samples=int(num_samples),
+            generator=generator, sample_seed=effective_seed)
+        if return_dist:
+            return aux['samples'], mu, aux
+        return aux['samples']
+
+    @staticmethod
+    def covariance_matrices(L: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+        """显式构造 [B, H, F, F] 空间协方差矩阵 Sigma_h = L_h L_h^T + diag(sigma_h^2)。"""
+        with torch.autocast(device_type=L.device.type, enabled=False):
+            Lf = L.float()
+            var = sigma.float().square()
+            return torch.matmul(Lf, Lf.transpose(-1, -2)) + torch.diag_embed(var)
 
     def forecast_horizon(self, history: torch.Tensor,
                          condition: Optional[dict] = None) -> torch.Tensor:

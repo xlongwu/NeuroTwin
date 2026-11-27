@@ -13,9 +13,8 @@ command=("${PYTHON:-python}" -u main.py --mode "$mode")
 [[ -z "${DATA_ROOT:-}" ]] || command+=(--data_root "$DATA_ROOT")
 [[ -z "${DEVICE:-}" ]] || command+=(--device "$DEVICE")
 [[ -z "${CHECKPOINT_DIR:-}" ]] || command+=(--checkpoint_dir "$CHECKPOINT_DIR")
-[[ -z "${RESUME_TRAINING_STATE:-}" ]] || command+=(--resume_training_state "$RESUME_TRAINING_STATE")
-if [[ "${SAVE_TRAINING_STATE:-True}" != False ]]; then command+=(--save_training_state); fi
-if [[ "$mode" == pretrain && -n "${INIT_WEIGHT:-}" ]]; then command+=(--init_weight "$INIT_WEIGHT"); fi
+[[ -z "${RESUME:-}" ]] || command+=(--resume "$RESUME")
+if [[ "${SAVE_TRAINING_STATE:-True}" == False ]]; then command+=(--no_save_training_state); else command+=(--save_training_state); fi
 if [[ "$mode" == finetune && -n "${HC_WEIGHT:-}" ]]; then command+=(--pretrained_weight "$HC_WEIGHT"); fi
 if [[ "${EVAL_AFTER_TRAIN:-True}" == False ]]; then command+=(--no_eval_after_train); fi
 exec "${command[@]}" "$@"
