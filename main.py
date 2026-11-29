@@ -397,6 +397,7 @@ def main(args):
         lambda_es=args.lambda_es,
         lambda_vs=args.lambda_vs,
         vs_order=args.vs_order,
+        lambda_loop_ds=args.lambda_loop_ds,
     ).to(device)
     if ckpt_cfg is not None and isinstance(ckpt_cfg.get('loss_weights'), dict):
         with torch.no_grad():
@@ -499,6 +500,7 @@ def main(args):
                 loss,terms=criterion(
                     pred, aux['L'], aux['sigma'], target, mask, anchor, x[:, :, 0, -32:],
                     samples=aux.get('samples'),
+                    loop_preds=aux.get('loop_preds'),
                 )
             scaler.scale(loss).backward()
             if args.grad_clip>0:

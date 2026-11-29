@@ -197,7 +197,8 @@ def test_learnable_wavelet_basis_physics_grads_and_transfer(tmp_path):
     base_args = dict(
         mode='pretrain', num_rois=6, context_max=64, tfm_dim=16, tfm_layers=2,
         tfm_heads=2, tfm_ff_ratio=4, tfm_patch_len=8, cpm_horizon=32,
-        cpm_layers=1, norm=True, dropout=0.0, sc_prior_mode='soft_prior',
+        cpm_layers=1, cpm_loop_steps=3, cpm_loop_ff_ratio=4,
+        norm=True, dropout=0.0, sc_prior_mode='soft_prior',
         sc_lambda_mode='global', sc_lambda_init=0.7, sc_prior_rank=12,
         sc_delta_a=True, sc_delta_rank=None, sc_sinkhorn_iters=64,
         multiscale_channels=8, phase_modes=13, tr_seconds=2.0, cov_rank=8,

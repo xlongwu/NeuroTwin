@@ -29,10 +29,13 @@ def test_official_config_is_single_noaug_two_stage_recipe():
     assert cfg['_meta']['display_name'] == '无数据增强两阶段概率预测方案'
     assert cfg['architecture']['context_min'] == cfg['architecture']['context_max'] == 64
     assert cfg['architecture']['cpm_horizon'] == 32
+    assert cfg['architecture']['cpm_layers'] == 1
+    assert cfg['architecture']['cpm_loop_steps'] == 3
+    assert cfg['architecture']['cpm_loop_ff_ratio'] == 4
     assert cfg['probabilistic'] == dict(
         cov_rank=8, max_rho=0.98, min_sigma=0.001,
         num_samples=24, sample_seed=20261010, lambda_fidelity=1.0, lambda_nll=0.5,
-        lambda_es=1.0, lambda_vs=1.0, vs_order=0.5,
+        lambda_es=1.0, lambda_vs=1.0, vs_order=0.5, lambda_loop_ds=0.25,
     )
     assert cfg['training']['batch_size'] == 64
     assert cfg['training']['ema_decay'] == .99
@@ -53,18 +56,11 @@ def test_official_config_is_single_noaug_two_stage_recipe():
 
 def test_registered_weight_metadata():
     cfg = load_model_config()
-    expected = {
-        'pretrain': ('checkpoints/B2短周期验证_BS64_20261127/HC/pretrain_best.pt',
-                     '9242f9cbd218295c348856dd8a72eaf6fc30b9237788a795a408321eeba44395', 60),
-        'finetune': ('checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt',
-                     '6a85cdcb188f2fb956266e41f3ec9db53e0516c2e5934791a12673fa79eb82a2', 40),
-    }
-    for mode, (path, sha256, epoch) in expected.items():
+    for mode in ('pretrain', 'finetune'):
         weight = cfg['weights'][mode]
-        assert weight['path'] == path
-        assert weight['sha256'] == sha256
-        assert int(sha256, 16) >= 0
-        assert weight['epoch'] == epoch
+        assert weight['path'] == ''
+        assert weight['sha256'] == ''
+        assert weight['epoch'] is None
         assert weight['epoch_indexing'] == '1-based'
 
 
@@ -99,6 +95,16 @@ def test_contract_rejects_loss_and_probabilistic_drift():
     drifted_samples.num_samples = 8
     with pytest.raises(ValueError, match='num_samples'):
         verify_checkpoint_contract(drifted_samples, cfg)
+
+    drifted_loops = SimpleNamespace(**vars(args))
+    drifted_loops.cpm_loop_steps = 2
+    with pytest.raises(ValueError, match='cpm_loop_steps'):
+        verify_checkpoint_contract(drifted_loops, cfg)
+
+    drifted_ds = SimpleNamespace(**vars(args))
+    drifted_ds.lambda_loop_ds = 0.0
+    with pytest.raises(ValueError, match='lambda_loop_ds'):
+        verify_checkpoint_contract(drifted_ds, cfg)
 
     wrong_arm = SimpleNamespace(**vars(args))
     wrong_arm.condition_arm = 'demo'
@@ -189,7 +195,12 @@ def test_hc_mdd_transfer_strict_probabilistic_only_and_rejects_missing_params(tm
 
 
 def test_incomplete_or_old_structure_checkpoint_is_rejected(tmp_path):
-    path = tmp_path/'old.pt'
-    torch.save(dict(arch_version=7, state_dict={}, config={}), path)
+    old_path = tmp_path / 'old_v7.pt'
+    torch.save(dict(arch_version=7, state_dict={}, config={}), old_path)
+    with pytest.raises(ValueError, match='仅支持当前V2权重格式'):
+        optim.read_checkpoint(old_path)
+
+    incomplete_path = tmp_path / 'incomplete_v8.pt'
+    torch.save(dict(arch_version=8, state_dict={}, config={}), incomplete_path)
     with pytest.raises(ValueError, match='完整正式概率结构'):
-        optim.read_checkpoint(path)
+        optim.read_checkpoint(incomplete_path)

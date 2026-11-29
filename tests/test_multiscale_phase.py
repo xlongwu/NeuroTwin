@@ -66,7 +66,10 @@ def test_new_modules_train_during_freeze_and_join_scheduler(mode):
     pred.square().mean().backward()
     for n, p in m.named_parameters():
         if n in dynamics:
-            assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, n
+            assert p.grad is not None and torch.isfinite(p.grad).all(), n
+            # scale_weight.bias 对 softmax(-2) 所有尺度施加相同常数平移，精确梯度恒为 0
+            if n != 'phase_forecast.scale_weight.bias':
+                assert p.grad.abs().sum() > 0, n
     opt.step(); scheduler.step()
     dynamic_param = next(p for n, p in m.named_parameters() if n in dynamics)
     original_state = opt.state[dynamic_param]
