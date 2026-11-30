@@ -2,7 +2,7 @@
 
 > 面向静息态 fMRI 的脑数字孪生模型：以 116 个 AAL ROI 的 64 TR 可见历史预测未来 32 TR 脑活动。
 
-输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为历史功能图引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底、动态条件 CPM、未来时距因果卷积与时距依赖振荡主路径；概率头输出逐时距低秩空间协方差和平稳 AR(1) 跨时距潜变量。
+输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为历史功能图引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底、动态条件 CPM（1 层交叉注意力 Prelude + 3 轮共享时空分解 Loop Core）与时距依赖振荡主路径；概率头输出逐时距低秩空间协方差和平稳 AR(1) 跨时距潜变量。
 
 ## 正式方案
 
@@ -11,12 +11,12 @@
 1. **HC 预训练**：在 HC 队列上使用人口学三字段条件（`hc3` / `demo`）从头训练。
 2. **MDD 条件微调**：从 HC 权重迁移并继承共享人口学统计量，在 MDD 队列上扩展至八字段条件（`mdd8` / `cat`）微调。
 
-固定数据流与训练口径：关闭全部波形级数据增强；校准 → 历史 RevIN → 历史功能图与四层 TFM 编码 → 多尺度历史与可学习小波状态 → 动态查询 → 条件 CPM → 未来时距因果卷积 → `alpha(h)` 振荡主路径融合 → 逐时距低秩空间协方差头（`r=8` + 平稳 AR(1) 跨时距潜变量）。损失采用七项平滑时距加权保真损失 + FP32 Woodbury 精确高斯 NLL + 固定采样 `S=24` 重参数化 Energy Score / Variogram Score；验证集按 `metric_selection_prob` 联合选模。
+固定数据流与训练口径：关闭全部波形级数据增强；校准 → 历史 RevIN → 历史功能图与四层 TFM 编码 → 多尺度历史与可学习小波状态 → 动态查询 → 条件 CPM Prelude（1 层）→ 3 轮共享时空分解 Loop Core（未来因果时间注意力 + 图引导跨 ROI 注意力 + 输入锚定）→ `alpha(h)` 振荡主路径融合 → 逐时距低秩空间协方差头（`r=8` + 平稳 AR(1) 跨时距潜变量）。损失采用七项平滑时距加权保真损失 + Ouro 式循环深监督（`lambda_loop_ds=0.25`）+ FP32 Woodbury 精确高斯 NLL + 固定采样 `S=24` 重参数化 Energy Score / Variogram Score；验证集按 `metric_selection_prob` 联合选模。
 
 | 角色 | 登记状态 | 正式权重 | best 轮次 |
 |---|---|---|---|
-| **HC 预训练** | 已登记 | `checkpoints/B2短周期验证_BS64_20261127/HC/pretrain_best.pt` | 60 |
-| **MDD 条件微调** | 已登记 | `checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt` | 40 |
+| **HC 预训练** | 已登记 | `checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt` | 60 |
+| **MDD 条件微调** | 已登记 | `checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt` | 40 |
 
 权重路径保留历史训练目录名，权重文件本身未改名或移动；路径、SHA256 与轮次统一登记在 `configs/neurotwin.json`。正式权重和评价产物只保留本地，不随 Git 推送。
 
@@ -55,7 +55,7 @@ python model.py --mode finetune --device cpu
 
 # 3. 最小原始扫描推理（显式指定权重与被试 ID）
 python inference_twin.py \
-  --checkpoint checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt \
+  --checkpoint checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt \
   --raw "$DATA_ROOT/AAL116_data/Data/MDD/<被试文件>.npz" \
   --subject_id <被试ID> --mode finetune --horizon 32 --device cuda:0 \
   --data_root "$DATA_ROOT" \
@@ -134,7 +134,7 @@ DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 | `unfreeze_last_layers` | 4 | 2 |
 | `backbone_lr_scale` | 1.0 | 0.15 |
 | `cpm_lr_scale` | 1.0 | 0.20 |
-| `patience` | 8 | 8 |
+| `patience` | 8 | 40 |
 
 完整参数以 `configs/neurotwin.json` 为准。HC 使用全参数训练；MDD 前三轮冻结主干，第四轮解冻最后两层 TFM、整个 CPM、final norm 与 RevIN，并恢复优化器状态。
 

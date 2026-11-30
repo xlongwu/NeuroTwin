@@ -12,7 +12,7 @@
 | `graph_prior.py` | 历史 FC、可学习图、低秩残差及对称 Sinkhorn |
 | `conditioning.py` | HC 三字段（`hc3`）；MDD 共享编码与新增五个临床字段（`mdd8`） |
 | `common.py` | 可逆归一化、图归一化和共享张量运算 |
-| `__init__.py` | 权重容器格式 `ARCH_VERSION=8`；严格参数键限定为方案 A 完整概率结构 |
+| `__init__.py` | 权重容器格式 `ARCH_VERSION=8`；严格参数键限定为完整 V2 正式概率结构（CPM Loop Core） |
 
 输入 `[B,116,1,64]`，前向返回 `(prediction, aux)`，预测均值为 `[B,116,32]`，`aux` 含 `L [B,32,116,8]`、`sigma [B,32,116]`、`rho_z`、`rho_u`；传入 `num_samples > 0` 或调用 `sample(history, condition, num_samples=24)` 可获取 `[B,S,116,32]` 跨时距相关轨迹采样。所有模块只读取可见历史、字段条件和已知时距，不输入真实未来。
 

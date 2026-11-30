@@ -2,7 +2,7 @@
   "_meta": {
     "name": "neurotwin",
     "status": "official",
-    "description": "唯一正式路线（方案A分支）：不采用数据增强的两阶段概率预测训练（HC 从头预训练 → MDD 条件微调），CPMHorizonHead 采用 1 层交叉注意力 Prelude + 3 轮共享时空分解 Loop Core（含输入锚定、每轮独立 beta_k/Norm 与 Ouro 式深监督），配合 Δt=TR 可学习 Slow-4/Slow-5 小波基底、七项保真损失与低秩 AR(1) 概率联合优化。",
+    "description": "唯一正式路线：不采用数据增强的两阶段概率预测训练（HC 从头预训练 → MDD 条件微调），CPMHorizonHead 采用 1 层交叉注意力 Prelude + 3 轮共享时空分解 Loop Core（含输入锚定、每轮独立 beta_k/Norm 与 Ouro 式深监督），配合 Δt=TR 可学习 Slow-4/Slow-5 小波基底、七项保真损失与低秩 AR(1) 概率联合优化。",
     "display_name": "无数据增强两阶段概率预测方案"
   },
   "architecture": {
@@ -147,7 +147,8 @@
       "unfreeze_last_layers": 2,
       "backbone_lr_scale": 0.15,
       "cpm_lr_scale": 0.2,
-      "ema_decay": 0.99
+      "ema_decay": 0.99,
+      "patience": 40
     }
   },
   "evaluation_protocol": {
@@ -157,18 +158,18 @@
   },
   "weights": {
     "pretrain": {
-      "path": "",
-      "sha256": "",
-      "epoch": null,
+      "path": "checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt",
+      "sha256": "15c5189dd98e638a5c1bf22c2ae09134f0144a8a741702f5de7f09570a14f9e5",
+      "epoch": 60,
       "epoch_indexing": "1-based",
-      "note": "方案A（CPM Loop Core，ARCH_VERSION=8）实验分支尚未登记正式 HC 权重"
+      "note": "完整数据 HC 从头预训练正式权重（CPM Loop Core，ARCH_VERSION=8）"
     },
     "finetune": {
-      "path": "",
-      "sha256": "",
-      "epoch": null,
+      "path": "checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt",
+      "sha256": "4c0931b3bbbafa3fba13b8317a96910f575eb2faae22d88b8d811d6ccb3a7e5e",
+      "epoch": 40,
       "epoch_indexing": "1-based",
-      "note": "方案A（CPM Loop Core，ARCH_VERSION=8）实验分支尚未登记正式 MDD 权重"
+      "note": "完整数据 MDD 条件微调正式权重（CPM Loop Core + Ouro 深监督，ARCH_VERSION=8）"
     }
   }
 }

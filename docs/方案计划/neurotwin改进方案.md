@@ -1,6 +1,6 @@
 # NeuroTwin 正式概率预测方案
 
-> 更新日期：2026-11-27
+> 更新日期：2026-11-30
 >
 > 状态：当前唯一正式训练、推理与分析基线。
 >
@@ -18,7 +18,7 @@
 2. 历史 signed-Pearson FC 绝对值图与可学习软图混合，叠加低秩残差、自环与 Sinkhorn。
 3. 四层因果时空 Transformer 编码历史，融合膨胀率 1/2/4/8 的多尺度因果卷积。
 4. 使用 `Δt=TR` 参数化的可学习 Slow-4/Slow-5 复指数高斯小波基底。
-5. 动态 CPM 一次生成 H32，融合未来时距因果卷积与 `alpha(h)` 振荡主路径。
+5. 动态 CPM 先经 1 层交叉注意力 Prelude 初始化，再由 3 轮共享时空分解 Loop Core（未来因果时间注意力 + 图引导跨 ROI 空间注意力 + 输入锚定）一次生成 H32，并融合 `alpha(h)` 振荡主路径。
 6. 逐时距低秩空间协方差头输出 `L`、`sigma`、`rho_z`、`rho_u`，使用平稳 AR(1) 跨时距潜变量生成 `S=24` 条重参数采样。
 
 HC 使用 `hc3/demo` 三字段条件；MDD 使用 `mdd8/cat` 八字段条件，共享 HC 编码与统计量，新增字段由 Delta Encoder 编码。
@@ -34,18 +34,18 @@ HC 使用 `hc3/demo` 三字段条件；MDD 使用 `mdd8/cat` 八字段条件，�
 | 学习率 | `1e-5 → 4e-4 → 1e-5` | `1e-5 → 1.6e-4 → 6e-6` |
 | warmup | 2 轮 | 全局 1 轮 + 解冻 1 轮 |
 | 主干 | 全参数训练 | 前 3 轮冻结；第 4 轮解冻最后两层 TFM、CPM、final norm 与 RevIN |
-| 早停 | patience=8 | patience=8 |
+| 早停 | patience=8 | patience=40 |
 
 优化器为 AdamW，`β=(0.9,0.95)`，weight decay=0.01；使用 AMP/TF32、梯度裁剪 1.0、EMA=0.99。学习率按 optimizer step 推进，采用线性 warmup 与单次相对余弦退火。
 
-损失由七项平滑时距加权保真损失、FP32 Woodbury 精确高斯 NLL、Energy Score 与 Variogram Score 组成。验证集按 `metric_selection_prob` 选择 EMA best。
+损失由七项平滑时距加权保真损失、Ouro 式循环深监督（`lambda_loop_ds=0.25`）、FP32 Woodbury 精确高斯 NLL、Energy Score 与 Variogram Score 组成。验证集按 `metric_selection_prob` 选择 EMA best。
 
 ## 4. 正式权重
 
 | 角色 | 路径 | SHA256 | best 轮次 |
 |---|---|---|---|
-| HC | `checkpoints/B2短周期验证_BS64_20261127/HC/pretrain_best.pt` | `9242f9cbd218295c348856dd8a72eaf6fc30b9237788a795a408321eeba44395` | 60 |
-| MDD | `checkpoints/B2短周期验证_BS64_20261127/MDD/finetune_best.pt` | `6a85cdcb188f2fb956266e41f3ec9db53e0516c2e5934791a12673fa79eb82a2` | 40 |
+| HC | `checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt` | `15c5189dd98e638a5c1bf22c2ae09134f0144a8a741702f5de7f09570a14f9e5` | 60 |
+| MDD | `checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt` | `4c0931b3bbbafa3fba13b8317a96910f575eb2faae22d88b8d811d6ccb3a7e5e` | 40 |
 
 路径中的目录名是历史训练产物名称，不代表另一方案。权重文件不随 Git 推送；`model.py` 在本地严格校验配置契约、全部参数键与 SHA256。
 

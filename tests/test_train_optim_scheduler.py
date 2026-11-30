@@ -226,7 +226,7 @@ def test_parse_args_mode_specific_optimized_defaults_and_override():
     assert pre.backbone_lr_scale == pytest.approx(1.0) and pre.cpm_lr_scale == pytest.approx(1.0)
 
     ft = parse_args(['--mode', 'finetune'])
-    assert ft.name == 'MDD' and ft.batch_size == 64 and ft.train_epochs == 40 and ft.patience == 8
+    assert ft.name == 'MDD' and ft.batch_size == 64 and ft.train_epochs == 40 and ft.patience == 40
     assert ft.freeze_backbone_epochs == 3 and ft.warmup_epochs == 1
     assert ft.lr_init == pytest.approx(1e-5) and ft.lr_peak == pytest.approx(1.6e-4)
     assert ft.lr_final == pytest.approx(6e-6) and ft.unfreeze_warmup_epochs == 1

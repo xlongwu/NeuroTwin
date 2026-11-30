@@ -47,6 +47,7 @@ def test_official_config_is_single_noaug_two_stage_recipe():
     assert cfg['training_by_mode']['finetune']['backbone_lr_scale'] == .15
     assert cfg['training_by_mode']['finetune']['cpm_lr_scale'] == .2
     assert cfg['training_by_mode']['finetune']['unfreeze_last_layers'] == 2
+    assert cfg['training_by_mode']['finetune']['patience'] == 40
     assert sorted(cfg['weights']) == ['finetune', 'pretrain']
     assert cfg['loss'] == dict(lambda_rec=1., lambda_fc=.1, lambda_freq=.05, lambda_dfc=.08,
                                lambda_delta=.3, lambda_corr=.2, lambda_local_corr=.03,
@@ -56,11 +57,18 @@ def test_official_config_is_single_noaug_two_stage_recipe():
 
 def test_registered_weight_metadata():
     cfg = load_model_config()
-    for mode in ('pretrain', 'finetune'):
+    expected = {
+        'pretrain': ('checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt',
+                     '15c5189dd98e638a5c1bf22c2ae09134f0144a8a741702f5de7f09570a14f9e5', 60),
+        'finetune': ('checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt',
+                     '4c0931b3bbbafa3fba13b8317a96910f575eb2faae22d88b8d811d6ccb3a7e5e', 40),
+    }
+    for mode, (path, sha256, epoch) in expected.items():
         weight = cfg['weights'][mode]
-        assert weight['path'] == ''
-        assert weight['sha256'] == ''
-        assert weight['epoch'] is None
+        assert weight['path'] == path
+        assert weight['sha256'] == sha256
+        assert int(sha256, 16) >= 0
+        assert weight['epoch'] == epoch
         assert weight['epoch_indexing'] == '1-based'
 
 
