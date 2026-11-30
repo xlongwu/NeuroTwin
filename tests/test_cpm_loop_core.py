@@ -239,3 +239,20 @@ def test_loop_core_optimizer_grouping_and_finetune_freeze():
     assert id(core.anchor_gates) in cpm_nd_ids
     assert id(core.loop_embed) in cpm_nd_ids
     assert id(core.norm_temporal[0].weight) in cpm_nd_ids
+
+
+def test_loop_preds_active_under_finetune_set_training_mode():
+    """微调模式调用 set_training_mode 后 model.training 为 False，但 cpm_head.training 为 True 时仍应产出 loop_preds。"""
+    torch.manual_seed(2024)
+    model = _small_conditioned_model(loop_steps=3)
+    optim.set_training_mode(model, encoder_unfrozen=True, unfreeze_last_layers=1)
+    assert model.training is False and model.cpm_head.training is True
+
+    x = torch.randn(2, 5, 1, 64)
+    cond = dict(cond_z=torch.randn(2, 3), cond_code=torch.ones(2, 3, dtype=torch.long), cond_mask=torch.ones(2, 3))
+    _, aux = model(x, condition=cond, num_samples=0)
+    assert 'loop_preds' in aux and len(aux['loop_preds']) == 2
+
+    model.eval()
+    _, aux_eval = model(x, condition=cond, num_samples=0)
+    assert 'loop_preds' not in aux_eval

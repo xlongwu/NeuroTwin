@@ -518,7 +518,7 @@ class NeuroTwinTFM(nn.Module):
         tokens, graph, log_adj = self._encode(x_grid)
         state = self.multiscale_encoder(x_grid)
         phase_features, oscillation = self.phase_forecast(x_grid, state)
-        want_loop_preds = bool(self.training or return_loop_preds) and self.cpm_head.loop_steps > 1
+        want_loop_preds = bool(self.training or self.cpm_head.training or return_loop_preds) and self.cpm_head.loop_steps > 1
         head_out = self.cpm_head(
             tokens, self.patch_embed.roi_embed, cond, state, phase_features,
             adj=graph['A_eff'], log_adj=log_adj,
