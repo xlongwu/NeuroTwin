@@ -294,9 +294,12 @@ class ProbabilisticForecastLoss(nn.Module):
         vs_order: float = 0.5,
         vs_spatial_weight: float = 1.0,
         vs_temporal_weight: float = 1.0,
+        lambda_loop_ds: float = 0.0,
         eps: float = 1e-8,
     ):
         super().__init__()
+        if float(lambda_loop_ds) < 0.0:
+            raise ValueError(f'lambda_loop_ds 必须 >= 0，收到 {lambda_loop_ds}')
         self.lambda_fidelity = float(lambda_fidelity)
         self.lambda_nll = float(lambda_nll)
         self.lambda_es = float(lambda_es)
@@ -304,6 +307,7 @@ class ProbabilisticForecastLoss(nn.Module):
         self.vs_order = float(vs_order)
         self.vs_spatial_weight = float(vs_spatial_weight)
         self.vs_temporal_weight = float(vs_temporal_weight)
+        self.lambda_loop_ds = float(lambda_loop_ds)
         self.eps = float(eps)
         self.fidelity_loss = ForecastFidelityLoss(**fidelity_loss_kwargs, tr_seconds=tr_seconds)
 
@@ -313,6 +317,7 @@ class ProbabilisticForecastLoss(nn.Module):
         weights['nll'] = self.lambda_nll
         weights['es'] = self.lambda_es
         weights['vs'] = self.lambda_vs
+        weights['loop_ds'] = self.lambda_loop_ds
         return weights
 
     def forward(
@@ -326,6 +331,7 @@ class ProbabilisticForecastLoss(nn.Module):
         history_tail: torch.Tensor,
         *,
         samples: Optional[torch.Tensor] = None,
+        loop_preds: Optional[list[torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, dict]:
         if samples is None:
             raise ValueError('概率预测损失需要传入重参数采样 trajectories (samples)')
@@ -347,6 +353,18 @@ class ProbabilisticForecastLoss(nn.Module):
             + self.lambda_es * es
             + self.lambda_vs * vs
         )
+        loop_ds = total.new_zeros(())
+        if loop_preds and self.lambda_loop_ds > 0.0:
+            n_inter = len(loop_preds)
+            denom_w = float(n_inter * (n_inter + 1)) / 2.0
+            for idx, pred_k in enumerate(loop_preds):
+                w_k = float(idx + 1) / denom_w
+                step_fid, _ = self.fidelity_loss(
+                    pred_k, target, mask, context_last,
+                    history_tail=history_tail, detach_uncertainty=True,
+                )
+                loop_ds = loop_ds + w_k * step_fid.float()
+            total = total + self.lambda_loop_ds * loop_ds
         stats = {
             **fidelity_stats,
             'loss_fidelity': fidelity_total.detach(),
@@ -356,6 +374,7 @@ class ProbabilisticForecastLoss(nn.Module):
             'loss_vs': vs.detach(),
             'loss_vs_spatial': vs_sp.detach(),
             'loss_vs_temporal': vs_tp.detach(),
+            'loss_loop_ds': loop_ds.detach(),
             'loss_total': total.detach(),
         }
         return total, stats

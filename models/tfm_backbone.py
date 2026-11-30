@@ -22,7 +22,7 @@ SC 注入约定（§7）：``A_eff`` 由模型级 SoftAnatomicalPrior **一次�
 位置嵌入按前缀切片（第 i 个 patch 恒对应嵌入表的第 i 个位置）。
 """
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -190,7 +190,8 @@ class SCGuidedROIAttention(nn.Module):
 
     LOG_EPS = 1e-6
 
-    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1):
+    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.1,
+                 learnable_beta: bool = True):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(
@@ -200,17 +201,20 @@ class SCGuidedROIAttention(nn.Module):
         self.head_dim = self.dim // self.num_heads
         self.qkv = nn.Linear(self.dim, self.dim * 3)
         self.out_proj = nn.Linear(self.dim, self.dim)
-        # 逐头结构偏置标量 β（初始 1.0，方案 §6.2 的显式系数）
-        self.beta = nn.Parameter(torch.ones(self.num_heads))
+        # 逐头结构偏置标量 β（初始 1.0，方案 §6.2 的显式系数）；
+        # Loop Core 复用共享注意力时允许关闭内置参数，改由外部按步传入 beta_override。
+        self.beta = nn.Parameter(torch.ones(self.num_heads)) if learnable_beta else None
         self.attn_drop = float(dropout)
 
     def forward(self, x: torch.Tensor, adj: torch.Tensor,
-                log_adj: torch.Tensor = None) -> torch.Tensor:
+                log_adj: torch.Tensor = None,
+                beta_override: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Args:
-            x:       [B, F, P, D]
-            adj:     [B, F, F] 结构先验 A_eff（模型级共享；要求非负）
-            log_adj: 可选预计算的 ``log((adj + LOG_EPS).clamp_min(0))``，避免多层重复计算
+            x:             [B, F, P, D]
+            adj:           [B, F, F] 结构先验 A_eff（模型级共享；要求非负）
+            log_adj:       可选预计算的 ``log((adj + LOG_EPS).clamp_min(0))``，避免多层重复计算
+            beta_override: 可选外部传入的逐头偏置标量 ``[num_heads]``（供循环核按步解绑）
         Returns:
             [B, F, P, D]
         """
@@ -218,6 +222,13 @@ class SCGuidedROIAttention(nn.Module):
             raise ValueError(
                 "SCGuidedROIAttention 需要结构先验 A_eff；如需关闭 SC 先验，"
                 "请通过先验模块提供 A_eff，而非传 None")
+        beta_src = self.beta if beta_override is None else beta_override
+        if beta_src is None:
+            raise ValueError(
+                "SCGuidedROIAttention 未启用内部 beta 时必须传入 beta_override")
+        if beta_src.shape != (self.num_heads,):
+            raise ValueError(
+                f"beta 期望形状 ({self.num_heads},)，收到 {tuple(beta_src.shape)}")
         b, f, p, d = x.shape
         if tuple(adj.shape) != (b, f, f):
             raise ValueError(
@@ -229,7 +240,7 @@ class SCGuidedROIAttention(nn.Module):
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)   # 各 [B*P, h, F, d]
         bias = (torch.log((adj + self.LOG_EPS).clamp_min(0.0))
                 if log_adj is None else log_adj)
-        beta = self.beta if self.beta.dtype == q.dtype else self.beta.to(q.dtype)
+        beta = beta_src if beta_src.dtype == q.dtype else beta_src.to(q.dtype)
         if bias.dtype != q.dtype:
             bias = bias.to(q.dtype)
         # [B, 1, F, F] * [1, h, 1, 1] → [B*P, h, F, F] 加性结构偏置，交由 SDPA 融合

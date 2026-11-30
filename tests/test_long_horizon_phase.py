@@ -10,7 +10,7 @@ import torch
 from main import parse_args
 from model import load_model_config
 from models.phase_forecast import LocalGlobalPhaseForecast
-from models.tfm import FutureTemporalAdapter, NeuroTwinTFM
+from models.tfm import NeuroTwinTFM, SpatiotemporalLoopCore
 from train.optim import (build_optimizer, build_scheduler, prediction_adapter_param_names,
                          set_trainability, set_training_mode, unfreeze_while_preserving_state,
                          save_checkpoint, load_initial_weights)
@@ -46,14 +46,15 @@ def test_window_coefficients_share_last_frame_phase_and_physical_tr_scales():
     assert (osc2 - osc3).abs().max() > 1e-3
 
 
-def test_future_temporal_adapter_exchanges_only_previous_horizon_states():
+def test_spatiotemporal_loop_core_exchanges_only_previous_horizon_states():
     torch.manual_seed(2024)
-    adapter = FutureTemporalAdapter(16).eval()
+    core = SpatiotemporalLoopCore(16, num_heads=2, num_loops=3, dropout=0.0).eval()
     x = torch.randn(2, 3, 32, 16)
+    adj = torch.rand(2, 3, 3) + 0.1
     changed = x.clone(); changed[:, :, 17:] += 10
-    torch.testing.assert_close(adapter(x)[:, :, :17], adapter(changed)[:, :, :17], atol=0, rtol=0)
+    torch.testing.assert_close(core(x, adj)[:, :, :17], core(changed, adj)[:, :, :17], atol=1e-5, rtol=1e-5)
     changed = x.clone(); changed[:, :, 0] += 1
-    assert not torch.allclose(adapter(x)[:, :, 1], adapter(changed)[:, :, 1])
+    assert not torch.allclose(core(x, adj)[:, :, 1], core(changed, adj)[:, :, 1])
 
 
 def test_formal_forward_backward_zero_input_and_bounded_oscillation():
@@ -153,7 +154,7 @@ def test_temporary_training_logs_raw_and_ema_and_strictly_rebuilds_formal(tmp_pa
     assert (run_dir/'pretrain_state.pt').exists()
     rebuilt, _, _ = load_model_checkpoint(run_dir/'pretrain_best.pt')
     assert isinstance(rebuilt.phase_forecast, LocalGlobalPhaseForecast)
-    assert rebuilt.cpm_head.future_temporal is not None
+    assert rebuilt.cpm_head.loop_core is not None
     with torch.no_grad():
         assert torch.isfinite(rebuilt(x)[0]).all()
     args.train_epochs = 4

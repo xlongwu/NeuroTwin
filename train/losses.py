@@ -584,7 +584,8 @@ class ForecastFidelityLoss(nn.Module):
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor,
                 mask: torch.Tensor, context_last: torch.Tensor,
-                history_tail: torch.Tensor = None) -> tuple:
+                history_tail: torch.Tensor = None,
+                *, detach_uncertainty: bool = False) -> tuple:
         if pred.ndim != 3 or pred.shape != target.shape:
             raise ValueError('预测和目标必须同为 [B,F,H]')
         if mask.shape != (pred.shape[0], pred.shape[-1]):
@@ -635,7 +636,8 @@ class ForecastFidelityLoss(nn.Module):
                   'freq': complete_any, 'delta': valid_any,
                   'corr': corr_any, 'local_corr': local_corr_any}
         for name, value in raw.items():
-            s = self.log_variances[name].clamp(-self.log_var_clamp, self.log_var_clamp)
+            raw_s = self.log_variances[name].detach() if detach_uncertainty else self.log_variances[name]
+            s = raw_s.clamp(-self.log_var_clamp, self.log_var_clamp)
             term = .5 * (torch.exp(-s) * value + s)
             total = total + torch.where(active[name], term, zero.to(term.dtype))
         stats = {f'loss_{key}': value.detach() for key, value in raw.items()}

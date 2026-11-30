@@ -226,7 +226,10 @@ def read_checkpoint(path) -> dict:
         'phase_forecast.window_embed',
         'phase_forecast.freq_logits',
         'phase_forecast.log_scale_sec',
-        'cpm_head.future_temporal.out_proj.weight',
+        'cpm_head.loop_core.attn_temporal.qkv.weight',
+        'cpm_head.loop_core.attn_roi.qkv.weight',
+        'cpm_head.loop_core.beta_steps',
+        'cpm_head.loop_core.anchor_proj.weight',
         'cpm_head.dynamic_adapter.query_scales',
         'multiscale_encoder.out_proj.weight',
         'cov_head.factor_proj.weight',
@@ -246,10 +249,11 @@ def load_initial_weights(model, path, args) -> dict:
         raise ValueError('MDD 微调起点必须为 HC 预训练权重')
     keys = ('num_rois', 'context_max', 'tfm_dim', 'tfm_layers', 'tfm_heads',
             'tfm_ff_ratio', 'tfm_patch_len', 'cpm_horizon', 'cpm_layers',
+            'cpm_loop_steps', 'cpm_loop_ff_ratio',
             'norm', 'dropout', 'sc_prior_rank', 'sc_delta_a', 'sc_delta_rank',
             'sc_lambda_mode', 'sc_lambda_init', 'sc_sinkhorn_iters',
             'multiscale_channels', 'phase_modes', 'tr_seconds', 'cov_rank')
-    mismatch = {k: (saved[k], getattr(args, k)) for k in keys if saved[k] != getattr(args, k)}
+    mismatch = {k: (saved.get(k), getattr(args, k)) for k in keys if saved.get(k) != getattr(args, k)}
     if mismatch:
         raise ValueError(f'初始化结构不匹配: {mismatch}')
     condition = raw['config']['condition']
@@ -316,8 +320,16 @@ def set_training_mode(model, encoder_unfrozen: bool, unfreeze_last_layers: int =
 
 
 def is_no_weight_decay_param(name: str, param: torch.Tensor) -> bool:
-    """1D 标量/偏置/归一化权重免除 weight decay，避免高 LR 下被衰减拉偏。"""
-    return param.ndim < 2 or name.endswith('.bias') or 'norm' in name.lower()
+    """1D 标量/偏置/归一化权重以及循环步门控、缩放与嵌入参数免除 weight decay。"""
+    return (
+        param.ndim < 2
+        or name.endswith('.bias')
+        or 'norm' in name.lower()
+        or name.endswith((
+            '.beta_steps', '.gamma_temporal', '.gamma_roi', '.gamma_ffn',
+            '.anchor_gates', '.loop_embed', '.loop_cond_scale',
+        ))
+    )
 
 
 def get_param_groups(model, args) -> list:

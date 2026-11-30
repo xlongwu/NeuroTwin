@@ -10,10 +10,11 @@ import torch.nn.functional as F
 from models.common import BrainRevIN
 from models.conditioning import ARMS, ConditioningConfig, build_condition_encoder
 from models.graph_prior import SoftAnatomicalPrior
-from models.temporal_multiscale import MultiScaleTemporalEncoder, CausalTemporalBlock
+from models.temporal_multiscale import MultiScaleTemporalEncoder
 from models.phase_forecast import LocalGlobalPhaseForecast
 from models.probabilistic import DEFAULT_SAMPLE_SEED, HorizonLowRankCovHead, reparameterized_ar1_sample
-from models.tfm_backbone import RMSNorm, TFMEncoderBlock, TemporalPatchEmbed, build_context_grid
+from models.tfm_backbone import (CausalTemporalAttention, RMSNorm, SCGuidedROIAttention,
+                                 TFMEncoderBlock, TemporalPatchEmbed, build_context_grid)
 
 @contextmanager
 def isolated_global_rng():
@@ -102,52 +103,136 @@ class DynamicForecastAdapter(nn.Module):
         return memory, delta, self.memory_logit.sigmoid()
 
 
-class FutureTemporalAdapter(nn.Module):
-    """逐 ROI 沿未来时间轴交换潜在状态；不读取真实未来。"""
-    is_prediction_adapter = True
+class SpatiotemporalLoopCore(nn.Module):
+    """未来潜状态共享时空分解循环核（Prelude → K 轮循环精炼 → 共享解码）。
 
-    def __init__(self, dim: int):
+    在权重共享的 CausalTemporalAttention（沿未来时距 H，严格因果）、
+    SCGuidedROIAttention（沿 ROI 轴 F，注入共享图先验 A_eff）和 FFN 之外，
+    为每轮迭代保留轻量独立参数：输入锚定门控、循环步嵌入、三处 RMSNorm、
+    逐头图偏置 beta_k、三处残差步长缩放 gamma_k 以及条件缩放系数，
+    用以防止多轮激活膨胀与跨 ROI 过平滑。
+    """
+
+    def __init__(self, dim: int, num_heads: int = 4, num_loops: int = 3,
+                 ff_ratio: int = 4, dropout: float = 0.1):
         super().__init__()
-        self.blocks = nn.Sequential(*(CausalTemporalBlock(dim, d) for d in (1, 2, 4)))
-        self.out_proj = nn.Linear(dim, dim)
-        nn.init.normal_(self.out_proj.weight, std=.01)
-        nn.init.zeros_(self.out_proj.bias)
+        if int(num_loops) < 1:
+            raise ValueError(f"num_loops 必须 >= 1，收到 {num_loops}")
+        if int(ff_ratio) < 1:
+            raise ValueError(f"ff_ratio 必须 >= 1，收到 {ff_ratio}")
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.num_loops = int(num_loops)
+        self.ff_ratio = int(ff_ratio)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, f, h, d = x.shape
-        z = x.reshape(b * f, h, d)
-        for block in self.blocks:
-            z = block.forward_channels_last(z)
-        out = self.out_proj(z).reshape(b, f, h, d)
-        return x + out if x.dtype == out.dtype else x.to(out.dtype) + out
+        self.anchor_proj = nn.Linear(self.dim, self.dim)
+        nn.init.normal_(self.anchor_proj.weight, std=0.02)
+        nn.init.zeros_(self.anchor_proj.bias)
+
+        self.attn_temporal = CausalTemporalAttention(self.dim, self.num_heads, dropout)
+        self.attn_roi = SCGuidedROIAttention(
+            self.dim, self.num_heads, dropout, learnable_beta=False)
+        ff_dim = self.ff_ratio * self.dim
+        self.ffn = nn.Sequential(
+            nn.Linear(self.dim, ff_dim), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(ff_dim, self.dim))
+        self.dropout = nn.Dropout(dropout)
+
+        self.loop_embed = nn.Parameter(torch.zeros(self.num_loops, self.dim))
+        nn.init.trunc_normal_(self.loop_embed, std=0.02)
+        self.anchor_gates = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
+        self.norm_temporal = nn.ModuleList([RMSNorm(self.dim) for _ in range(self.num_loops)])
+        self.norm_roi = nn.ModuleList([RMSNorm(self.dim) for _ in range(self.num_loops)])
+        self.norm_ffn = nn.ModuleList([RMSNorm(self.dim) for _ in range(self.num_loops)])
+        self.beta_steps = nn.Parameter(torch.ones(self.num_loops, self.num_heads))
+        self.gamma_temporal = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
+        self.gamma_roi = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
+        self.gamma_ffn = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
+        self.loop_cond_scale = nn.Parameter(torch.ones(self.num_loops))
+
+    def step(self, z: torch.Tensor, anchor: torch.Tensor, step: int,
+             adj: torch.Tensor, log_adj: Optional[torch.Tensor] = None,
+             cond_scale: Optional[torch.Tensor] = None,
+             cond_shift: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """执行第 step 轮（0 <= step < num_loops）时空分解更新，保持未来因果性。"""
+        if not 0 <= step < self.num_loops:
+            raise ValueError(f"step={step} 超出 [0, {self.num_loops})")
+        dtype = z.dtype
+        gate = self.anchor_gates[step]
+        if gate.dtype != dtype:
+            gate = gate.to(dtype)
+        le = self.loop_embed[step]
+        if le.dtype != dtype:
+            le = le.to(dtype)
+        anc = anchor if anchor.dtype == dtype else anchor.to(dtype)
+        u = z + gate.view(1, 1, 1, -1) * anc + le.view(1, 1, 1, -1)
+        if cond_scale is not None and cond_shift is not None:
+            cs = self.loop_cond_scale[step]
+            if cs.dtype != dtype:
+                cs = cs.to(dtype)
+            sc = cond_scale if cond_scale.dtype == dtype else cond_scale.to(dtype)
+            sh = cond_shift if cond_shift.dtype == dtype else cond_shift.to(dtype)
+            b = u.shape[0]
+            u = u * (1.0 + cs * sc.view(b, 1, 1, -1)) + cs * sh.view(b, 1, 1, -1)
+
+        gt = self.gamma_temporal[step]
+        if gt.dtype != dtype:
+            gt = gt.to(dtype)
+        h = u + gt.view(1, 1, 1, -1) * self.dropout(
+            self.attn_temporal(self.norm_temporal[step](u)))
+
+        gr = self.gamma_roi[step]
+        if gr.dtype != dtype:
+            gr = gr.to(dtype)
+        h = h + gr.view(1, 1, 1, -1) * self.dropout(
+            self.attn_roi(self.norm_roi[step](h), adj, log_adj=log_adj,
+                          beta_override=self.beta_steps[step]))
+
+        gf = self.gamma_ffn[step]
+        if gf.dtype != dtype:
+            gf = gf.to(dtype)
+        return h + gf.view(1, 1, 1, -1) * self.dropout(
+            self.ffn(self.norm_ffn[step](h)))
+
+    def forward(self, z0: torch.Tensor, adj: torch.Tensor,
+                log_adj: Optional[torch.Tensor] = None,
+                cond_scale: Optional[torch.Tensor] = None,
+                cond_shift: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """从初始锚点 z0 [B,F,H,D] 连续执行全部循环步并返回末步表征。"""
+        anchor = self.anchor_proj(z0)
+        z = z0
+        for idx in range(self.num_loops):
+            z = self.step(z, anchor, idx, adj, log_adj=log_adj,
+                          cond_scale=cond_scale, cond_shift=cond_shift)
+        return z
 
 
 class CPMHorizonHead(nn.Module):
-    """CPM 全 horizon 预测头：非自回归一次输出 ``x̂_(t+1:t+H)``。
+    """CPM 全 horizon 预测头：Prelude 交叉注意力 + 共享时空分解 Loop Core。
 
     未来查询::
 
         q_{i,h} = e^ROI_i + e^horizon_h
 
-    对 backbone 上下文 token ``H_context ∈ R^{B×F×P×D}``（全部为历史信息，
-    无需 causal mask）做多层多头交叉注意力后，逐 (ROI, horizon) 线性解码。
-    ROI 嵌入与 backbone patch embedding 共享（同一套 e^ROI），horizon 嵌入
-    为本头私有参数。
-
-    ``cond_rng_isolated=True``（条件注入实验）时，本头 FiLM 的构造不消耗全局
-    RNG，保证同 seed 下 ``arm=none`` 与本臂的非条件参数逐位相同。
+    先经 Prelude 交叉注意力层从可见历史上下文 ``H_context ∈ R^{B×F×P×D}``
+    初始化未来锚点 ``Z^(0)``，再由 ``SpatiotemporalLoopCore`` 执行 ``K`` 轮
+    未来因果时间交互与图引导跨 ROI 空间耦合，最后由共享 ``out_norm -> out_proj``
+    解码未来轨迹及中间循环预测（供 Ouro 式深监督使用）。
     """
 
     def __init__(self, dim: int, horizon: int, num_heads: int = 4,
-                 num_layers: int = 2, dropout: float = 0.1,
+                 num_layers: int = 1, dropout: float = 0.1,
                  cond_dim: Optional[int] = None,
                  cond_lambda: float = 1.0,
-                 cond_rng_isolated: bool = False):
+                 cond_rng_isolated: bool = False,
+                 loop_steps: int = 3,
+                 loop_ff_ratio: int = 4):
         super().__init__()
         if horizon < 1:
             raise ValueError(f"cpm_horizon 必须 >= 1，收到 {horizon}")
         self.dim = int(dim)
         self.horizon = int(horizon)
+        self.loop_steps = int(loop_steps)
         self.horizon_embed = nn.Parameter(torch.zeros(self.horizon, self.dim))
         nn.init.trunc_normal_(self.horizon_embed, std=0.02)
 
@@ -163,26 +248,33 @@ class CPMHorizonHead(nn.Module):
                     nn.Dropout(dropout), nn.Linear(4 * self.dim, self.dim)),
                 'drop': nn.Dropout(dropout),
             }))
+        self.loop_core = SpatiotemporalLoopCore(
+            dim=self.dim, num_heads=num_heads, num_loops=self.loop_steps,
+            ff_ratio=loop_ff_ratio, dropout=dropout)
+        self.out_norm = RMSNorm(self.dim)
         self.out_proj = nn.Linear(self.dim, 1)
         # 条件 FiLM 的构造不推进全局 RNG（条件注入实验下 H0/H1 非条件参数逐位一致）
         with _rng_scope(cond_rng_isolated):
             self.film = (ConditionFiLM(cond_dim, self.dim, lam=cond_lambda)
                          if cond_dim else None)
         self.dynamic_adapter = DynamicForecastAdapter(dim)
-        self.future_temporal = FutureTemporalAdapter(dim)
 
     def forward(self, context: torch.Tensor, roi_embed: torch.Tensor,
                 cond: Optional[torch.Tensor] = None,
                 multiscale_state: Optional[torch.Tensor] = None,
                 phase_features: Optional[torch.Tensor] = None,
-                *, return_features: bool = False):
+                *, adj: torch.Tensor,
+                log_adj: Optional[torch.Tensor] = None,
+                return_features: bool = False,
+                return_loop_preds: bool = False):
         """
         Args:
             context: [B, F, P, D] backbone 上下文 token
             roi_embed: [F, D] ROI 嵌入（与 patch embedding 共享）
             cond: [B, C] 或 None
+            adj: [B, F, F] 模型级共享图先验 A_eff
         Returns:
-            x̂ [B, F, H]（归一化空间的未来轨迹预测）
+            x̂ [B, F, H]（归一化空间的未来轨迹预测），以及可选的末步特征与中间循环预测
         """
         b, f, p, d = context.shape
         h_out = self.horizon
@@ -194,12 +286,14 @@ class CPMHorizonHead(nn.Module):
         hor_q = self.horizon_embed if self.horizon_embed.dtype == q_dtype else self.horizon_embed.to(q_dtype)
         q = roi_q.view(1, f, 1, d) + hor_q.view(1, 1, h_out, d)
         queries = q.expand(b, f, h_out, d) + delta
+        cond_scale, cond_shift = (None, None)
         if self.film is not None and cond is not None:
-            scale, shift = self.film(cond)
-            if scale.dtype != queries.dtype:
-                scale, shift = scale.to(queries.dtype), shift.to(queries.dtype)
-            queries = queries * (1.0 + scale.view(b, 1, 1, d)) \
-                + shift.view(b, 1, 1, d)
+            cond_scale, cond_shift = self.film(cond)
+            if cond_scale.dtype != queries.dtype:
+                cond_scale = cond_scale.to(queries.dtype)
+                cond_shift = cond_shift.to(queries.dtype)
+            queries = queries * (1.0 + cond_scale.view(b, 1, 1, d)) \
+                + cond_shift.view(b, 1, 1, d)
         # 额外记忆以小门控残差读取；两组记忆都只来自可见历史。
         ctx_flat = context.reshape(b, -1, d)
         if ctx_flat.dtype != extra_memory.dtype:
@@ -212,9 +306,27 @@ class CPMHorizonHead(nn.Module):
                                      f)
             q_flat = q_flat + layer['drop'](attn_out)
             q_flat = q_flat + layer['drop'](layer['ffn'](layer['norm_ffn'](q_flat)))
-        features = self.future_temporal(q_flat.reshape(b, f, h_out, d))
-        out = self.out_proj(features.reshape(b, f*h_out, d)).view(b, f, h_out)
-        return (out, features) if return_features else out
+
+        z0 = q_flat.reshape(b, f, h_out, d)
+        anchor = self.loop_core.anchor_proj(z0)
+        z = z0
+        loop_preds = []
+        for idx in range(self.loop_steps):
+            z = self.loop_core.step(
+                z, anchor, idx, adj, log_adj=log_adj,
+                cond_scale=cond_scale, cond_shift=cond_shift)
+            feat = self.out_norm(z)
+            if return_loop_preds and idx < self.loop_steps - 1:
+                loop_preds.append(self.out_proj(feat.reshape(b, f * h_out, d)).view(b, f, h_out))
+        features = feat
+        out = self.out_proj(features.reshape(b, f * h_out, d)).view(b, f, h_out)
+        if return_features and return_loop_preds:
+            return out, features, loop_preds
+        if return_features:
+            return out, features
+        if return_loop_preds:
+            return out, loop_preds
+        return out
 
 
 class _CrossAttention(nn.Module):
@@ -263,7 +375,8 @@ class NeuroTwinTFM(nn.Module):
                  sc_lambda_init: float = 0.7, sc_prior_rank: int = 12,
                  sc_delta_a: bool = True, sc_delta_rank: Optional[int] = None,
                  sc_sinkhorn_iters: int = 64, cpm_horizon: int = 32,
-                 cpm_layers: int = 2, condition_config: Optional[dict] = None,
+                 cpm_layers: int = 1, cpm_loop_steps: int = 3,
+                 cpm_loop_ff_ratio: int = 4, condition_config: Optional[dict] = None,
                  condition_stats_payload: Optional[dict] = None,
                  condition_arm: Optional[str] = None, use_revin: bool = True,
                  multiscale_channels: int = 64,
@@ -277,6 +390,8 @@ class NeuroTwinTFM(nn.Module):
         self.features, self.context_max = int(features), int(context_max)
         self.patch_len, self.dim = int(patch_len), int(dim)
         self.cpm_horizon = int(cpm_horizon)
+        self.cpm_loop_steps = int(cpm_loop_steps)
+        self.cpm_loop_ff_ratio = int(cpm_loop_ff_ratio)
         self.use_revin = bool(use_revin)
         self.cov_rank = int(cov_rank)
         self.default_sample_seed = int(sample_seed)
@@ -319,7 +434,8 @@ class NeuroTwinTFM(nn.Module):
         self.cpm_head = CPMHorizonHead(
             dim=dim, horizon=cpm_horizon, num_heads=num_heads,
             num_layers=cpm_layers, dropout=dropout, cond_dim=cond_dim or None,
-            cond_rng_isolated=self.conditioning_on)
+            cond_rng_isolated=self.conditioning_on,
+            loop_steps=self.cpm_loop_steps, loop_ff_ratio=self.cpm_loop_ff_ratio)
         self.multiscale_encoder = MultiScaleTemporalEncoder(multiscale_channels, dim)
         self.phase_forecast = LocalGlobalPhaseForecast(
             context_max, cpm_horizon, dim, phase_modes, tr_seconds)
@@ -360,7 +476,7 @@ class NeuroTwinTFM(nn.Module):
         log_adj = torch.log((adj + 1e-6).clamp_min(0.0))
         for block in self.blocks:
             tokens = block(tokens, adj, log_adj=log_adj)
-        return self.final_norm(tokens), graph
+        return self.final_norm(tokens), graph, log_adj
 
     def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
         """无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
@@ -377,9 +493,19 @@ class NeuroTwinTFM(nn.Module):
             scale = scale / w
         return scale
 
+    def _fuse_and_denorm(self, cpm_raw: torch.Tensor, alpha: torch.Tensor,
+                         oscillation: torch.Tensor, gate: torch.Tensor,
+                         norm_stats) -> torch.Tensor:
+        fused = alpha * cpm_raw + (1 - alpha) * oscillation + gate * oscillation
+        if self.rev_norm is not None:
+            return self.rev_norm(
+                fused.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
+        return fused
+
     def forward(self, x: torch.Tensor, condition: Optional[dict] = None,
                 condition_epoch: Optional[int] = None,
                 return_tokens: bool = False, *, return_future_features: bool = False,
+                return_loop_preds: bool = False,
                 num_samples: int = 0, generator: Optional[torch.Generator] = None,
                 sample_seed: Optional[int] = None) -> tuple:
         """输出完整 [B,F,H] 预测均值及低秩空间协方差、采样轨迹与图/条件辅助信息；不读取未来。"""
@@ -389,22 +515,27 @@ class NeuroTwinTFM(nn.Module):
             normalized, norm_stats = self.rev_norm(x, 'norm')
             x_grid = normalized[:, :, 0, :]
         cond = self._prepare_condition(condition, condition_epoch)
-        tokens, graph = self._encode(x_grid)
+        tokens, graph, log_adj = self._encode(x_grid)
         state = self.multiscale_encoder(x_grid)
         phase_features, oscillation = self.phase_forecast(x_grid, state)
-        prediction, future_features = self.cpm_head(
+        want_loop_preds = bool(self.training or self.cpm_head.training or return_loop_preds) and self.cpm_head.loop_steps > 1
+        head_out = self.cpm_head(
             tokens, self.patch_embed.roi_embed, cond, state, phase_features,
-            return_features=True)
+            adj=graph['A_eff'], log_adj=log_adj,
+            return_features=True, return_loop_preds=want_loop_preds)
+        if want_loop_preds:
+            prediction, future_features, loop_cpm_preds = head_out
+        else:
+            prediction, future_features = head_out
+            loop_cpm_preds = None
         cpm_prediction = prediction
         gate = self.phase_forecast.correction_gate(state, phase_features)
         # 时距依赖无参混合 alpha(h)：短程以 CPM 为主，长程以 FFT 锚定振荡为主。
         alpha = self._horizon_alpha(prediction)
-        prediction = alpha * prediction + (1 - alpha) * oscillation + gate * oscillation
+        prediction = self._fuse_and_denorm(
+            prediction, alpha, oscillation, gate, norm_stats)
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
-        if self.rev_norm is not None:
-            prediction = self.rev_norm(
-                prediction.unsqueeze(-1), 'denorm', stats=norm_stats).squeeze(-1)
         channel_scale = self._revin_channel_scale(norm_stats)
         cov = self.cov_head(future_features, channel_scale=channel_scale)
         aux = {
@@ -416,6 +547,11 @@ class NeuroTwinTFM(nn.Module):
             'rho_u': cov['rho_u'],
             'channel_scale': channel_scale,
         }
+        if loop_cpm_preds is not None:
+            aux['loop_preds'] = [
+                self._fuse_and_denorm(p_k, alpha, oscillation, gate, norm_stats)
+                for p_k in loop_cpm_preds
+            ]
         if int(num_samples) > 0:
             aux['samples'] = reparameterized_ar1_sample(
                 prediction, cov['L'], cov['sigma'], cov['rho_z'], cov['rho_u'],

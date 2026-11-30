@@ -363,6 +363,7 @@ def test_two_stage_probabilistic_and_prob_eval(tmp_path):
     acc = tb_mod.EventAccumulator(str(mdd_dir / 'tensorboard')).Reload()
     tags = set(acc.Tags().get('scalars', []))
     for expected in ('Train/loss_total', 'Train/loss_nll', 'Train/loss_es', 'Train/loss_vs',
+                     'Train/loss_loop_ds',
                      'Val/metric_selection_prob', 'Val/metric_energy_score',
                      'Val/metric_variogram_score'):
         assert expected in tags, f'TensorBoard 缺少标量 {expected}'

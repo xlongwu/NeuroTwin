@@ -4,7 +4,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `tfm.py` | RevIN、历史图、TFM、动态 CPM 查询、额外历史记忆、未来时距交互、振荡主路径融合、空间协方差头集成及公开采样/预测接口 |
+| `tfm.py` | RevIN、历史图、TFM、动态 CPM Prelude、共享时空分解 Loop Core（未来因果时间 + 图引导 ROI 空间交互）、振荡主路径融合、空间协方差头集成及公开采样/预测接口 |
 | `probabilistic.py` | `HorizonLowRankCovHead`（逐时距低秩空间协方差）与 `reparameterized_ar1_sample`（平稳 AR(1) 跨时距潜变量重参数采样） |
 | `tfm_backbone.py` | 时间 patch、逐 ROI 因果时间注意力（`CausalTemporalAttention`）、图引导 ROI 注意力、RMSNorm 和前馈层 |
 | `temporal_multiscale.py` | 多尺度因果历史编码及确定性窗口卷积实现 |
@@ -12,7 +12,7 @@
 | `graph_prior.py` | 历史 FC、可学习图、低秩残差及对称 Sinkhorn |
 | `conditioning.py` | HC 三字段（`hc3`）；MDD 共享编码与新增五个临床字段（`mdd8`） |
 | `common.py` | 可逆归一化、图归一化和共享张量运算 |
-| `__init__.py` | 权重容器格式 `ARCH_VERSION=7`；严格参数键限定为完整 V2 结构 |
+| `__init__.py` | 权重容器格式 `ARCH_VERSION=8`；严格参数键限定为方案 A 完整概率结构 |
 
 输入 `[B,116,1,64]`，前向返回 `(prediction, aux)`，预测均值为 `[B,116,32]`，`aux` 含 `L [B,32,116,8]`、`sigma [B,32,116]`、`rho_z`、`rho_u`；传入 `num_samples > 0` 或调用 `sample(history, condition, num_samples=24)` 可获取 `[B,S,116,32]` 跨时距相关轨迹采样。所有模块只读取可见历史、字段条件和已知时距，不输入真实未来。
 
