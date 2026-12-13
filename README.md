@@ -2,7 +2,7 @@
 
 > 面向静息态 fMRI 的脑数字孪生模型：以 116 个 AAL ROI 的 64 TR 可见历史预测未来 32 TR 脑活动。
 
-输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为历史功能图引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底、动态条件 CPM（1 层交叉注意力 Prelude + 3 轮共享时空分解 Loop Core）与时距依赖振荡主路径；概率头输出逐时距低秩空间协方差和平稳 AR(1) 跨时距潜变量。
+输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为有符号历史功能图偏置引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底（含物理谱摘要输出）、动态条件 CPM（1 层交叉注意力 Prelude + 3 轮带时距自适应图门控的共享时空分解 Loop Core）与 `alpha(h)` 振荡主路径融合；概率头输出逐时距低秩空间协方差和条件平稳复 AR(1) 阻尼振子潜变量。
 
 ## 正式方案
 
@@ -11,14 +11,123 @@
 1. **HC 预训练**：在 HC 队列上使用人口学三字段条件（`hc3` / `demo`）从头训练。
 2. **MDD 条件微调**：从 HC 权重迁移并继承共享人口学统计量，在 MDD 队列上扩展至八字段条件（`mdd8` / `cat`）微调。
 
-固定数据流与训练口径：关闭全部波形级数据增强；校准 → 历史 RevIN → 历史功能图与四层 TFM 编码 → 多尺度历史与可学习小波状态 → 动态查询 → 条件 CPM Prelude（1 层）→ 3 轮共享时空分解 Loop Core（未来因果时间注意力 + 图引导跨 ROI 注意力 + 输入锚定）→ `alpha(h)` 振荡主路径融合 → 逐时距低秩空间协方差头（`r=8` + 平稳 AR(1) 跨时距潜变量）。损失采用七项平滑时距加权保真损失 + Ouro 式循环深监督（`lambda_loop_ds=0.25`）+ FP32 Woodbury 精确高斯 NLL + 固定采样 `S=24` 重参数化 Energy Score / Variogram Score；验证集按 `metric_selection_prob` 联合选模。
+固定数据流与训练口径：关闭全部波形级数据增强；校准 → 历史 RevIN → 有符号历史功能图偏置与四层 TFM 编码 → 多尺度历史与可学习小波状态/物理谱摘要 → 动态查询 → 条件 CPM Prelude（1 层）→ 3 轮时距自适应图门控共享时空分解 Loop Core（未来因果时间注意力 + 有符号图引导跨 ROI 注意力 + 输入锚定）→ `alpha(h)` 振荡主路径融合 → 逐时距低秩空间协方差头（`r=8` + 小波与临床条件调制的平稳复 AR(1) 阻尼振子，频率上界 `0.15 Hz`）。损失采用均值/协方差双解耦保真损失（均值守短中程 `rec/delta/corr/local_corr/freq_short`，`delta_far_floor=0.05`；同时阻断 `mu/L/sigma` 梯度的 `S_sub=6` 重参数采样轨承载长程 `PSD/BandPower/FC64/dFC`）+ Ouro 式循环深监督（`lambda_loop_ds=0.25`）+ FP32 Woodbury 精确高斯 NLL（`lambda_nll=0.5`）+ 固定采样 `S=24` 重参数化 Energy Score / Variogram Score；验证集按采样轨长程 `metric_selection_prob` 联合选模。
 
 | 角色 | 登记状态 | 正式权重 | best 轮次 |
 |---|---|---|---|
-| **HC 预训练** | 已登记 | `checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt` | 60 |
-| **MDD 条件微调** | 已登记 | `checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt` | 40 |
+| **HC 预训练** | 已登记 | `checkpoints/正式概率方案/HC/pretrain_best.pt` | 60 |
+| **MDD 条件微调** | 已登记 | `checkpoints/正式概率方案/MDD/finetune_best.pt` | 40 |
 
-权重路径保留历史训练目录名，权重文件本身未改名或移动；路径、SHA256 与轮次统一登记在 `configs/neurotwin.json`。正式权重和评价产物只保留本地，不随 Git 推送。
+正式权重的路径、SHA256 与轮次统一登记在 `configs/neurotwin.json`；正式权重和评价产物只保留本地，不随 Git 推送。
+
+### 独立测试集基线指标（2026-12-13）
+
+完整评估报表、配对检验表与 PDF 图件见 `results/正式概率评估_20261213/`（`S=24`，`sample_seed=20261010`）：
+
+| 队列 | 被试/锚点 | H1 MAE | MAE (H1–8 / H1–32) | Gaussian NLL | Energy Score | Mahalanobis Ratio | 90% 高斯 / 经验覆盖率 | 空间 Cov 非对角 PCC | `sample_fc64_pcc` | `sample_psd_shape_pcc_h17_32` | `sample_band_slow4_error` | `residual_acf1_error` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **HC** | 218 / 1744 | 0.0185 | 0.3624 / 0.7499 | 0.8216 | 0.6690 | 0.9909 | 0.8986 / 0.8341 | 0.9199 | 0.8268 | 0.5236 | 0.2118 | 0.2445 |
+| **MDD** | 251 / 2008 | 0.0164 | 0.3483 / 0.7371 | 0.8178 | 0.6598 | 1.0046 | 0.8964 / 0.8314 | 0.9159 | 0.8223 | 0.5432 | 0.2072 | 0.2091 |
+
+## 模型结构（ASCII）
+
+```text
+原始输入 x [B, 116, 1, 64] (来自最早 32 TR 固定校准后历史窗口, TR = 2.0 s)
+   │
+   ▼
+BrainRevIN(norm) ──► x_grid [B, 116, 64] & channel_scale [B, 116] (同时缓存 norm_stats)
+   │
+   ├──────────────────────────────┬───────────────────────────────────────┐
+   ▼                              ▼                                       ▼
+有符号历史图 & 软结构先验       四层时空编码主干                        历史多尺度与可学习小波分支
+FC_signed [B,116,116]          TemporalPatchEmbed(patch=8 → P=8)       MultiScaleEncoder (d=1,2,4,8, C=64)
+   │                              │                                       └─► state [B, 116, 256]
+   ▼                              ▼                                    LocalGlobalPhaseForecast (modes=13, Δt=TR)
+SoftAnatomicalPrior            4 × TFMEncoderBlock                        ├─► phase_features [B, 116, 256]
+(|FC_signed|, rank=12,         (CausalTemporalAttn                        ├─► oscillation    [B, 116, 32]
+ delta_a=True, Sinkhorn=64)     + SCGuidedROIAttn[β·log(A_eff)+β_sign·FC] ├─► gate           [B, 116, 1]
+   │                            + FFN(4×)) → RMSNorm                      └─► spectral_summary [B, 45]
+   ▼                              │
+A_eff [B, 116, 116]               ▼
+   │                           context [B, 116, 8, 256]
+   │                              │
+   └──────────────┬───────────────┴───────────────┬───────────────────────┘
+                  ▼                               ▼
+           条件编码与 FiLM                    DynamicForecastAdapter
+   hc3/demo 或 mdd8/cat (+Delta MLP)      (context, roi_embed, state, phase_features)
+           └─► cond [B, 32]                       │
+                  │                               ▼
+                  └─────────────► CPMHorizonHead (e^ROI + e^horizon + delta + FiLM)
+                                    │
+                                    ▼
+                           1 × CrossAttn Prelude ──► Z^(0) [B, 116, 32, 256]
+                                    │
+                                    ▼
+                        SpatiotemporalLoopCore (K=3 轮共享注意力/FFN权重)
+                        ├─ 每步独立: anchor_proj 门控 + loop_embed + 3×RMSNorm + γ
+                        ├─ 未来因果时间注意力 CausalTemporalAttention
+                        └─ 有符号图引导空间交互 (β_k·2σ(graph_horizon_logits)·log(A_eff) + β_sign_k·FC_signed)
+                                    │
+            ┌───────────────────────┴───────────────────────┐
+            ▼ (idx = 0, 1 训练期 Ouro 深监督)               ▼ (末步 idx = 2)
+   loop_preds (2 路) ──► 融合 + BrainRevIN(denorm)    future_features [B, 116, 32, 256] ──► out_proj
+                                                            │                                  │
+                                                            ▼                                  ▼
+                                                  HorizonLowRankCovHead              cpm_raw [B, 116, 32]
+                                                  ├─ factor/diag_proj × scale                  │
+                                                  │    └─► L [B,32,116,8], sigma [B,32,116]    │
+                                                  └─ [global(256), cond(32), spec(45)]         ▼
+                                                       └─► 零初值 CondNet(1.5·tanh)   α(h)·cpm_raw + (1-α(h))·osc + gate·osc
+                                                           └─► ρ_z, freq_z(≤0.15Hz), ρ_u       │
+                                                                    │                          ▼
+                                                                    │              BrainRevIN(denorm) ──► mu [B, 116, 32]
+                                                                    └──────────┬───────────────┘
+                                                                               ▼
+                                                           reparameterized_complex_ar1_sample (2D 平稳复旋转振子)
+                                                           ├─► samples          [B, 24, 116, 32]  (用于 ES / VS / 评估)
+                                                           └─► samples_fidelity [B,  6, 116, 32]  (阻断 mu/L/sigma 梯度)
+```
+
+| 规格项 | 当前正式配置 |
+|---|---|
+| 输入 / 输出尺寸 | 历史 `[B, 116, 1, 64]`（TR=2.0 s，最早 32 TR 校准） → 均值 `mu [B, 116, 32]` + 采样 `samples [B, 24, 116, 32]` |
+| 主干与解码器 | `tfm_dim=256`、`tfm_layers=4`、`tfm_heads=4`、`patch_len=8`、`cpm_layers=1`、`cpm_loop_steps=3`、`loop_ff_ratio=4` |
+| 图与多尺度/小波 | `sc_prior_rank=12`、`sc_sinkhorn_iters=64`、`multiscale_channels=64`、`phase_modes=13`（`spectral_summary_dim=45`） |
+| 概率协方差头 | `cov_rank=8`、`max_rho=0.98`、`min_sigma=1e-3`、`temporal_freq_max_hz=0.15 Hz`（复 AR(1) 阻尼振子） |
+| 参数量与版本 | HC 预训练 **`6,795,892`**；MDD 微调 **`6,806,612`**；权重格式 `ARCH_VERSION=8` |
+
+## 损失函数与选模口径
+
+总训练目标由双解耦保真损失、FP32 Woodbury 精确高斯 NLL、联合概率分布恰当评分（ES / VS）与 Ouro 式循环深监督五项组成：
+
+$$
+\mathcal{L} = \lambda_{\text{fid}}\mathcal{L}_{\text{fid}} + \lambda_{\text{nll}}\mathcal{L}_{\text{NLL}} + \lambda_{\text{es}}\mathcal{L}_{\text{ES}} + \lambda_{\text{vs}}\mathcal{L}_{\text{VS}} + \lambda_{\text{loop}}\mathcal{L}_{\text{loop\_ds}},
+$$
+
+正式损失超参为 $\lambda_{\text{fid}}=1.0$、$\lambda_{\text{nll}}=0.5$、$\lambda_{\text{es}}=1.0$、$\lambda_{\text{vs}}=1.0$、$\lambda_{\text{loop}}=0.25$（仅在训练期由 2 路中间 `loop_preds` 以线性权重 $1/3, 2/3$ 提供 `mean_only=True, detach_uncertainty=True` 深监督）。
+
+### 双解耦梯度路由分工
+
+| 监督对象 | 接入损失项 | 关键设计细节与权重 |
+|---|---|---|
+| **均值轨 `mu`** | `rec`、`delta`、`corr`、`local_corr`、`freq_short` + `NLL` + `ES` + `VS` + `loop_ds` | 短中程保真由 Kendall 同方差不确定性自动加权（$\log\sigma^2 \in [-4, 4]$）：`rec` 按 `smooth_rec_weights` 在 H16 后衰减；`delta` 按 `smooth_delta_weights(far_floor=0.05)` 弱化远端单步拉扯；`corr` 限 H1–16；`local_corr` 限 8-TR 窗（步长 4，覆盖 H1–16）；`freq_short` 限 H1–16 复数 rFFT |
+| **空间协方差 `(L, sigma)`** | Woodbury `NLL` + `ES` + `VS` | **不接收**采样轨长程保真损失梯度（由 `samples_fidelity` 显式 `.detach()` 隔离），保持精确高斯校准（`Mahalanobis Ratio ≈ 1.00`，`90%` 高斯覆盖率 `≈ 0.90`） |
+| **复 AR(1) 核与小波条件** | `samples_fidelity`（`S_sub=6`，同时阻断 `mu/L/sigma` 梯度）承载 `fc`、`dfc`、`freq` 长程项 + `VS_temporal` | `fc` 为 64 TR（历史 32 + 未来 32）拼接 FC MSE + `0.5·(1 - FC_PCC)`；`dfc` 为窗长 8 / 步长 4 滑窗边拓扑 MSE + `0.5·var_l1`；`freq` 长程项为 `2·stat_psd + 2·psd_long(H17–32) + 2·band_relative_power_l1(Slow-5/4/Mid/High)`；在 `mu/L/sigma` 阻断下专职驱动 $(\rho_z, f_z, \rho_u)$、零初值 `temporal_cond_net` 与小波 `freq_logits` |
+
+### 验证集联合选模公式
+
+验证阶段固定使用 `num_samples=24`、`sample_seed=20261010`，长程 PSD / FC / dFC 均取采样轨迹平均值（`sample_*`）：
+
+$$
+\begin{aligned}
+\text{metric\_selection\_h32} &= 0.40 \cdot \text{MAE}_{1:8} + 0.20 \cdot \text{MAE}_{9:16} + 0.15 \cdot (1 - \text{sample\_PSD\_PCC}_{17:32}) \\
+&\quad + 0.10 \cdot (1 - \text{Temporal\_PCC}_{1:8}) + 0.15 \cdot (1 - \text{sample\_FC64\_PCC}) \\
+&\quad + 0.10 \cdot (1 - \text{sample\_dFC\_Pattern\_PCC}) + 0.05 \cdot |1 - \text{sample\_dFC\_VarRatio}|, \\
+\text{metric\_selection\_prob} &= 0.50 \cdot \text{metric\_selection\_h32} + 0.25 \cdot \text{ES} + 0.25 \cdot \text{VS} + 0.10 \cdot \text{NLL}.
+\end{aligned}
+$$
+
+以 `metric_selection_prob` 最小选取 EMA best 权重保存。
 
 ## 目录结构
 
@@ -55,7 +164,7 @@ python model.py --mode finetune --device cpu
 
 # 3. 最小原始扫描推理（显式指定权重与被试 ID）
 python inference_twin.py \
-  --checkpoint checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt \
+  --checkpoint checkpoints/正式概率方案/MDD/finetune_best.pt \
   --raw "$DATA_ROOT/AAL116_data/Data/MDD/<被试文件>.npz" \
   --subject_id <被试ID> --mode finetune --horizon 32 --device cuda:0 \
   --data_root "$DATA_ROOT" \
@@ -136,7 +245,16 @@ DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 | `cpm_lr_scale` | 1.0 | 0.20 |
 | `patience` | 8 | 40 |
 
-完整参数以 `configs/neurotwin.json` 为准。HC 使用全参数训练；MDD 前三轮冻结主干，第四轮解冻最后两层 TFM、整个 CPM、final norm 与 RevIN，并恢复优化器状态。
+完整参数以 `configs/neurotwin.json` 为准。
+
+### 训练策略与工程约定
+
+- **两阶段迁移与渐进解冻**：
+  1. HC 从头全参数训练 60 轮，`patience=8`，保存 `hc3/demo` 条件统计量快照。
+  2. MDD 微调仅由 `load_initial_weights` 严格同键复制共享参数并继承 `Sex/Age/education` 统计量，仅随机初始化新增 5 项临床特征编码（`mdd8/cat` + Delta MLP）；第 1–3 轮冻结编码器与 `cpm_head`（`backbone_lr_scale=0.15`、`cpm_lr_scale=0.20`），仅训练条件分支、多尺度/小波预测适配器与概率协方差头；第 4 轮解冻 `blocks` 末 2 层、`cpm_head`、`final_norm` 与 `rev_norm`，并保留已有参数组 AdamW 一/二阶矩状态与执行 1 轮局部线性 warmup。
+- **优化器与 `weight_decay` 豁免**：使用 `AdamW(betas=(0.9, 0.95), weight_decay=0.01)` 分 5 组（`encoder`、`cpm`、`condition`、`prediction`、`probabilistic`）加 `loss_uncertainty`；所有 1D 标量/偏置/Norm 权重以及 `.beta_steps`、`.beta_sign`、`.beta_sign_steps`、`.graph_horizon_logits`、`.gamma_*`、`.anchor_gates`、`.loop_embed`、`.loop_cond_scale` 与不确定性 `log_variances` 均免除 weight decay（`0.0`）。
+- **调度、数值精度与 EMA**：按 optimizer step 推进的线性 warmup + 相对余弦退火（每组独立退火至各自峰值的 `lr_final / lr_peak`）；开启 CUDA AMP + TF32、`grad_clip=1.0`，验证与正式权重保存使用 `ModelEMA(decay=0.99)`。
+- **四路独立随机流隔离**：训练脚本强制核验 `--seed`（`2024`）、`--sampling_seed`（`20261009`）、`--cond_dropout_seed`（`20261008`）与 `--sample_seed`（`20261010`）两两不同，防止数据划分、窗口采样、条件失活与概率重参数共用随机数流。
 
 ## 推理 API
 
@@ -190,7 +308,8 @@ python -m analysis.interpretability --device cuda:0 --part attribution \
 ```
 
 - 概率评价数据路径默认取自权重内嵌配置；可通过 `--data_root` 显式覆盖，仍严格校验 `split_hash`。
-- 选模指标：`0.50·metric_selection_h32 + 0.25·ES + 0.25·VS + 0.10·NLL`，越低越好。
+- 选模指标：`0.50·metric_selection_h32 + 0.25·ES + 0.25·VS + 0.10·NLL`，其中 `metric_selection_h32` 长程 PSD/FC/dFC 项按采样轨统计，越低越好。
+- 关键配置超参：`cov_rank=8`、`temporal_freq_max_hz=0.15`、`sample_fidelity_count=6`、`delta_far_floor=0.05`、`lambda_loop_ds=0.25`、`lambda_nll=0.5`、`lambda_es=1.0`、`lambda_vs=1.0`、`num_samples=24`（完整配置见 [configs/neurotwin.json](configs/neurotwin.json)）。
 - 聚合顺序：先按锚点计算，再被试内平均，最后跨被试等权。
 - 图片只保留 PDF，表格与图片分开保存，文件命名使用中文；逐被试数组、逐被试指标和缓存放入 `中间产物/`。
 

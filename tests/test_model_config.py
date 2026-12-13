@@ -36,6 +36,7 @@ def test_official_config_is_single_noaug_two_stage_recipe():
         cov_rank=8, max_rho=0.98, min_sigma=0.001,
         num_samples=24, sample_seed=20261010, lambda_fidelity=1.0, lambda_nll=0.5,
         lambda_es=1.0, lambda_vs=1.0, vs_order=0.5, lambda_loop_ds=0.25,
+        temporal_freq_max_hz=0.15, sample_fidelity_count=6,
     )
     assert cfg['training']['batch_size'] == 64
     assert cfg['training']['ema_decay'] == .99
@@ -52,16 +53,16 @@ def test_official_config_is_single_noaug_two_stage_recipe():
     assert cfg['loss'] == dict(lambda_rec=1., lambda_fc=.1, lambda_freq=.05, lambda_dfc=.08,
                                lambda_delta=.3, lambda_corr=.2, lambda_local_corr=.03,
                                huber_delta=1., local_corr_window=16, local_corr_stride=8,
-                               dfc_window=8, dfc_stride=4)
+                               dfc_window=8, dfc_stride=4, delta_far_floor=0.05)
 
 
 def test_registered_weight_metadata():
     cfg = load_model_config()
     expected = {
-        'pretrain': ('checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt',
-                     '15c5189dd98e638a5c1bf22c2ae09134f0144a8a741702f5de7f09570a14f9e5', 60),
-        'finetune': ('checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt',
-                     '4c0931b3bbbafa3fba13b8317a96910f575eb2faae22d88b8d811d6ccb3a7e5e', 40),
+        'pretrain': ('checkpoints/正式概率方案/HC/pretrain_best.pt',
+                     '32d1abcf148219fdb7bafe27246417dee8cd35cd93d8f0ab3bcda2ab3ecb844a', 60),
+        'finetune': ('checkpoints/正式概率方案/MDD/finetune_best.pt',
+                     '6405dcb4e0323863603919bf5eea52e55e1352cfe7c76267c85772070bca0072', 40),
     }
     for mode, (path, sha256, epoch) in expected.items():
         weight = cfg['weights'][mode]
@@ -113,6 +114,21 @@ def test_contract_rejects_loss_and_probabilistic_drift():
     drifted_ds.lambda_loop_ds = 0.0
     with pytest.raises(ValueError, match='lambda_loop_ds'):
         verify_checkpoint_contract(drifted_ds, cfg)
+
+    drifted_floor = SimpleNamespace(**vars(args))
+    drifted_floor.delta_far_floor = 0.25
+    with pytest.raises(ValueError, match='delta_far_floor'):
+        verify_checkpoint_contract(drifted_floor, cfg)
+
+    drifted_freq = SimpleNamespace(**vars(args))
+    drifted_freq.temporal_freq_max_hz = 0.10
+    with pytest.raises(ValueError, match='temporal_freq_max_hz'):
+        verify_checkpoint_contract(drifted_freq, cfg)
+
+    drifted_fcount = SimpleNamespace(**vars(args))
+    drifted_fcount.sample_fidelity_count = 4
+    with pytest.raises(ValueError, match='sample_fidelity_count'):
+        verify_checkpoint_contract(drifted_fcount, cfg)
 
     wrong_arm = SimpleNamespace(**vars(args))
     wrong_arm.condition_arm = 'demo'

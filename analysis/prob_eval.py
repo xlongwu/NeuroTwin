@@ -31,6 +31,7 @@ from train.forecast_metrics import (
     h32_stage_metrics,
     horizon_metrics,
     network_spectral_metrics,
+    sample_long_horizon_metrics,
 )
 from train.optim import read_checkpoint
 from train.prob_losses import compute_probabilistic_horizon_metrics
@@ -271,11 +272,8 @@ def evaluate_cohort_arrays(
             tr_seconds=tr_seconds, dfc_window=dfc_window, dfc_stride=dfc_stride,
         )
         bsz, s_num, _, _ = samples.shape
-        net_samp_flat = network_spectral_metrics(
-            samples.reshape(bsz * s_num, f, h),
-            target.unsqueeze(1).expand(bsz, s_num, f, h).reshape(bsz * s_num, f, h),
-            mask.unsqueeze(1).expand(bsz, s_num, h).reshape(bsz * s_num, h),
-            history_tail.unsqueeze(1).expand(bsz, s_num, f, 32).reshape(bsz * s_num, f, 32),
+        net_samp = sample_long_horizon_metrics(
+            samples, target, mask, history_tail,
             tr_seconds=tr_seconds, dfc_window=dfc_window, dfc_stride=dfc_stride,
         )
         prob_h, prob_s = compute_probabilistic_horizon_metrics(
@@ -288,8 +286,8 @@ def evaluate_cohort_arrays(
             step_buf[k].append(v.cpu().numpy())
         for k, v in net_mean.items():
             net_buf[k].append(v.cpu().numpy())
-        for k, v in net_samp_flat.items():
-            net_samp_buf[f'sample_{k}'].append(v.reshape(bsz, s_num).nanmean(dim=1).cpu().numpy())
+        for k, v in net_samp.items():
+            net_samp_buf[k].append(v.cpu().numpy())
         for k, v in prob_h.items():
             prob_h_buf[k].append(v.cpu().numpy())
         for k, v in prob_s.items():
@@ -375,6 +373,7 @@ def evaluate_cohort_arrays(
         pred_cov_sum, samp_cov_sum, res_sum, res_outer_sum, n_complete
     )
     rho_z, rho_u = model.cov_head.rho_values()
+    freq_z = model.cov_head.freq_values()
 
     arrays_out = None
     if raw_arrays is not None:
@@ -396,8 +395,10 @@ def evaluate_cohort_arrays(
         'network_summary': network_summary,
         'prob_summary': prob_summary,
         'cov_summary': cov_summary,
+        'temporal_kernel': getattr(model, 'temporal_kernel', 'ar1'),
         'rho_z_mean': float(rho_z.mean().cpu()),
         'rho_u_mean': float(rho_u.mean().cpu()),
+        'freq_z_mean_hz': float(freq_z.mean().cpu()) if freq_z is not None else None,
         'example_traj': example_traj,
         'raw_arrays': arrays_out,
     }
@@ -481,6 +482,29 @@ def _write_paired_comparison(
         ('width_90', np.nanmean(primary['prob_h_arrays']['width_90'], axis=1),
          np.nanmean(baseline['prob_h_arrays']['width_90'], axis=1)),
     ]
+    for net_key in (
+        'sample_fc64_pcc',
+        'sample_dfc_pattern_pcc',
+        'sample_dfc_variability_ratio',
+        'sample_band_slow4_error',
+        'sample_band_slow5_error',
+        'sample_psd_shape_pcc_h17_32',
+        'sample_std_ratio_h17_32',
+    ):
+        if net_key in primary['net_arrays'] and net_key in baseline['net_arrays']:
+            candidates.append((net_key, primary['net_arrays'][net_key], baseline['net_arrays'][net_key]))
+    if 'residual_acf1_error' in primary['prob_s_arrays'] and 'residual_acf1_error' in baseline['prob_s_arrays']:
+        candidates.append((
+            'residual_acf1_error',
+            primary['prob_s_arrays']['residual_acf1_error'],
+            baseline['prob_s_arrays']['residual_acf1_error'],
+        ))
+
+    primary_col = f'{primary_name}_均值'
+    baseline_col = f'{baseline_name}_均值'
+    if primary_col == baseline_col:
+        primary_col = f'{primary_name}_主模型均值'
+        baseline_col = f'{baseline_name}_对照均值'
 
     rows = []
     for name, a_vals, b_vals in candidates:
@@ -500,8 +524,8 @@ def _write_paired_comparison(
         rows.append({
             '队列': queue,
             '指标': name,
-            f'{primary_name}_均值': float(sa.mean()),
-            f'{baseline_name}_均值': float(sb.mean()),
+            primary_col: float(sa.mean()),
+            baseline_col: float(sb.mean()),
             '配对差值(主-对照)': float(diff.mean()),
             '95%CI下限': float(diff.mean() - half),
             '95%CI上限': float(diff.mean() + half),
@@ -792,8 +816,16 @@ def evaluate_two_stage_probabilistic(
                 cmp_model, cmp_args, cmp_bundle, _ = _load_prob_checkpoint(cmp_path, dev)
                 if cmp_bundle.get('split_hash') and cmp_bundle['split_hash'] != actual_hash:
                     raise ValueError(f'{q} 对照权重划分哈希与主模型不一致')
+                if cmp_bundle.get('stats') != bundle.get('stats'):
+                    cmp_loader, _, cmp_hash = _build_cohort_loader_for_ckpt(
+                        cmp_args, cmp_bundle, sp, data_root=data_root
+                    )
+                    if cmp_hash != actual_hash:
+                        raise ValueError(f'{q} 对照评估划分哈希 {cmp_hash} 与主模型 {actual_hash} 不一致')
+                else:
+                    cmp_loader = loader
                 cmp_res = evaluate_cohort_arrays(
-                    cmp_model, loader, dev, cmp_args,
+                    cmp_model, cmp_loader, dev, cmp_args,
                     num_samples=eff_samples, sample_seed=eff_seed, save_arrays=False,
                 )
                 primary_label = str(getattr(args, 'name', '') or 'primary')
@@ -809,8 +841,10 @@ def evaluate_two_stage_probabilistic(
             q: {
                 'n_subjects': r['n_subjects'],
                 'n_anchors': r['n_anchors'],
+                'temporal_kernel': r['temporal_kernel'],
                 'rho_z_mean': r['rho_z_mean'],
                 'rho_u_mean': r['rho_u_mean'],
+                'freq_z_mean_hz': r['freq_z_mean_hz'],
                 'signal_summary': r['signal_summary'],
                 'network_summary': r['network_summary'],
                 'prob_summary': r['prob_summary'],

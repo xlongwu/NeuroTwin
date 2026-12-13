@@ -2,7 +2,7 @@
   "_meta": {
     "name": "neurotwin",
     "status": "official",
-    "description": "唯一正式路线：不采用数据增强的两阶段概率预测训练（HC 从头预训练 → MDD 条件微调），CPMHorizonHead 采用 1 层交叉注意力 Prelude + 3 轮共享时空分解 Loop Core（含输入锚定、每轮独立 beta_k/Norm 与 Ouro 式深监督），配合 Δt=TR 可学习 Slow-4/Slow-5 小波基底、七项保真损失与低秩 AR(1) 概率联合优化。",
+    "description": "唯一正式路线：不采用数据增强的两阶段概率预测训练（HC 从头预训练 → MDD 条件微调），主干集成有符号历史相关图偏置、CPMHorizonHead（Prelude + 3 轮时距自适应图门控时空分解 Loop Core + Ouro 深监督）、Δt=TR 可学习 Slow-4/Slow-5 小波基底、小波物理谱条件复 AR(1) 阻尼振子低秩空间协方差头，以及均值/协方差双解耦长程保真损失与采样轨长程选模。",
     "display_name": "无数据增强两阶段概率预测方案"
   },
   "architecture": {
@@ -45,7 +45,8 @@
     "local_corr_window": 16,
     "local_corr_stride": 8,
     "dfc_window": 8,
-    "dfc_stride": 4
+    "dfc_stride": 4,
+    "delta_far_floor": 0.05
   },
   "probabilistic": {
     "cov_rank": 8,
@@ -58,7 +59,9 @@
     "lambda_es": 1.0,
     "lambda_vs": 1.0,
     "vs_order": 0.5,
-    "lambda_loop_ds": 0.25
+    "lambda_loop_ds": 0.25,
+    "temporal_freq_max_hz": 0.15,
+    "sample_fidelity_count": 6
   },
   "data_and_split": {
     "data_root": "data/",
@@ -152,24 +155,24 @@
     }
   },
   "evaluation_protocol": {
-    "primary": "联合概率与 FC/dFC 选模（metric_selection_prob）：0.50*metric_selection_h32 + 0.25*metric_energy_score + 0.25*metric_variogram_score + 0.10*metric_nll，其中 metric_selection_h32=0.40*MAE_h1_8 + 0.20*MAE_h9_16 + 0.15*(1-PSD_Shape_PCC_h17_32) + 0.10*(1-Temporal_PCC_h1_8) + 0.15*(1-FC64_PCC) + 0.10*(1-dFC_Pattern_PCC) + 0.05*|1-dFC_VarRatio|，越低越好。",
+    "primary": "联合概率与 FC/dFC 选模（metric_selection_prob）：0.50*metric_selection_h32 + 0.25*metric_energy_score + 0.25*metric_variogram_score + 0.10*metric_nll，其中 metric_selection_h32=0.40*MAE_h1_8 + 0.20*MAE_h9_16 + 0.15*(1-sample_PSD_Shape_PCC_h17_32) + 0.10*(1-Temporal_PCC_h1_8) + 0.15*(1-sample_FC64_PCC) + 0.10*(1-sample_dFC_Pattern_PCC) + 0.05*|1-sample_dFC_VarRatio|，越低越好。",
     "aggregation": "先按锚点计算，再被试内平均，最后跨被试等权。",
-    "selection_note": "验证集固定使用 S=24、sample_seed=20261010 采样，按 metric_selection_prob 选择 EMA best；同时记录 metric_selection_h32、高斯/经验覆盖率与原始权重指标。"
+    "selection_note": "验证集固定使用 S=24、sample_seed=20261010 采样，长程 PSD/FC/dFC 指标取采样轨迹均值，按 metric_selection_prob 选择 EMA best；同时记录 metric_selection_h32_mean、高斯/经验覆盖率与原始权重指标。"
   },
   "weights": {
     "pretrain": {
-      "path": "checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt",
-      "sha256": "15c5189dd98e638a5c1bf22c2ae09134f0144a8a741702f5de7f09570a14f9e5",
+      "path": "checkpoints/正式概率方案/HC/pretrain_best.pt",
+      "sha256": "32d1abcf148219fdb7bafe27246417dee8cd35cd93d8f0ab3bcda2ab3ecb844a",
       "epoch": 60,
       "epoch_indexing": "1-based",
-      "note": "完整数据 HC 从头预训练正式权重（CPM Loop Core，ARCH_VERSION=8）"
+      "note": "完整数据 HC 从头预训练正式权重（有符号时变图 Loop Core + 小波条件复 AR(1) + 均值协方差双解耦，ARCH_VERSION=8）"
     },
     "finetune": {
-      "path": "checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt",
-      "sha256": "4c0931b3bbbafa3fba13b8317a96910f575eb2faae22d88b8d811d6ccb3a7e5e",
+      "path": "checkpoints/正式概率方案/MDD/finetune_best.pt",
+      "sha256": "6405dcb4e0323863603919bf5eea52e55e1352cfe7c76267c85772070bca0072",
       "epoch": 40,
       "epoch_indexing": "1-based",
-      "note": "完整数据 MDD 条件微调正式权重（CPM Loop Core + Ouro 深监督，ARCH_VERSION=8）"
+      "note": "完整数据 MDD 条件微调正式权重（有符号时变图 Loop Core + 小波条件复 AR(1) + 均值协方差双解耦，ARCH_VERSION=8）"
     }
   }
 }

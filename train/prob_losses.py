@@ -295,11 +295,14 @@ class ProbabilisticForecastLoss(nn.Module):
         vs_spatial_weight: float = 1.0,
         vs_temporal_weight: float = 1.0,
         lambda_loop_ds: float = 0.0,
+        sample_fidelity_count: int = 6,
         eps: float = 1e-8,
     ):
         super().__init__()
         if float(lambda_loop_ds) < 0.0:
             raise ValueError(f'lambda_loop_ds 必须 >= 0，收到 {lambda_loop_ds}')
+        if int(sample_fidelity_count) < 1:
+            raise ValueError(f'sample_fidelity_count 必须 >= 1，收到 {sample_fidelity_count}')
         self.lambda_fidelity = float(lambda_fidelity)
         self.lambda_nll = float(lambda_nll)
         self.lambda_es = float(lambda_es)
@@ -308,8 +311,12 @@ class ProbabilisticForecastLoss(nn.Module):
         self.vs_spatial_weight = float(vs_spatial_weight)
         self.vs_temporal_weight = float(vs_temporal_weight)
         self.lambda_loop_ds = float(lambda_loop_ds)
+        self.sample_fidelity_count = int(sample_fidelity_count)
         self.eps = float(eps)
-        self.fidelity_loss = ForecastFidelityLoss(**fidelity_loss_kwargs, tr_seconds=tr_seconds)
+        self.fidelity_loss = ForecastFidelityLoss(
+            **fidelity_loss_kwargs,
+            tr_seconds=tr_seconds,
+        )
 
     def get_loss_weights(self) -> dict:
         weights = dict(self.fidelity_loss.get_loss_weights())
@@ -331,12 +338,16 @@ class ProbabilisticForecastLoss(nn.Module):
         history_tail: torch.Tensor,
         *,
         samples: Optional[torch.Tensor] = None,
+        samples_fidelity: Optional[torch.Tensor] = None,
         loop_preds: Optional[list[torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, dict]:
         if samples is None:
             raise ValueError('概率预测损失需要传入重参数采样 trajectories (samples)')
+        fid_src = samples_fidelity if samples_fidelity is not None else samples
+        s_sub = min(self.sample_fidelity_count, fid_src.shape[1])
         fidelity_total, fidelity_stats = self.fidelity_loss(
-            mu, target, mask, context_last, history_tail=history_tail
+            mu, target, mask, context_last, history_tail=history_tail,
+            samples=fid_src[:, :s_sub],
         )
         nll_raw = low_rank_gaussian_nll(mu, target, L, sigma, mask=mask, per_dim=False)
         nll_per_dim = nll_raw / float(mu.shape[1])
@@ -361,7 +372,9 @@ class ProbabilisticForecastLoss(nn.Module):
                 w_k = float(idx + 1) / denom_w
                 step_fid, _ = self.fidelity_loss(
                     pred_k, target, mask, context_last,
-                    history_tail=history_tail, detach_uncertainty=True,
+                    history_tail=history_tail,
+                    mean_only=True,
+                    detach_uncertainty=True,
                 )
                 loop_ds = loop_ds + w_k * step_fid.float()
             total = total + self.lambda_loop_ds * loop_ds

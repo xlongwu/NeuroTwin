@@ -1,5 +1,5 @@
 # coding=utf-8
-"""方案 A：CPMHorizonHead 时空分解 Loop Core 单元测试。"""
+"""CPMHorizonHead 时空分解 Loop Core 单元测试。"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -58,9 +58,9 @@ def test_cpm_loop_core_parameter_budget_below_baseline():
     )
     cpm_params = sum(p.numel() for p in model.cpm_head.parameters())
     total_params = sum(p.numel() for p in model.parameters())
-    assert cpm_params == 2_119_443
+    assert cpm_params == 2_119_551
     assert cpm_params < 2_656_260
-    assert total_params < 6_750_000
+    assert total_params < 6_800_000
 
     # 带 ConditionFiLM（cond_dim=32）时的正式规格
     values = np.array([[1, 20, 12], [2, 30, 16], [1, 40, 14]], dtype=float)
@@ -82,7 +82,7 @@ def test_cpm_loop_core_parameter_budget_below_baseline():
         condition_config=cond_cfg,
         condition_stats_payload=stats.to_dict(),
     )
-    assert sum(p.numel() for p in cond_model.cpm_head.parameters()) == 2_136_339
+    assert sum(p.numel() for p in cond_model.cpm_head.parameters()) == 2_136_447
 
 
 def test_spatiotemporal_loop_core_is_causal_across_future_horizons():
@@ -127,7 +127,8 @@ def test_spatiotemporal_loop_core_couples_rois_with_per_step_beta():
     core.zero_grad(set_to_none=True)
     cond_scale = torch.randn(2, 16)
     cond_shift = torch.randn(2, 16)
-    core(z0, adj_a, cond_scale=cond_scale, cond_shift=cond_shift).square().mean().backward()
+    signed_adj = torch.randn(2, 5, 5).clamp(-1.0, 1.0)
+    core(z0, adj_a, cond_scale=cond_scale, cond_shift=cond_shift, signed_adj=signed_adj).square().mean().backward()
     for step_idx in range(3):
         grad_step = core.beta_steps.grad[step_idx]
         assert torch.isfinite(grad_step).all() and grad_step.abs().sum() > 0
@@ -235,6 +236,8 @@ def test_loop_core_optimizer_grouping_and_finetune_freeze():
     assert id(core.attn_roi.qkv.weight) in cpm_decay_ids
     assert id(core.anchor_proj.weight) in cpm_decay_ids
     assert id(core.beta_steps) in cpm_nd_ids
+    assert id(core.beta_sign_steps) in cpm_nd_ids
+    assert id(core.graph_horizon_logits) in cpm_nd_ids
     assert id(core.gamma_temporal) in cpm_nd_ids
     assert id(core.anchor_gates) in cpm_nd_ids
     assert id(core.loop_embed) in cpm_nd_ids

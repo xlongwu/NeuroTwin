@@ -171,3 +171,63 @@ def network_spectral_metrics(pred: torch.Tensor, target: torch.Tensor,
         'band_slow4_error': band_slow4_error,
     }
     return {k: v.masked_fill(~complete, float('nan')) for k, v in out.items()}
+
+
+@torch.no_grad()
+def sample_long_horizon_metrics(
+    samples: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    history_tail: torch.Tensor,
+    tr_seconds: float = 2.0,
+    dfc_window: int = 8,
+    dfc_stride: int = 4,
+) -> dict:
+    """基于采样轨迹 [B, S, F, 32] 计算长程网络/频谱及 H17-32 PSD/std 指标（每项 [B]）。"""
+    if samples.ndim != 4 or samples.shape[2:] != target.shape[1:] or target.ndim != 3 or target.shape[-1] != 32:
+        raise ValueError(
+            f'sample_long_horizon_metrics 期望 samples [B,S,F,32] 与 target [B,F,32]，'
+            f'收到 {tuple(samples.shape)} vs {tuple(target.shape)}'
+        )
+    b, s_num, f, h = samples.shape
+    if target.shape[0] != b:
+        raise ValueError(f'samples/target batch 大小不一致: {b} vs {target.shape[0]}')
+    if mask.shape != (b, 32):
+        raise ValueError(f'mask 期望 [B={b}, 32]，收到 {tuple(mask.shape)}')
+    if history_tail.ndim != 3 or history_tail.shape[:2] != (b, f) or history_tail.shape[-1] < 1:
+        raise ValueError(f'history_tail 期望 [B={b}, F={f}, L>=1]，收到 {tuple(history_tail.shape)}')
+
+    samp_f = samples.float()
+    tgt_f = target.float()
+    samp_flat = samp_f.reshape(b * s_num, f, h)
+    tgt_flat = tgt_f.unsqueeze(1).expand(b, s_num, f, h).reshape(b * s_num, f, h)
+    mask_flat = mask.unsqueeze(1).expand(b, s_num, h).reshape(b * s_num, h)
+    ht_len = history_tail.shape[-1]
+    ht_flat = history_tail.float().unsqueeze(1).expand(b, s_num, f, ht_len).reshape(b * s_num, f, ht_len)
+
+    net_flat = network_spectral_metrics(
+        samp_flat, tgt_flat, mask_flat, ht_flat,
+        tr_seconds=tr_seconds, dfc_window=dfc_window, dfc_stride=dfc_stride,
+    )
+    out = {
+        f'sample_{k}': v.reshape(b, s_num).nanmean(dim=1)
+        for k, v in net_flat.items()
+    }
+
+    complete = (mask > 0).all(-1)
+    p_tail = samp_f[..., 16:]  # [B, S, F, 16]
+    t_tail = tgt_f[..., 16:]   # [B, F, 16]
+    varying = t_tail.std(-1, correction=0) > 1e-8  # [B, F]
+
+    pc = p_tail - p_tail.mean(-1, keepdim=True)
+    tc = t_tail - t_tail.mean(-1, keepdim=True)
+    pp = torch.fft.rfft(pc, dim=-1, norm='ortho').abs().square()[..., 1:]
+    tp = torch.fft.rfft(tc, dim=-1, norm='ortho').abs().square()[..., 1:]
+    psd_pcc = _pcc(pp, tp.unsqueeze(1))  # [B, S, F]
+    psd_pcc_s = psd_pcc.masked_fill(~varying.unsqueeze(1), float('nan')).nanmean(dim=-1)  # [B, S]
+    out['sample_psd_shape_pcc_h17_32'] = psd_pcc_s.nanmean(dim=1).masked_fill(~complete, float('nan'))
+
+    std_ratio = p_tail.std(-1, correction=0) / t_tail.std(-1, correction=0).clamp_min(1e-8).unsqueeze(1)
+    std_ratio_s = std_ratio.masked_fill(~varying.unsqueeze(1), float('nan')).nanmean(dim=-1)
+    out['sample_std_ratio_h17_32'] = std_ratio_s.nanmean(dim=1).masked_fill(~complete, float('nan'))
+    return out

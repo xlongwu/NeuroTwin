@@ -100,6 +100,11 @@ class LocalGlobalPhaseForecast(nn.Module):
         """返回可学习物理高斯包络尺度（秒），形状 ``[3]``。"""
         return torch.exp(self.log_scale_sec.float()).clamp(self._scale_min_sec, self._scale_max_sec)
 
+    @property
+    def spectral_summary_dim(self) -> int:
+        """多尺度小波物理谱摘要维度：rel_power [3*M] + center_freq [3] + bandwidth [3]。"""
+        return len(self.windows) * self.modes + 2 * len(self.windows)
+
     def correction_gate(self, state: torch.Tensor, phase_features: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.gate_state(state).unsqueeze(-2)
                              + self.gate_phase(phase_features) + self.gate_horizon(self._gate_h)).squeeze(-1)
@@ -128,7 +133,8 @@ class LocalGlobalPhaseForecast(nn.Module):
         real, imag = self._window_coefficients_ri(history)
         return torch.complex(real, imag)
 
-    def forward(self, history: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, history: torch.Tensor, state: torch.Tensor,
+                *, return_spectral_summary: bool = False):
         coeff_r, coeff_i = self._window_coefficients_ri(history)
         magnitude = _safe_hypot(coeff_r, coeff_i)
         inv_mag = magnitude.clamp_min(1e-8).reciprocal()
@@ -170,4 +176,15 @@ class LocalGlobalPhaseForecast(nn.Module):
             # amp > 0 且 rel > 0，|2 * a * e^{iθ} * amp * rel| = 2 * |a| * amp * rel
             modes_abs = (2.0 * _safe_hypot(ar, ai)) * scale
         features = torch.stack((modes_r, modes_i, modes_abs, rel), -1)
-        return self.feature_proj(features.flatten(-2)), modes_r.sum(-1).to(history.dtype)
+        phase_feat = self.feature_proj(features.flatten(-2))
+        oscillation = modes_r.sum(-1).to(history.dtype)
+        if not return_spectral_summary:
+            return phase_feat, oscillation
+        with torch.autocast(device_type=history.device.type, enabled=False):
+            power_bsm = magnitude.float().square().mean(dim=1)  # [B, 3, M]
+            rel_power = power_bsm / power_bsm.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            freq_norm = (freqs / self._f_max).view(1, 1, -1)
+            center_freq = (rel_power * freq_norm).sum(dim=-1)  # [B, 3]
+            bandwidth = ((rel_power * (freq_norm - center_freq.unsqueeze(-1)).square()).sum(dim=-1) + 1e-8).sqrt()
+            spectral_summary = torch.cat((rel_power.flatten(1), center_freq, bandwidth), dim=-1)
+        return phase_feat, oscillation, spectral_summary

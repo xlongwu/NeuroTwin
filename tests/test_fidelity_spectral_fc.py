@@ -201,7 +201,8 @@ def test_learnable_wavelet_basis_physics_grads_and_transfer(tmp_path):
         norm=True, dropout=0.0, sc_prior_mode='soft_prior',
         sc_lambda_mode='global', sc_lambda_init=0.7, sc_prior_rank=12,
         sc_delta_a=True, sc_delta_rank=None, sc_sinkhorn_iters=64,
-        multiscale_channels=8, phase_modes=13, tr_seconds=2.0, cov_rank=8,
+        multiscale_channels=8, phase_modes=13, tr_seconds=2.0,
+        cov_rank=8, temporal_freq_max_hz=0.15,
     )
 
     with torch.no_grad():
@@ -287,13 +288,14 @@ def test_selection_formula_train_resume_reload_and_eval(tmp_path, monkeypatch):
     expected_sel = (
         0.40 * val_metrics['metric_mae_h1_8']
         + 0.20 * val_metrics['metric_mae_h9_16']
-        + 0.15 * (1.0 - val_metrics['metric_psd_shape_pcc_h17_32'])
+        + 0.15 * (1.0 - val_metrics['metric_sample_psd_shape_pcc_h17_32'])
         + 0.10 * (1.0 - val_metrics['metric_temporal_pcc_h1_8'])
-        + 0.15 * (1.0 - val_metrics['metric_fc64_pcc'])
-        + 0.10 * (1.0 - val_metrics['metric_dfc_pattern_pcc'])
-        + 0.05 * abs(1.0 - val_metrics['metric_dfc_variability_ratio'])
+        + 0.15 * (1.0 - val_metrics['metric_sample_fc64_pcc'])
+        + 0.10 * (1.0 - val_metrics['metric_sample_dfc_pattern_pcc'])
+        + 0.05 * abs(1.0 - val_metrics['metric_sample_dfc_variability_ratio'])
     )
     assert val_metrics['metric_selection_h32'] == pytest.approx(expected_sel, abs=1e-12)
+    assert 'metric_selection_h32_mean' in val_metrics
     expected_prob = (
         0.50 * expected_sel
         + 0.25 * val_metrics['metric_energy_score']

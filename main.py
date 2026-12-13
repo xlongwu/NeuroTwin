@@ -14,7 +14,8 @@ from model import build_model_from_args, load_model_config
 from models.conditioning import ConditioningConfig
 from models.probabilistic import DEFAULT_SAMPLE_SEED
 from train.forecast_metrics import (H32_STAGE_LABELS, h32_stage_metrics,
-                                    horizon_metrics, network_spectral_metrics)
+                                    horizon_metrics, network_spectral_metrics,
+                                    sample_long_horizon_metrics)
 from train.optim import (ModelEMA, build_optimizer, build_scheduler, load_initial_weights,
                          read_checkpoint, save_checkpoint,
                          set_trainability, set_training_mode, unfreeze_while_preserving_state)
@@ -195,6 +196,12 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
             dfc_window=int(getattr(args, 'dfc_window', 8)),
             dfc_stride=int(getattr(args, 'dfc_stride', 4)),
         )
+        sample_spec = sample_long_horizon_metrics(
+            aux['samples'], target, mask, history_tail,
+            tr_seconds=float(getattr(args, 'tr_seconds', 2.0)),
+            dfc_window=int(getattr(args, 'dfc_window', 8)),
+            dfc_stride=int(getattr(args, 'dfc_stride', 4)),
+        )
         prob_h, prob_s = compute_probabilistic_horizon_metrics(
             pred, aux['L'], aux['sigma'], aux['samples'], target, mask
         )
@@ -202,6 +209,7 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         stages = {k:v.cpu().tolist() for k,v in stages.items()}
         steps = {k:v.cpu().tolist() for k,v in steps.items()}
         net_spec = {k:v.cpu().tolist() for k,v in net_spec.items()}
+        sample_spec = {k: v.cpu().tolist() for k, v in sample_spec.items()}
         prob_h_cpu = {k: v.cpu().tolist() for k, v in prob_h.items()}
         prob_s_cpu = {k: v.cpu().tolist() for k, v in prob_s.items()}
         for i, sid in enumerate(batch['subj_id']):
@@ -218,6 +226,10 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
                     if math.isfinite(val):
                         values[f'metric_{metric}_h{j+1}'][skey].append(val)
             for metric, rows in net_spec.items():
+                val = rows[i]
+                if math.isfinite(val):
+                    values[f'metric_{metric}'][skey].append(val)
+            for metric, rows in sample_spec.items():
                 val = rows[i]
                 if math.isfinite(val):
                     values[f'metric_{metric}'][skey].append(val)
@@ -238,8 +250,16 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
     rho_z, rho_u = inner.cov_head.rho_values()
     metrics['cov_rho_z_mean'] = float(rho_z.mean().cpu())
     metrics['cov_rho_u_mean'] = float(rho_u.mean().cpu())
-    # FC/dFC 感知 staged 选模与联合概率选模
-    metrics['metric_selection_h32'] = (
+    freq_z = inner.cov_head.freq_values()
+    metrics['cov_freq_z_mean_hz'] = float(freq_z.mean().cpu())
+    gate_vals = 2.0 * torch.sigmoid(inner.cpm_head.loop_core.graph_horizon_logits.float())
+    metrics['loop_graph_gate_h1_8'] = float(gate_vals[:, :8].mean().cpu())
+    metrics['loop_graph_gate_h17_32'] = float(gate_vals[:, 16:].mean().cpu())
+    sign_params = [b.attn_roi.beta_sign.detach().abs().float() for b in inner.blocks]
+    sign_params.append(inner.cpm_head.loop_core.beta_sign_steps.detach().abs().float().reshape(-1))
+    metrics['graph_beta_sign_abs_mean'] = float(torch.cat(sign_params).mean().cpu())
+    # FC/dFC 感知 staged 选模（长程 PSD/FC/dFC 取采样轨口径，另留均值轨诊断值）与联合概率选模
+    metrics['metric_selection_h32_mean'] = (
         0.40 * metrics['metric_mae_h1_8']
         + 0.20 * metrics['metric_mae_h9_16']
         + 0.15 * (1.0 - metrics.get('metric_psd_shape_pcc_h17_32', 0.0))
@@ -247,6 +267,15 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         + 0.15 * (1.0 - metrics.get('metric_fc64_pcc', 0.0))
         + 0.10 * (1.0 - metrics.get('metric_dfc_pattern_pcc', 0.0))
         + 0.05 * abs(1.0 - metrics.get('metric_dfc_variability_ratio', 0.0))
+    )
+    metrics['metric_selection_h32'] = (
+        0.40 * metrics['metric_mae_h1_8']
+        + 0.20 * metrics['metric_mae_h9_16']
+        + 0.15 * (1.0 - metrics.get('metric_sample_psd_shape_pcc_h17_32', 0.0))
+        + 0.10 * (1.0 - metrics.get('metric_temporal_pcc_h1_8', 0.0))
+        + 0.15 * (1.0 - metrics.get('metric_sample_fc64_pcc', 0.0))
+        + 0.10 * (1.0 - metrics.get('metric_sample_dfc_pattern_pcc', 0.0))
+        + 0.05 * abs(1.0 - metrics.get('metric_sample_dfc_variability_ratio', 0.0))
     )
     metrics['metric_selection_prob'] = (
         0.50 * metrics['metric_selection_h32']
@@ -334,6 +363,10 @@ def main(args):
         args.unfreeze_last_layers = args.tfm_layers
     if args.cpm_horizon != 32 or args.context_min != 64 or args.context_max != 64 or args.random_context:
         raise ValueError('V2使用固定K64 / H32')
+    if args.sample_fidelity_count < 1:
+        raise ValueError(f'sample_fidelity_count 必须 >= 1，收到 {args.sample_fidelity_count}')
+    if not 0.0 <= args.delta_far_floor <= 1.0:
+        raise ValueError(f'delta_far_floor 必须位于 [0, 1]，收到 {args.delta_far_floor}')
     torch.set_num_threads(args.num_threads)
     torch.multiprocessing.set_sharing_strategy('file_system')
     set_seed(args.seed)
@@ -398,6 +431,7 @@ def main(args):
         lambda_vs=args.lambda_vs,
         vs_order=args.vs_order,
         lambda_loop_ds=args.lambda_loop_ds,
+        sample_fidelity_count=args.sample_fidelity_count,
     ).to(device)
     if ckpt_cfg is not None and isinstance(ckpt_cfg.get('loss_weights'), dict):
         with torch.no_grad():
@@ -496,10 +530,12 @@ def main(args):
                     x, condition=cond, condition_epoch=epoch,
                     num_samples=int(args.num_samples),
                     generator=train_gen,
+                    fidelity_detached_samples=int(args.sample_fidelity_count),
                 )
                 loss,terms=criterion(
                     pred, aux['L'], aux['sigma'], target, mask, anchor, x[:, :, 0, -32:],
                     samples=aux.get('samples'),
+                    samples_fidelity=aux.get('samples_fidelity'),
                     loop_preds=aux.get('loop_preds'),
                 )
             scaler.scale(loss).backward()

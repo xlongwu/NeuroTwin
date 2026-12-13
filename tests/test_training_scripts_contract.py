@@ -33,7 +33,7 @@ def test_pretrain_and_finetune_scripts_share_the_formal_config(tmp_path):
         assert args.condition_arm==('demo' if mode=='pretrain' else 'cat')
 
 
-def test_finetune_defaults_to_stage1_hc_weight():
+def test_finetune_defaults_to_pretrain_hc_weight():
     args=parse_args(['--mode','finetune'])
     assert Path(args.pretrained_weight)==Path(args.checkpoint_dir)/'HC'/'pretrain_best.pt'
     assert Path(args.data_root)==Path(load_model_config()['data_and_split']['data_root'])

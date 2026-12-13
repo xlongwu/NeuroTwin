@@ -201,20 +201,38 @@ class SCGuidedROIAttention(nn.Module):
         self.head_dim = self.dim // self.num_heads
         self.qkv = nn.Linear(self.dim, self.dim * 3)
         self.out_proj = nn.Linear(self.dim, self.dim)
-        # 逐头结构偏置标量 β（初始 1.0，方案 §6.2 的显式系数）；
-        # Loop Core 复用共享注意力时允许关闭内置参数，改由外部按步传入 beta_override。
+        # 逐头结构偏置标量 β 与有符号相关偏置 β_sign（零初始化平滑起点）；
+        # Loop Core 复用共享注意力时允许关闭内置参数，改由外部按步传入 override。
         self.beta = nn.Parameter(torch.ones(self.num_heads)) if learnable_beta else None
+        self.beta_sign = nn.Parameter(torch.zeros(self.num_heads)) if learnable_beta else None
         self.attn_drop = float(dropout)
+
+    def _expand_graph_term(self, matrix: torch.Tensor, scale: torch.Tensor,
+                           b: int, p: int, f: int, dtype: torch.dtype) -> torch.Tensor:
+        mat = matrix if matrix.dtype == dtype else matrix.to(dtype)
+        sc = scale if scale.dtype == dtype else scale.to(dtype)
+        if sc.shape == (self.num_heads,):
+            return (mat.unsqueeze(1) * sc.view(1, self.num_heads, 1, 1)).unsqueeze(1)
+        if sc.shape == (p, self.num_heads):
+            return mat.view(b, 1, 1, f, f) * sc.view(1, p, self.num_heads, 1, 1)
+        raise ValueError(
+            f"图偏置系数期望形状 ({self.num_heads},) 或 ({p}, {self.num_heads})，"
+            f"收到 {tuple(sc.shape)}"
+        )
 
     def forward(self, x: torch.Tensor, adj: torch.Tensor,
                 log_adj: torch.Tensor = None,
-                beta_override: Optional[torch.Tensor] = None) -> torch.Tensor:
+                beta_override: Optional[torch.Tensor] = None,
+                signed_adj: Optional[torch.Tensor] = None,
+                beta_sign_override: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Args:
-            x:             [B, F, P, D]
-            adj:           [B, F, F] 结构先验 A_eff（模型级共享；要求非负）
-            log_adj:       可选预计算的 ``log((adj + LOG_EPS).clamp_min(0))``，避免多层重复计算
-            beta_override: 可选外部传入的逐头偏置标量 ``[num_heads]``（供循环核按步解绑）
+            x:                  [B, F, P, D]
+            adj:                [B, F, F] 结构先验 A_eff（模型级共享；要求非负）
+            log_adj:            可选预计算的 ``log((adj + LOG_EPS).clamp_min(0))``
+            beta_override:      可选外部传入的逐头偏置标量 ``[num_heads]`` 或 ``[P, num_heads]``
+            signed_adj:         可选有符号历史相关矩阵 ``[B, F, F]``
+            beta_sign_override: 可选外部传入的有符号偏置标量 ``[num_heads]`` 或 ``[P, num_heads]``
         Returns:
             [B, F, P, D]
         """
@@ -226,10 +244,10 @@ class SCGuidedROIAttention(nn.Module):
         if beta_src is None:
             raise ValueError(
                 "SCGuidedROIAttention 未启用内部 beta 时必须传入 beta_override")
-        if beta_src.shape != (self.num_heads,):
-            raise ValueError(
-                f"beta 期望形状 ({self.num_heads},)，收到 {tuple(beta_src.shape)}")
         b, f, p, d = x.shape
+        if beta_src.shape not in ((self.num_heads,), (p, self.num_heads)):
+            raise ValueError(
+                f"beta 期望形状 ({self.num_heads},) 或 ({p}, {self.num_heads})，收到 {tuple(beta_src.shape)}")
         if tuple(adj.shape) != (b, f, f):
             raise ValueError(
                 f"A_eff 形状 {tuple(adj.shape)} 与输入 {(b, f, f)} 不一致")
@@ -240,13 +258,16 @@ class SCGuidedROIAttention(nn.Module):
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)   # 各 [B*P, h, F, d]
         bias = (torch.log((adj + self.LOG_EPS).clamp_min(0.0))
                 if log_adj is None else log_adj)
-        beta = beta_src if beta_src.dtype == q.dtype else beta_src.to(q.dtype)
-        if bias.dtype != q.dtype:
-            bias = bias.to(q.dtype)
-        # [B, 1, F, F] * [1, h, 1, 1] → [B*P, h, F, F] 加性结构偏置，交由 SDPA 融合
-        attn_bias = (bias.unsqueeze(1) * beta.view(1, self.num_heads, 1, 1)) \
-            .unsqueeze(1).expand(b, p, self.num_heads, f, f) \
-            .reshape(b * p, self.num_heads, f, f)
+        attn_term = self._expand_graph_term(bias, beta_src, b, p, f, q.dtype)
+        beta_sign_src = self.beta_sign if beta_sign_override is None else beta_sign_override
+        if signed_adj is not None and beta_sign_src is not None:
+            if tuple(signed_adj.shape) != (b, f, f):
+                raise ValueError(
+                    f"signed_adj 形状 {tuple(signed_adj.shape)} 与输入 {(b, f, f)} 不一致")
+            attn_term = attn_term + self._expand_graph_term(
+                signed_adj, beta_sign_src, b, p, f, q.dtype)
+        attn_bias = attn_term.expand(b, p, self.num_heads, f, f).reshape(
+            b * p, self.num_heads, f, f)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_bias,
             dropout_p=(self.attn_drop if self.training else 0.0))
@@ -281,12 +302,13 @@ class TFMEncoderBlock(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, adj: torch.Tensor,
-                log_adj: torch.Tensor = None) -> torch.Tensor:
+                log_adj: torch.Tensor = None,
+                signed_adj: Optional[torch.Tensor] = None) -> torch.Tensor:
         """x [B,F,P,D]，adj [B,F,F] → [B,F,P,D]。"""
         n_t = self.norm_temporal(x)
         h = x + self.dropout(self.attn_temporal(n_t))
         n_r = self.norm_roi(h)
-        h = h + self.dropout(self.attn_roi(n_r, adj, log_adj=log_adj))
+        h = h + self.dropout(self.attn_roi(n_r, adj, log_adj=log_adj, signed_adj=signed_adj))
         n_f = self.norm_ffn(h)
         return h + self.dropout(self.ffn(n_f))
 

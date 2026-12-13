@@ -233,6 +233,11 @@ def read_checkpoint(path) -> dict:
         'cpm_head.dynamic_adapter.query_scales',
         'multiscale_encoder.out_proj.weight',
         'cov_head.factor_proj.weight',
+        'cov_head.freq_z_logits',
+        'cov_head.temporal_cond_net.2.weight',
+        'cpm_head.loop_core.beta_sign_steps',
+        'cpm_head.loop_core.graph_horizon_logits',
+        'blocks.0.attn_roi.beta_sign',
     }
     if not required.issubset(raw['state_dict']):
         raise ValueError('仅支持完整正式概率结构权重，不支持旧方案')
@@ -252,7 +257,8 @@ def load_initial_weights(model, path, args) -> dict:
             'cpm_loop_steps', 'cpm_loop_ff_ratio',
             'norm', 'dropout', 'sc_prior_rank', 'sc_delta_a', 'sc_delta_rank',
             'sc_lambda_mode', 'sc_lambda_init', 'sc_sinkhorn_iters',
-            'multiscale_channels', 'phase_modes', 'tr_seconds', 'cov_rank')
+            'multiscale_channels', 'phase_modes', 'tr_seconds',
+            'cov_rank', 'temporal_freq_max_hz')
     mismatch = {k: (saved.get(k), getattr(args, k)) for k in keys if saved.get(k) != getattr(args, k)}
     if mismatch:
         raise ValueError(f'初始化结构不匹配: {mismatch}')
@@ -326,7 +332,8 @@ def is_no_weight_decay_param(name: str, param: torch.Tensor) -> bool:
         or name.endswith('.bias')
         or 'norm' in name.lower()
         or name.endswith((
-            '.beta_steps', '.gamma_temporal', '.gamma_roi', '.gamma_ffn',
+            '.beta_steps', '.beta_sign', '.beta_sign_steps', '.graph_horizon_logits',
+            '.gamma_temporal', '.gamma_roi', '.gamma_ffn',
             '.anchor_gates', '.loop_embed', '.loop_cond_scale',
         ))
     )

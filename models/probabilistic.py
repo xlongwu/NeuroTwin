@@ -1,7 +1,8 @@
 # coding=utf-8
-"""两阶段概率预测组件：逐时距低秩空间协方差与平稳 AR(1) 跨时距潜变量。"""
+"""两阶段概率预测组件：逐时距低秩空间协方差与条件平稳复 AR(1) 阻尼振子潜变量。"""
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -32,28 +33,35 @@ def _randn_like_device(shape: tuple[int, ...], device: torch.device,
     return noise if gen_dev == device else noise.to(device=device)
 
 
-def reparameterized_ar1_sample(
+def _normalize_temporal_param(param: torch.Tensor, b: int, width: int, name: str) -> torch.Tensor:
+    t = param.float()
+    if t.ndim == 1:
+        if t.shape[0] != width:
+            raise ValueError(f'{name} 期望长度 {width}，收到 {tuple(t.shape)}')
+        return t.view(1, 1, width)
+    if t.shape == (b, width):
+        return t.view(b, 1, width)
+    raise ValueError(f'{name} 期望 [{width}] 或 [{b}, {width}]，收到 {tuple(t.shape)}')
+
+
+def reparameterized_complex_ar1_sample(
     mu: torch.Tensor,
     L: torch.Tensor,
     sigma: torch.Tensor,
     rho_z: torch.Tensor,
     rho_u: torch.Tensor,
+    omega_z: Optional[torch.Tensor] = None,
     num_samples: int = 24,
     *,
     generator: Optional[torch.Generator] = None,
     seed: Optional[int] = None,
-) -> torch.Tensor:
-    """平稳单位方差 AR(1) 跨时距重参数采样，严格保持逐时距边缘分布 N(mu_h, Sigma_h)。
+    fidelity_detached_count: int = 0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """平稳单位方差复 AR(1)（omega_z=None 时为实 AR(1)）跨时距重参数采样。
 
-    Args:
-        mu:    [B, F, H] 均值轨迹
-        L:     [B, H, F, r] 逐时距低秩协方差因子
-        sigma: [B, H, F] 逐时距对角标准差 (> 0)
-        rho_z: [r] 或 [B, r] 低秩潜变量 AR(1) 自回归系数 in [0, 0.98)
-        rho_u: [F] 或 [B, F] 特异噪声 AR(1) 自回归系数 in [0, 0.98)
-        num_samples: 采样轨迹条数 S（协议默认 24）
-    Returns:
-        samples: [B, S, F, H] (FP32)
+    对每个低秩潜因子维护复数旋转状态 z_tilde[h] = r * exp(i*omega) * z_tilde[h-1]
+    + sqrt(1 - r^2) * eps[h]，输出实部 Re(z_tilde[h]) ~ N(0, 1)，严格保持逐时距边缘分布。
+    传入 fidelity_detached_count > 0 时额外返回对 (mu, L, sigma) 均阻断梯度的采样保真视图。
     """
     s_num = int(num_samples)
     if s_num < 1:
@@ -71,51 +79,78 @@ def reparameterized_ar1_sample(
         mu_f = mu.float()
         L_f = L.float()
         sigma_f = sigma.float()
-        rz = rho_z.float()
-        ru = rho_u.float()
-        if rz.ndim == 1:
-            if rz.shape[0] != r:
-                raise ValueError(f'rho_z 期望长度 {r}，收到 {tuple(rz.shape)}')
-            rz = rz.view(1, 1, r)
-        elif rz.shape == (b, r):
-            rz = rz.view(b, 1, r)
-        else:
-            raise ValueError(f'rho_z 期望 [{r}] 或 [{b}, {r}]，收到 {tuple(rz.shape)}')
-
-        if ru.ndim == 1:
-            if ru.shape[0] != f:
-                raise ValueError(f'rho_u 期望长度 {f}，收到 {tuple(ru.shape)}')
-            ru = ru.view(1, 1, f)
-        elif ru.shape == (b, f):
-            ru = ru.view(b, 1, f)
-        else:
-            raise ValueError(f'rho_u 期望 [{f}] 或 [{b}, {f}]，收到 {tuple(ru.shape)}')
+        rz = _normalize_temporal_param(rho_z, b, r, 'rho_z')
+        ru = _normalize_temporal_param(rho_u, b, f, 'rho_u')
+        wz = None if omega_z is None else _normalize_temporal_param(omega_z, b, r, 'omega_z')
 
         gen = _resolve_generator(mu.device, generator, seed)
-        eps_z = _randn_like_device((b, s_num, h, r), mu.device, gen)
+        # 先采样 eps_z_re 与 eps_u，再采样 eps_z_im，保证 omega_z=0 或 None 时实部随机数流一致。
+        eps_z_re = _randn_like_device((b, s_num, h, r), mu.device, gen)
         eps_u = _randn_like_device((b, s_num, h, f), mu.device, gen)
 
         scale_z = torch.sqrt((1.0 - rz.square()).clamp_min(1e-8))
         scale_u = torch.sqrt((1.0 - ru.square()).clamp_min(1e-8))
 
-        z_steps = [eps_z[:, :, 0, :]]
-        u_steps = [eps_u[:, :, 0, :]]
-        for step in range(1, h):
-            z_steps.append(rz * z_steps[-1] + scale_z * eps_z[:, :, step, :])
-            u_steps.append(ru * u_steps[-1] + scale_u * eps_u[:, :, step, :])
+        if wz is None:
+            z_steps = [eps_z_re[:, :, 0, :]]
+            u_steps = [eps_u[:, :, 0, :]]
+            for step in range(1, h):
+                z_steps.append(rz * z_steps[-1] + scale_z * eps_z_re[:, :, step, :])
+                u_steps.append(ru * u_steps[-1] + scale_u * eps_u[:, :, step, :])
+        else:
+            eps_z_im = _randn_like_device((b, s_num, h, r), mu.device, gen)
+            cos_w = torch.cos(wz)
+            sin_w = torch.sin(wz)
+            z_re = eps_z_re[:, :, 0, :]
+            z_im = eps_z_im[:, :, 0, :]
+            z_steps = [z_re]
+            u_steps = [eps_u[:, :, 0, :]]
+            for step in range(1, h):
+                next_re = rz * (cos_w * z_re - sin_w * z_im) + scale_z * eps_z_re[:, :, step, :]
+                next_im = rz * (sin_w * z_re + cos_w * z_im) + scale_z * eps_z_im[:, :, step, :]
+                z_re, z_im = next_re, next_im
+                z_steps.append(z_re)
+                u_steps.append(ru * u_steps[-1] + scale_u * eps_u[:, :, step, :])
         z = torch.stack(z_steps, dim=2)  # [B, S, H, r]
         u = torch.stack(u_steps, dim=2)  # [B, S, H, F]
 
         low_rank = torch.matmul(z.permute(0, 2, 1, 3), L_f.transpose(-1, -2))
         diag = sigma_f.unsqueeze(2) * u.permute(0, 2, 1, 3)
         noise = (low_rank + diag).permute(0, 2, 3, 1).contiguous()  # [B, S, F, H]
-        return mu_f.unsqueeze(1) + noise
+        samples = mu_f.unsqueeze(1) + noise
+        k = int(fidelity_detached_count)
+        if k <= 0:
+            return samples
+        k_eff = min(k, s_num)
+        low_rank_d = torch.matmul(z[:, :k_eff].permute(0, 2, 1, 3), L_f.detach().transpose(-1, -2))
+        diag_d = sigma_f.detach().unsqueeze(2) * u[:, :k_eff].permute(0, 2, 1, 3)
+        noise_d = (low_rank_d + diag_d).permute(0, 2, 3, 1).contiguous()
+        return samples, mu_f.detach().unsqueeze(1) + noise_d
+
+
+def reparameterized_ar1_sample(
+    mu: torch.Tensor,
+    L: torch.Tensor,
+    sigma: torch.Tensor,
+    rho_z: torch.Tensor,
+    rho_u: torch.Tensor,
+    num_samples: int = 24,
+    *,
+    generator: Optional[torch.Generator] = None,
+    seed: Optional[int] = None,
+) -> torch.Tensor:
+    """平稳实 AR(1) 兼容采样接口，复用复 AR(1) 采样器 (omega_z=None)。"""
+    return reparameterized_complex_ar1_sample(
+        mu, L, sigma, rho_z, rho_u, omega_z=None,
+        num_samples=num_samples, generator=generator, seed=seed,
+    )
 
 
 class HorizonLowRankCovHead(nn.Module):
-    """逐时距低秩 + 对角空间协方差头，叠加平稳 AR(1) 跨时距潜变量相关参数。"""
+    """逐时距低秩 + 对角空间协方差头，叠加条件平稳复 AR(1) 阻尼振子潜变量。"""
 
     is_probabilistic_head = True
+    temporal_kernel = 'complex_ar1'
 
     def __init__(
         self,
@@ -126,6 +161,10 @@ class HorizonLowRankCovHead(nn.Module):
         hidden_dim: Optional[int] = None,
         max_rho: float = 0.98,
         min_sigma: float = 1e-3,
+        tr_seconds: float = 2.0,
+        freq_max_hz: float = 0.15,
+        cond_dim: int = 0,
+        spectral_cond_dim: int = 0,
     ):
         super().__init__()
         if int(dim) < 1 or int(num_rois) < 1 or int(horizon) < 1:
@@ -136,6 +175,13 @@ class HorizonLowRankCovHead(nn.Module):
             raise ValueError(f'max_rho 必须位于 (0, 1)，收到 {max_rho}')
         if float(min_sigma) <= 0.0:
             raise ValueError(f'min_sigma 必须 > 0，收到 {min_sigma}')
+        if float(tr_seconds) <= 0.0:
+            raise ValueError(f'tr_seconds 必须 > 0，收到 {tr_seconds}')
+        nyquist_hz = 0.5 / float(tr_seconds)
+        if not 0.0 < float(freq_max_hz) <= nyquist_hz:
+            raise ValueError(f'freq_max_hz 必须位于 (0, {nyquist_hz}]，收到 {freq_max_hz}')
+        if int(cond_dim) < 0 or int(spectral_cond_dim) < 0:
+            raise ValueError(f'cond_dim/spectral_cond_dim 必须 >= 0，收到 {(cond_dim, spectral_cond_dim)}')
 
         self.dim = int(dim)
         self.num_rois = int(num_rois)
@@ -144,6 +190,10 @@ class HorizonLowRankCovHead(nn.Module):
         self.hidden_dim = int(hidden_dim) if hidden_dim is not None else max(self.dim // 2, 64)
         self.max_rho = float(max_rho)
         self.min_sigma = float(min_sigma)
+        self.tr_seconds = float(tr_seconds)
+        self.freq_max_hz = float(freq_max_hz)
+        self.cond_dim = int(cond_dim)
+        self.spectral_cond_dim = int(spectral_cond_dim)
 
         self.norm = RMSNorm(self.dim)
         self.global_proj = nn.Linear(self.dim, self.dim)
@@ -162,27 +212,55 @@ class HorizonLowRankCovHead(nn.Module):
         nn.init.normal_(self.diag_proj.weight, std=0.02)
         nn.init.constant_(self.diag_proj.bias, -0.5)
 
-        self.rho_z_logits = nn.Parameter(torch.zeros(self.cov_rank))
-        self.rho_u_logits = nn.Parameter(torch.zeros(self.num_rois))
+        rz_init = min(0.84, self.max_rho - 0.02) / self.max_rho
+        ru_init = min(0.78, self.max_rho - 0.02) / self.max_rho
+        self.rho_z_logits = nn.Parameter(torch.full((self.cov_rank,), math.log(rz_init / (1.0 - rz_init))))
+        self.rho_u_logits = nn.Parameter(torch.full((self.num_rois,), math.log(ru_init / (1.0 - ru_init))))
+        f_lo = min(0.015, 0.25 * self.freq_max_hz)
+        f_hi = min(0.10, 0.85 * self.freq_max_hz)
+        if self.cov_rank == 1:
+            f_grid = torch.tensor([0.5 * (f_lo + f_hi)], dtype=torch.float32)
+        else:
+            f_grid = torch.exp(torch.linspace(math.log(f_lo), math.log(f_hi), self.cov_rank))
+        p_f = (f_grid / self.freq_max_hz).clamp(0.05, 0.95)
+        self.freq_z_logits = nn.Parameter(torch.log(p_f / (1.0 - p_f)))
+
+        in_dim = self.dim + self.cond_dim + self.spectral_cond_dim
+        lin1 = nn.Linear(in_dim, self.hidden_dim)
+        lin2 = nn.Linear(self.hidden_dim, 2 * self.cov_rank)
+        nn.init.normal_(lin1.weight, std=0.02)
+        nn.init.zeros_(lin1.bias)
+        # 末层严格零初始化，确保个体/临床条件残差从恒等起点平滑切入。
+        nn.init.zeros_(lin2.weight)
+        nn.init.zeros_(lin2.bias)
+        self.temporal_cond_net = nn.Sequential(lin1, nn.SiLU(), lin2)
 
     def rho_values(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """返回平稳 AR(1) 系数 (rho_z [r], rho_u [F])。"""
+        """返回复 AR(1) 阻尼基参数 (rho_z [r], rho_u [F])。"""
         return (
             self.max_rho * torch.sigmoid(self.rho_z_logits.float()),
             self.max_rho * torch.sigmoid(self.rho_u_logits.float()),
         )
 
+    def freq_values(self) -> torch.Tensor:
+        """返回复 AR(1) 潜因子基频率 (Hz, [r])。"""
+        return self.freq_max_hz * torch.sigmoid(self.freq_z_logits.float())
+
     def forward(
         self,
         future_features: torch.Tensor,
         channel_scale: Optional[torch.Tensor] = None,
+        cond: Optional[torch.Tensor] = None,
+        spectral_summary: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         """
         Args:
-            future_features: [B, F, H, D]
-            channel_scale:   可选 [B, F]（或 [B, F, 1]），反 RevIN 通道缩放因子
+            future_features:  [B, F, H, D]
+            channel_scale:    可选 [B, F]（或 [B, F, 1]），反 RevIN 通道缩放因子
+            cond:             可选 [B, cond_dim]，临床/人口学条件嵌入
+            spectral_summary: 可选 [B, spectral_cond_dim]，小波多尺度谱摘要
         Returns:
-            dict: L [B, H, F, r], sigma [B, H, F], rho_z [r], rho_u [F] (FP32)
+            dict: L [B, H, F, r], sigma [B, H, F], rho_z [B, r], rho_u [F], omega_z [B, r], freq_z_hz [B, r] (FP32)
         """
         if future_features.ndim != 4:
             raise ValueError(f'future_features 期望 [B, F, H, D]，收到 {tuple(future_features.shape)}')
@@ -217,12 +295,42 @@ class HorizonLowRankCovHead(nn.Module):
                 L = L_norm
                 sigma = sigma_norm
 
-            rho_z, rho_u = self.rho_values()
+            global_feat = h_norm.mean(dim=(1, 2)).float()  # [B, D]
+            parts = [global_feat]
+            if self.cond_dim > 0:
+                if cond is None:
+                    cond_in = global_feat.new_zeros((b, self.cond_dim))
+                else:
+                    if cond.ndim != 2 or cond.shape != (b, self.cond_dim):
+                        raise ValueError(f'cond 期望 [B={b}, {self.cond_dim}]，收到 {tuple(cond.shape)}')
+                    cond_in = cond.float()
+                parts.append(cond_in)
+            if self.spectral_cond_dim > 0:
+                if spectral_summary is None:
+                    spec_in = global_feat.new_zeros((b, self.spectral_cond_dim))
+                else:
+                    if spectral_summary.ndim != 2 or spectral_summary.shape != (b, self.spectral_cond_dim):
+                        raise ValueError(
+                            f'spectral_summary 期望 [B={b}, {self.spectral_cond_dim}]，'
+                            f'收到 {tuple(spectral_summary.shape)}'
+                        )
+                    spec_in = spectral_summary.float()
+                parts.append(spec_in)
+            cond_feat = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+            delta = 1.5 * torch.tanh(self.temporal_cond_net(cond_feat))
+            d_rho, d_freq = delta.chunk(2, dim=-1)
+
+            rho_z = self.max_rho * torch.sigmoid(self.rho_z_logits.float().unsqueeze(0) + d_rho)
+            freq_z_hz = self.freq_max_hz * torch.sigmoid(self.freq_z_logits.float().unsqueeze(0) + d_freq)
+            omega_z = (2.0 * math.pi * self.tr_seconds) * freq_z_hz
+            rho_u = self.max_rho * torch.sigmoid(self.rho_u_logits.float())
 
         return {
             'L': L,
             'sigma': sigma,
             'rho_z': rho_z,
             'rho_u': rho_u,
+            'omega_z': omega_z,
+            'freq_z_hz': freq_z_hz,
             's_raw': s_raw,
         }

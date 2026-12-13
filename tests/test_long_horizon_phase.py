@@ -117,7 +117,11 @@ def test_default_recipe_disables_test_and_rejects_retired_switches():
                  '--query_scales_reset', '--long_phase_primary', '--loss_segmented', '--selection_protocol',
                  '--use_learnable_freq_basis',
                  '--stage', '--temporal_ar1', '--init_checkpoint',
-                 '--from_scratch', '--init_weight', '--auto_resume', '--resume_training_state'):
+                 '--from_scratch', '--init_weight', '--auto_resume', '--resume_training_state',
+                 '--temporal_kernel', '--temporal_cond_residual', '--decouple_fidelity_loss',
+                 '--detach_cov_in_fidelity', '--detach_mean_in_fidelity', '--selection_long_source',
+                 '--oscillation_fusion', '--wavelet_cond_oscillator', '--signed_graph_bias',
+                 '--loop_horizon_graph_gate'):
         with pytest.raises(SystemExit):
             parse_args([flag, 'False'])
 

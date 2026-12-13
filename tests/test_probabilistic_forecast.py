@@ -155,11 +155,11 @@ def test_ar1_marginal_covariance_and_temporal_degenerate():
     L = out_ar1['L'][:1]
     sig = out_ar1['sigma'][:1]
     samples_ar1 = reparameterized_ar1_sample(
-        mu, L, sig, out_ar1['rho_z'], out_ar1['rho_u'], num_samples=6000, seed=12345
+        mu, L, sig, out_ar1['rho_z'][:1], out_ar1['rho_u'], num_samples=6000, seed=12345
     )
     samples_ind = reparameterized_ar1_sample(
         mu, L, sig,
-        torch.zeros_like(out_ar1['rho_z']), torch.zeros_like(out_ar1['rho_u']),
+        torch.zeros_like(out_ar1['rho_z'][:1]), torch.zeros_like(out_ar1['rho_u']),
         num_samples=6000, seed=12345,
     )
     sigma_exact = NeuroTwinTFM.covariance_matrices(L, sig)[0]

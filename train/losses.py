@@ -1,6 +1,7 @@
 # coding=utf-8
 """V2 七项预测损失：平滑时距加权重建、64 TR 静态 FC、滑窗 dFC、复合频域与时序相关约束。"""
 import math
+from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -247,10 +248,14 @@ def smooth_rec_weights(horizon: int = 32, device=None,
 
 
 def smooth_delta_weights(horizon: int = 32, device=None,
-                         dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """平滑一阶差分权重：0.25 + 0.75 * sigmoid((12.5 - h) / 3.0)。"""
+                         dtype: torch.dtype = torch.float32,
+                         far_floor: float = 0.25) -> torch.Tensor:
+    """平滑一阶差分权重：floor + (1 - floor) * sigmoid((12.5 - h) / 3.0)。"""
+    floor = float(far_floor)
+    if not math.isfinite(floor) or not 0.0 <= floor <= 1.0:
+        raise ValueError(f'far_floor 必须位于 [0, 1]，收到 {far_floor}')
     h = torch.arange(1, int(horizon) + 1, device=device, dtype=dtype)
-    return 0.25 + 0.75 * torch.sigmoid((12.5 - h) / 3.0)
+    return floor + (1.0 - floor) * torch.sigmoid((12.5 - h) / 3.0)
 
 
 def smooth_stat_weights(horizon: int = 32, device=None,
@@ -546,12 +551,16 @@ class ForecastFidelityLoss(nn.Module):
                  huber_delta: float = 1.0, local_corr_window: int = 16,
                  local_corr_stride: int = 8, lambda_dfc: float = 0.08,
                  dfc_window: int = 8, dfc_stride: int = 4,
-                 *, tr_seconds: float = 2.0, log_var_clamp: float = 4.0):
+                 *, tr_seconds: float = 2.0, log_var_clamp: float = 4.0,
+                 delta_far_floor: float = 0.05):
         super().__init__()
         self.tr_seconds = float(tr_seconds)
         self.dfc_window = int(dfc_window)
         self.dfc_stride = int(dfc_stride)
         self.log_var_clamp = float(log_var_clamp)
+        self.delta_far_floor = float(delta_far_floor)
+        if not math.isfinite(self.delta_far_floor) or not 0.0 <= self.delta_far_floor <= 1.0:
+            raise ValueError(f'delta_far_floor 必须位于 [0, 1]，收到 {delta_far_floor}')
         self.weights = dict(rec=lambda_rec, fc=lambda_fc, dfc=float(lambda_dfc),
                             freq=lambda_freq, delta=lambda_delta, corr=lambda_corr,
                             local_corr=lambda_local_corr)
@@ -573,7 +582,7 @@ class ForecastFidelityLoss(nn.Module):
             raise ValueError('local_corr_window/stride 必须形成有效的H32时间相关窗口')
         self.local_corr_window, self.local_corr_stride = local_corr_window, local_corr_stride
         self.register_buffer('_rec_w', smooth_rec_weights(32), persistent=False)
-        self.register_buffer('_delta_w', smooth_delta_weights(32), persistent=False)
+        self.register_buffer('_delta_w', smooth_delta_weights(32, far_floor=self.delta_far_floor), persistent=False)
         self.register_buffer('_stat_w', smooth_stat_weights(32), persistent=False)
 
     def get_loss_weights(self) -> dict:
@@ -585,7 +594,9 @@ class ForecastFidelityLoss(nn.Module):
     def forward(self, pred: torch.Tensor, target: torch.Tensor,
                 mask: torch.Tensor, context_last: torch.Tensor,
                 history_tail: torch.Tensor = None,
-                *, detach_uncertainty: bool = False) -> tuple:
+                *, samples: Optional[torch.Tensor] = None,
+                mean_only: bool = False,
+                detach_uncertainty: bool = False) -> tuple:
         if pred.ndim != 3 or pred.shape != target.shape:
             raise ValueError('预测和目标必须同为 [B,F,H]')
         if mask.shape != (pred.shape[0], pred.shape[-1]):
@@ -602,44 +613,127 @@ class ForecastFidelityLoss(nn.Module):
         zero = total.detach()
         hub, w3 = _temporal_difference_elements(
             pred.float(), target.float(), mask, context_last.float(), self.huber_delta)
-        f = pred.shape[1]
+        b, f, _ = pred.shape
 
         rec_w = self._rec_w if self._rec_w.dtype == pred.dtype else self._rec_w.to(pred.dtype)
         w_delta = w3 * self._delta_w.view(1, 1, 32)
-        psd_long = psd_shape_l1(pred[..., 16:], target[..., 16:]) if complete_any else zero.float()
+        if samples is None and not mean_only:
+            psd_long = psd_shape_l1(pred[..., 16:], target[..., 16:]) if complete_any else zero.float()
+            raw = dict(
+                rec=masked_l1(pred, target, mask, horizon_weights=rec_w),
+                fc=concat_static_fc_loss(pred, target, history_tail, mask),
+                dfc=sliding_window_dfc_loss(
+                    pred, target, history_tail=history_tail, mask=mask,
+                    window=self.dfc_window, stride=self.dfc_stride),
+                freq=(
+                    complex_fft_l1(pred[..., :16], target[..., :16], mask[:, :16])
+                    + 2.0 * smooth_weighted_psd_l1(pred, target, self._stat_w, mask)
+                    + 2.0 * psd_long
+                    + 2.0 * band_relative_power_l1(pred, target, mask, tr_seconds=self.tr_seconds)
+                ),
+                delta=(hub * w_delta).sum() / (w_delta.sum().clamp_min(1e-8) * f),
+            )
+            if not complete_any:
+                raw['freq'] = zero.float()
+
+            raw['corr'], corr_any = _temporal_pcc_loss_with_valid(pred, target, mask)
+            local_pairs = [
+                _temporal_pcc_loss_with_valid(pred[..., s:s + self.local_corr_window],
+                                              target[..., s:s + self.local_corr_window],
+                                              mask[:, s:s + self.local_corr_window])
+                for s in range(0, 33 - self.local_corr_window, self.local_corr_stride)]
+            raw['local_corr'] = torch.stack([pair[0] for pair in local_pairs]).mean()
+            local_corr_any = torch.stack([pair[1] for pair in local_pairs]).any()
+            active = {'rec': valid_any, 'fc': complete_any, 'dfc': complete_any,
+                      'freq': complete_any, 'delta': valid_any,
+                      'corr': corr_any, 'local_corr': local_corr_any}
+            for name, value in raw.items():
+                raw_s = self.log_variances[name].detach() if detach_uncertainty else self.log_variances[name]
+                s = raw_s.clamp(-self.log_var_clamp, self.log_var_clamp)
+                term = .5 * (torch.exp(-s) * value + s)
+                total = total + torch.where(active[name], term, zero.to(term.dtype))
+            stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
+            stats['loss_total'] = total.detach()
+            return total, stats
+
+        # 正式解耦路径：均值守短中程轨迹与一阶动力学，采样轨承担长程谱与 FC/dFC 生理结构。
+        short_complete_any = complete_sequence_mask(mask[:, :16], 16).any()
+        freq_short = (
+            complex_fft_l1(pred[..., :16], target[..., :16], mask[:, :16])
+            if short_complete_any else zero.float()
+        )
+        corr, corr_any = _temporal_pcc_loss_with_valid(pred[..., :16], target[..., :16], mask[:, :16])
+        local_pairs = [
+            _temporal_pcc_loss_with_valid(pred[..., s:s + 8], target[..., s:s + 8], mask[:, s:s + 8])
+            for s in (0, 4, 8)
+        ]
+        local_corr = torch.stack([pair[0] for pair in local_pairs]).mean()
+        local_corr_any = torch.stack([pair[1] for pair in local_pairs]).any()
         raw = dict(
             rec=masked_l1(pred, target, mask, horizon_weights=rec_w),
-            fc=concat_static_fc_loss(pred, target, history_tail, mask),
-            dfc=sliding_window_dfc_loss(
-                pred, target, history_tail=history_tail, mask=mask,
-                window=self.dfc_window, stride=self.dfc_stride),
-            freq=(
-                complex_fft_l1(pred[..., :16], target[..., :16], mask[:, :16])
-                + 2.0 * smooth_weighted_psd_l1(pred, target, self._stat_w, mask)
-                + 2.0 * psd_long
-                + 2.0 * band_relative_power_l1(pred, target, mask, tr_seconds=self.tr_seconds)
-            ),
             delta=(hub * w_delta).sum() / (w_delta.sum().clamp_min(1e-8) * f),
+            corr=corr,
+            local_corr=local_corr,
         )
-        if not complete_any:
-            raw['freq'] = zero.float()
+        extra_stats: dict[str, torch.Tensor] = {'loss_freq_short': freq_short.detach()}
+        if mean_only:
+            raw['freq'] = freq_short
+            active = {
+                'rec': valid_any,
+                'delta': valid_any,
+                'corr': corr_any,
+                'local_corr': local_corr_any,
+                'freq': short_complete_any,
+            }
+        else:
+            if samples is None or samples.ndim != 4 or samples.shape[0] != b or samples.shape[2:] != (f, 32):
+                raise ValueError(
+                    f'解耦保真损失需要 samples [B={b}, S_sub>=1, F={f}, 32]，收到 '
+                    f'{None if samples is None else tuple(samples.shape)}'
+                )
+            s_sub = samples.shape[1]
+            if s_sub < 1:
+                raise ValueError(f'samples 第二维至少需要 1 条轨迹，收到 {s_sub}')
+            samp_flat = samples.reshape(b * s_sub, f, 32)
+            tgt_flat = target.unsqueeze(1).expand(b, s_sub, f, 32).reshape(b * s_sub, f, 32)
+            mask_flat = mask.unsqueeze(1).expand(b, s_sub, 32).reshape(b * s_sub, 32)
+            ht_flat = history_tail.unsqueeze(1).expand(b, s_sub, f, 32).reshape(b * s_sub, f, 32)
 
-        raw['corr'], corr_any = _temporal_pcc_loss_with_valid(pred, target, mask)
-        local_pairs = [
-            _temporal_pcc_loss_with_valid(pred[..., s:s + self.local_corr_window],
-                                          target[..., s:s + self.local_corr_window],
-                                          mask[:, s:s + self.local_corr_window])
-            for s in range(0, 33 - self.local_corr_window, self.local_corr_stride)]
-        raw['local_corr'] = torch.stack([pair[0] for pair in local_pairs]).mean()
-        local_corr_any = torch.stack([pair[1] for pair in local_pairs]).any()
-        active = {'rec': valid_any, 'fc': complete_any, 'dfc': complete_any,
-                  'freq': complete_any, 'delta': valid_any,
-                  'corr': corr_any, 'local_corr': local_corr_any}
+            fc_loss = concat_static_fc_loss(samp_flat, tgt_flat, ht_flat, mask_flat)
+            dfc_loss = sliding_window_dfc_loss(
+                samp_flat, tgt_flat, history_tail=ht_flat, mask=mask_flat,
+                window=self.dfc_window, stride=self.dfc_stride)
+            if complete_any:
+                complete_samp = complete_sequence_mask(mask_flat, 32)
+                psd_long = psd_shape_l1(samp_flat[complete_samp, :, 16:], tgt_flat[complete_samp, :, 16:])
+                band_power = band_relative_power_l1(samp_flat, tgt_flat, mask_flat, tr_seconds=self.tr_seconds)
+                stat_psd = smooth_weighted_psd_l1(samp_flat, tgt_flat, self._stat_w, mask_flat)
+                freq_loss = freq_short + 2.0 * stat_psd + 2.0 * psd_long + 2.0 * band_power
+            else:
+                psd_long = zero.float()
+                band_power = zero.float()
+                freq_loss = zero.float()
+            raw['fc'] = fc_loss
+            raw['dfc'] = dfc_loss
+            raw['freq'] = freq_loss
+            extra_stats['loss_psd_long'] = psd_long.detach()
+            extra_stats['loss_band_power'] = band_power.detach()
+            active = {
+                'rec': valid_any,
+                'fc': complete_any,
+                'dfc': complete_any,
+                'freq': complete_any,
+                'delta': valid_any,
+                'corr': corr_any,
+                'local_corr': local_corr_any,
+            }
+
         for name, value in raw.items():
             raw_s = self.log_variances[name].detach() if detach_uncertainty else self.log_variances[name]
             s = raw_s.clamp(-self.log_var_clamp, self.log_var_clamp)
             term = .5 * (torch.exp(-s) * value + s)
             total = total + torch.where(active[name], term, zero.to(term.dtype))
         stats = {f'loss_{key}': value.detach() for key, value in raw.items()}
+        stats.update(extra_stats)
         stats['loss_total'] = total.detach()
         return total, stats

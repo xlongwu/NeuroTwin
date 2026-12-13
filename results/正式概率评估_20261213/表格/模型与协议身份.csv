@@ -1,0 +1,3 @@
+﻿队列,模型名称,训练模式,条件分组,权重路径,权重SHA256,cov_rank,采样数S,采样种子,split_hash,无数据增强
+HC,HC,pretrain,hc3,checkpoints/Stage2b_均值协方差双解耦有符号时变图_BS64_20261213/HC/pretrain_best.pt,32d1abcf148219fdb7bafe27246417dee8cd35cd93d8f0ab3bcda2ab3ecb844a,8,24,20261010,6bd4dba9229bcfb5,True
+MDD,MDD,finetune,mdd8,checkpoints/Stage2b_均值协方差双解耦有符号时变图_BS64_20261213/MDD/finetune_best.pt,6405dcb4e0323863603919bf5eea52e55e1352cfe7c76267c85772070bca0072,8,24,20261010,39f1f4f7aa8c501f,True

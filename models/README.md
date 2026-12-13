@@ -4,11 +4,11 @@
 
 | 文件 | 职责 |
 |---|---|
-| `tfm.py` | RevIN、历史图、TFM、动态 CPM Prelude、共享时空分解 Loop Core（未来因果时间 + 图引导 ROI 空间交互）、振荡主路径融合、空间协方差头集成及公开采样/预测接口 |
-| `probabilistic.py` | `HorizonLowRankCovHead`（逐时距低秩空间协方差）与 `reparameterized_ar1_sample`（平稳 AR(1) 跨时距潜变量重参数采样） |
-| `tfm_backbone.py` | 时间 patch、逐 ROI 因果时间注意力（`CausalTemporalAttention`）、图引导 ROI 注意力、RMSNorm 和前馈层 |
+| `tfm.py` | RevIN、有符号历史图、TFM、动态 CPM Prelude、时距图门控共享时空分解 Loop Core（未来因果时间 + 有符号图引导 ROI 空间交互）、`alpha(h)` 振荡融合、空间协方差头集成及公开采样/预测接口 |
+| `probabilistic.py` | `HorizonLowRankCovHead`（逐时距低秩空间协方差）与 `reparameterized_complex_ar1_sample`（小波/临床条件平稳复 AR(1) 阻尼振子重参数采样；保留 `reparameterized_ar1_sample` 兼容薄封装） |
+| `tfm_backbone.py` | 时间 patch、逐 ROI 因果时间注意力（`CausalTemporalAttention`）、有符号图引导 ROI 注意力（`SCGuidedROIAttention`）、RMSNorm 和前馈层 |
 | `temporal_multiscale.py` | 多尺度因果历史编码及确定性窗口卷积实现 |
-| `phase_forecast.py` | `LocalGlobalPhaseForecast`：基于 `Δt=TR` 参数化的可学习 Slow-4/Slow-5 复指数高斯小波基底与逐时距振荡校正 |
+| `phase_forecast.py` | `LocalGlobalPhaseForecast`：基于 `Δt=TR` 参数化的可学习 Slow-4/Slow-5 复指数高斯小波基底、归一化多尺度谱摘要与逐时距振荡校正 |
 | `graph_prior.py` | 历史 FC、可学习图、低秩残差及对称 Sinkhorn |
 | `conditioning.py` | HC 三字段（`hc3`）；MDD 共享编码与新增五个临床字段（`mdd8`） |
 | `common.py` | 可逆归一化、图归一化和共享张量运算 |

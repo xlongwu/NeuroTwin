@@ -1,17 +1,16 @@
 # 分析与实验结果
 
-当前唯一分析基准为 **无数据增强两阶段概率预测方案（2026-11-30，CPM Loop Core + Ouro 深监督）**：HC 从头预训练 → MDD 条件微调，关闭全部数据增强，使用固定划分的独立测试集。正式权重路径、SHA256 与 best 轮次登记在 [configs/neurotwin.json](../configs/neurotwin.json)。
+当前唯一分析基准为 **无数据增强两阶段概率预测方案（2026-12-13：有符号时变图 Loop Core + 小波条件复 AR(1) + 均值/协方差双解耦）**：HC 从头预训练 → MDD 条件微调，关闭全部数据增强，使用固定划分的独立测试集。正式权重路径、SHA256 与 best 轮次登记在 [configs/neurotwin.json](../configs/neurotwin.json)。
 
 ## 现行基准
 
-- HC 正式权重：`checkpoints/方案A_LoopCore_BS64_20261129/HC/pretrain_best.pt`（60 轮）。
-- MDD 正式权重：`checkpoints/方案A_LoopCore_BS64_20261129/MDD/finetune_best.pt`（40 轮）。
-- 权重目录名保留当次实验训练目录名称；前代 B2 基线权重目录 `checkpoints/B2短周期验证_BS64_20261127/` 仍保留本地仅作历史对照。
-- HC 独立测试集：218 人、1744 个锚点，`split_hash=6bd4dba9229bcfb5`。主要结果：`metric_selection_prob=0.5249`、H1–32 MAE `0.7525`、RMSE `1.0277`、时间 PCC `0.5163`、64TR FC PCC `0.8835`、dFC Pattern PCC `0.3040`、NLL `0.8145`、Energy Score `0.6712`、经验 90% 覆盖率 `0.8372`。
-- MDD 独立测试集：251 人、2008 个锚点，`split_hash=39f1f4f7aa8c501f`。主要结果：`metric_selection_prob=0.5213`、H1–32 MAE `0.7348`、RMSE `1.0057`、时间 PCC `0.5323`、32TR FC PCC `0.5853`、64TR FC PCC `0.8815`、dFC Pattern PCC `0.3131`、NLL `0.8075`、Energy Score `0.6574`、Variogram Score `0.1755`、经验 90% 覆盖率 `0.8344`。
-- 与旧去增强确定性基准的历史逐指标对比：[正式概率方案与旧去增强基准测试集逐指标对比_20261127.csv](模型性能综合评估_20261123/表格/正式概率方案与旧去增强基准测试集逐指标对比_20261127.csv)。
+- HC 正式权重：`checkpoints/正式概率方案/HC/pretrain_best.pt`（60 轮）。
+- MDD 正式权重：`checkpoints/正式概率方案/MDD/finetune_best.pt`（40 轮）。
+- HC 独立测试集：218 人、1744 个锚点，`split_hash=6bd4dba9229bcfb5`。主要结果：H1 MAE `0.0185`、H1–8 MAE `0.3624`、H1–32 MAE `0.7499`、时间 PCC (H1–8) `0.8626`、NLL `0.8216`、Energy Score `0.6690`、Variogram Score `0.1775`、Mahalanobis Ratio `0.9909`、经验 / 高斯 90% 覆盖率 `0.8341 / 0.8986`、空间协方差非对角 PCC `0.9199`、采样轨 `sample_fc64_pcc=0.8268`、`sample_psd_shape_pcc_h17_32=0.5236`、`residual_acf1_error=0.2445`。
+- MDD 独立测试集：251 人、2008 个锚点，`split_hash=39f1f4f7aa8c501f`。主要结果：H1 MAE `0.0164`、H1–8 MAE `0.3483`、H1–32 MAE `0.7371`、时间 PCC (H1–8) `0.8745`、NLL `0.8178`、Energy Score `0.6598`、Variogram Score `0.1760`、Mahalanobis Ratio `1.0046`、经验 / 高斯 90% 覆盖率 `0.8314 / 0.8964`、空间协方差非对角 PCC `0.9159`、采样轨 `sample_fc64_pcc=0.8223`、`sample_psd_shape_pcc_h17_32=0.5432`、`residual_acf1_error=0.2091`。
+- 完整独立测试集评估与对照检验见 [正式概率评估_20261213/说明/概率评估说明.md](正式概率评估_20261213/说明/概率评估说明.md)。
 
-概率与均值评价产物不纳入版本控制，可按根 [README](../README.md) 的命令重新生成到 `results/正式概率评估/` 与 `results/正式均值评估/`。
+`results/` 目录现仅保留现行正式评估目录 `正式概率评估_20261213/` 与原始数据描述性分析 `训练数据分析/`。常规均值/概率评估亦可按根 [README](../README.md) 的命令重新生成到 `results/正式概率评估/` 与 `results/正式均值评估/`，评价产物默认不纳入版本控制。
 
 ## 保留的数据分析
 
@@ -21,7 +20,7 @@
 
 ## 历史产物（本地归档）
 
-- 旧去增强确定性基准、概率分段保真、联合训练及旧下游分析的历史结果、图片、表格与论文图集已整体移入 `废弃方案与文件/results/` 与 `废弃方案与文件/paper_results/`。
+- 所有历史对照与旧方案权重（含旧去增强确定性基准、B2、前代 Loop Core 基线及中间实验消融权重）与历史评估/分析产物（旧综合评估、旧路径分解、前代对比结果等）已统一移入 `废弃方案与文件/checkpoints/` 与 `废弃方案与文件/results/`、`废弃方案与文件/paper_results/`。
 - 归档仅改变位置，未重训或重算。查找迁移位置请使用 [归档清单](../废弃方案与文件/归档清单.csv)，归档背景见 [归档说明](../废弃方案与文件/说明/归档说明.md)。
 - 历史报告中的旧方案编号与旧路径保留当时记录，不作为现行命名或执行依据。
 

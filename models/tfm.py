@@ -12,7 +12,11 @@ from models.conditioning import ARMS, ConditioningConfig, build_condition_encode
 from models.graph_prior import SoftAnatomicalPrior
 from models.temporal_multiscale import MultiScaleTemporalEncoder
 from models.phase_forecast import LocalGlobalPhaseForecast
-from models.probabilistic import DEFAULT_SAMPLE_SEED, HorizonLowRankCovHead, reparameterized_ar1_sample
+from models.probabilistic import (
+    DEFAULT_SAMPLE_SEED,
+    HorizonLowRankCovHead,
+    reparameterized_complex_ar1_sample,
+)
 from models.tfm_backbone import (CausalTemporalAttention, RMSNorm, SCGuidedROIAttention,
                                  TFMEncoderBlock, TemporalPatchEmbed, build_context_grid)
 
@@ -114,16 +118,20 @@ class SpatiotemporalLoopCore(nn.Module):
     """
 
     def __init__(self, dim: int, num_heads: int = 4, num_loops: int = 3,
-                 ff_ratio: int = 4, dropout: float = 0.1):
+                 ff_ratio: int = 4, dropout: float = 0.1,
+                 horizon: int = 32):
         super().__init__()
         if int(num_loops) < 1:
             raise ValueError(f"num_loops 必须 >= 1，收到 {num_loops}")
         if int(ff_ratio) < 1:
             raise ValueError(f"ff_ratio 必须 >= 1，收到 {ff_ratio}")
+        if int(horizon) < 1:
+            raise ValueError(f"horizon 必须 >= 1，收到 {horizon}")
         self.dim = int(dim)
         self.num_heads = int(num_heads)
         self.num_loops = int(num_loops)
         self.ff_ratio = int(ff_ratio)
+        self.horizon = int(horizon)
 
         self.anchor_proj = nn.Linear(self.dim, self.dim)
         nn.init.normal_(self.anchor_proj.weight, std=0.02)
@@ -145,6 +153,9 @@ class SpatiotemporalLoopCore(nn.Module):
         self.norm_roi = nn.ModuleList([RMSNorm(self.dim) for _ in range(self.num_loops)])
         self.norm_ffn = nn.ModuleList([RMSNorm(self.dim) for _ in range(self.num_loops)])
         self.beta_steps = nn.Parameter(torch.ones(self.num_loops, self.num_heads))
+        self.beta_sign_steps = nn.Parameter(torch.zeros(self.num_loops, self.num_heads))
+        # 零初始化时距图门控：2 * sigmoid(0) == 1.0，保持恒等起点。
+        self.graph_horizon_logits = nn.Parameter(torch.zeros(self.num_loops, self.horizon))
         self.gamma_temporal = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
         self.gamma_roi = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
         self.gamma_ffn = nn.Parameter(torch.full((self.num_loops, self.dim), 0.1))
@@ -153,7 +164,8 @@ class SpatiotemporalLoopCore(nn.Module):
     def step(self, z: torch.Tensor, anchor: torch.Tensor, step: int,
              adj: torch.Tensor, log_adj: Optional[torch.Tensor] = None,
              cond_scale: Optional[torch.Tensor] = None,
-             cond_shift: Optional[torch.Tensor] = None) -> torch.Tensor:
+             cond_shift: Optional[torch.Tensor] = None,
+             signed_adj: Optional[torch.Tensor] = None) -> torch.Tensor:
         """执行第 step 轮（0 <= step < num_loops）时空分解更新，保持未来因果性。"""
         if not 0 <= step < self.num_loops:
             raise ValueError(f"step={step} 超出 [0, {self.num_loops})")
@@ -184,9 +196,16 @@ class SpatiotemporalLoopCore(nn.Module):
         gr = self.gamma_roi[step]
         if gr.dtype != dtype:
             gr = gr.to(dtype)
+        h_len = h.shape[2]
+        if h_len > self.horizon:
+            raise ValueError(f"未来时距 {h_len} 超过图门控长度 {self.horizon}")
+        gamma_h = 2.0 * torch.sigmoid(self.graph_horizon_logits[step, :h_len])
+        beta_eff = gamma_h.unsqueeze(-1) * self.beta_steps[step].unsqueeze(0)
         h = h + gr.view(1, 1, 1, -1) * self.dropout(
             self.attn_roi(self.norm_roi[step](h), adj, log_adj=log_adj,
-                          beta_override=self.beta_steps[step]))
+                          beta_override=beta_eff,
+                          signed_adj=signed_adj,
+                          beta_sign_override=self.beta_sign_steps[step]))
 
         gf = self.gamma_ffn[step]
         if gf.dtype != dtype:
@@ -197,13 +216,15 @@ class SpatiotemporalLoopCore(nn.Module):
     def forward(self, z0: torch.Tensor, adj: torch.Tensor,
                 log_adj: Optional[torch.Tensor] = None,
                 cond_scale: Optional[torch.Tensor] = None,
-                cond_shift: Optional[torch.Tensor] = None) -> torch.Tensor:
+                cond_shift: Optional[torch.Tensor] = None,
+                signed_adj: Optional[torch.Tensor] = None) -> torch.Tensor:
         """从初始锚点 z0 [B,F,H,D] 连续执行全部循环步并返回末步表征。"""
         anchor = self.anchor_proj(z0)
         z = z0
         for idx in range(self.num_loops):
             z = self.step(z, anchor, idx, adj, log_adj=log_adj,
-                          cond_scale=cond_scale, cond_shift=cond_shift)
+                          cond_scale=cond_scale, cond_shift=cond_shift,
+                          signed_adj=signed_adj)
         return z
 
 
@@ -250,7 +271,8 @@ class CPMHorizonHead(nn.Module):
             }))
         self.loop_core = SpatiotemporalLoopCore(
             dim=self.dim, num_heads=num_heads, num_loops=self.loop_steps,
-            ff_ratio=loop_ff_ratio, dropout=dropout)
+            ff_ratio=loop_ff_ratio, dropout=dropout,
+            horizon=self.horizon)
         self.out_norm = RMSNorm(self.dim)
         self.out_proj = nn.Linear(self.dim, 1)
         # 条件 FiLM 的构造不推进全局 RNG（条件注入实验下 H0/H1 非条件参数逐位一致）
@@ -265,6 +287,7 @@ class CPMHorizonHead(nn.Module):
                 phase_features: Optional[torch.Tensor] = None,
                 *, adj: torch.Tensor,
                 log_adj: Optional[torch.Tensor] = None,
+                signed_adj: Optional[torch.Tensor] = None,
                 return_features: bool = False,
                 return_loop_preds: bool = False):
         """
@@ -314,7 +337,8 @@ class CPMHorizonHead(nn.Module):
         for idx in range(self.loop_steps):
             z = self.loop_core.step(
                 z, anchor, idx, adj, log_adj=log_adj,
-                cond_scale=cond_scale, cond_shift=cond_shift)
+                cond_scale=cond_scale, cond_shift=cond_shift,
+                signed_adj=signed_adj)
             feat = self.out_norm(z)
             if return_loop_preds and idx < self.loop_steps - 1:
                 loop_preds.append(self.out_proj(feat.reshape(b, f * h_out, d)).view(b, f, h_out))
@@ -383,7 +407,8 @@ class NeuroTwinTFM(nn.Module):
                  phase_modes: int = 13, tr_seconds: float = 2.,
                  cov_rank: int = 8,
                  max_rho: float = 0.98, min_sigma: float = 1e-3,
-                 sample_seed: int = DEFAULT_SAMPLE_SEED):
+                 sample_seed: int = DEFAULT_SAMPLE_SEED,
+                 temporal_freq_max_hz: float = 0.15):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -395,6 +420,8 @@ class NeuroTwinTFM(nn.Module):
         self.use_revin = bool(use_revin)
         self.cov_rank = int(cov_rank)
         self.default_sample_seed = int(sample_seed)
+        self.temporal_kernel = 'complex_ar1'
+        self.temporal_freq_max_hz = float(temporal_freq_max_hz)
         self.condition_cfg_dict = dict(condition_config) if condition_config else None
         cfg_arm = (condition_config or {}).get('arm')
         if condition_arm is not None and condition_arm not in ARMS:
@@ -427,8 +454,7 @@ class NeuroTwinTFM(nn.Module):
             features=features, context_max=context_max, patch_len=patch_len,
             dim=dim, dropout=dropout)
         self.blocks = nn.ModuleList([
-            TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio,
-                            dropout=dropout)
+            TFMEncoderBlock(dim=dim, num_heads=num_heads, ff_ratio=ff_ratio, dropout=dropout)
             for _ in range(num_layers)])
         self.final_norm = RMSNorm(dim)
         self.cpm_head = CPMHorizonHead(
@@ -442,7 +468,11 @@ class NeuroTwinTFM(nn.Module):
         self.cov_head = HorizonLowRankCovHead(
             dim=dim, num_rois=features, horizon=cpm_horizon,
             cov_rank=self.cov_rank,
-            max_rho=max_rho, min_sigma=min_sigma)
+            max_rho=max_rho, min_sigma=min_sigma,
+            tr_seconds=tr_seconds,
+            freq_max_hz=self.temporal_freq_max_hz,
+            cond_dim=cond_dim,
+            spectral_cond_dim=self.phase_forecast.spectral_summary_dim)
         self.register_buffer('_roi_eye', torch.eye(self.features, dtype=torch.bool), persistent=False)
         h_norm = torch.arange(1, self.cpm_horizon + 1, dtype=torch.float32) / self.cpm_horizon
         self.register_buffer('_horizon_alpha_buf', 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10), persistent=False)
@@ -469,14 +499,19 @@ class NeuroTwinTFM(nn.Module):
     def _history_fc_adj(self, x_grid: torch.Tensor) -> torch.Tensor:
         return self._history_fc_signed(x_grid).abs()
 
-    def _encode(self, x_grid: torch.Tensor):
-        graph = self.sc_prior(x_grid.unsqueeze(2), self._history_fc_adj(x_grid))
+    def _encode_with_signed(self, x_grid: torch.Tensor):
+        signed_fc = self._history_fc_signed(x_grid)
+        graph = self.sc_prior(x_grid.unsqueeze(2), signed_fc.abs())
         tokens = self.patch_embed(x_grid)
         adj = graph['A_eff']
         log_adj = torch.log((adj + 1e-6).clamp_min(0.0))
         for block in self.blocks:
-            tokens = block(tokens, adj, log_adj=log_adj)
-        return self.final_norm(tokens), graph, log_adj
+            tokens = block(tokens, adj, log_adj=log_adj, signed_adj=signed_fc)
+        return self.final_norm(tokens), graph, log_adj, signed_fc
+
+    def _encode(self, x_grid: torch.Tensor):
+        tokens, graph, log_adj, _ = self._encode_with_signed(x_grid)
+        return tokens, graph, log_adj
 
     def _horizon_alpha(self, reference: torch.Tensor) -> torch.Tensor:
         """无参时距混合权重 alpha(h)：H1≈0.98 / H8≈0.854 / H32≈0.202。"""
@@ -507,7 +542,8 @@ class NeuroTwinTFM(nn.Module):
                 return_tokens: bool = False, *, return_future_features: bool = False,
                 return_loop_preds: bool = False,
                 num_samples: int = 0, generator: Optional[torch.Generator] = None,
-                sample_seed: Optional[int] = None) -> tuple:
+                sample_seed: Optional[int] = None,
+                fidelity_detached_samples: int = 0) -> tuple:
         """输出完整 [B,F,H] 预测均值及低秩空间协方差、采样轨迹与图/条件辅助信息；不读取未来。"""
         x_grid, _ = build_context_grid(x)
         norm_stats = None
@@ -515,13 +551,14 @@ class NeuroTwinTFM(nn.Module):
             normalized, norm_stats = self.rev_norm(x, 'norm')
             x_grid = normalized[:, :, 0, :]
         cond = self._prepare_condition(condition, condition_epoch)
-        tokens, graph, log_adj = self._encode(x_grid)
+        tokens, graph, log_adj, signed_adj = self._encode_with_signed(x_grid)
         state = self.multiscale_encoder(x_grid)
-        phase_features, oscillation = self.phase_forecast(x_grid, state)
+        phase_features, oscillation, spectral_summary = self.phase_forecast(
+            x_grid, state, return_spectral_summary=True)
         want_loop_preds = bool(self.training or self.cpm_head.training or return_loop_preds) and self.cpm_head.loop_steps > 1
         head_out = self.cpm_head(
             tokens, self.patch_embed.roi_embed, cond, state, phase_features,
-            adj=graph['A_eff'], log_adj=log_adj,
+            adj=graph['A_eff'], log_adj=log_adj, signed_adj=signed_adj,
             return_features=True, return_loop_preds=want_loop_preds)
         if want_loop_preds:
             prediction, future_features, loop_cpm_preds = head_out
@@ -530,14 +567,16 @@ class NeuroTwinTFM(nn.Module):
             loop_cpm_preds = None
         cpm_prediction = prediction
         gate = self.phase_forecast.correction_gate(state, phase_features)
-        # 时距依赖无参混合 alpha(h)：短程以 CPM 为主，长程以 FFT 锚定振荡为主。
+        # 时距依赖无参混合 alpha(h)：短程以 CPM 为主，长程以小波锚定振荡为主。
         alpha = self._horizon_alpha(prediction)
         prediction = self._fuse_and_denorm(
             prediction, alpha, oscillation, gate, norm_stats)
         dynamic = dict(multiscale_state=state, phase_features=phase_features,
                        oscillation_pred=oscillation, oscillation_gate=gate)
         channel_scale = self._revin_channel_scale(norm_stats)
-        cov = self.cov_head(future_features, channel_scale=channel_scale)
+        cov = self.cov_head(
+            future_features, channel_scale=channel_scale, cond=cond,
+            spectral_summary=spectral_summary)
         aux = {
             'sc_prior': graph,
             'norm_stats': norm_stats,
@@ -545,6 +584,8 @@ class NeuroTwinTFM(nn.Module):
             'sigma': cov['sigma'],
             'rho_z': cov['rho_z'],
             'rho_u': cov['rho_u'],
+            'omega_z': cov['omega_z'],
+            'freq_z_hz': cov['freq_z_hz'],
             'channel_scale': channel_scale,
         }
         if loop_cpm_preds is not None:
@@ -553,9 +594,16 @@ class NeuroTwinTFM(nn.Module):
                 for p_k in loop_cpm_preds
             ]
         if int(num_samples) > 0:
-            aux['samples'] = reparameterized_ar1_sample(
+            fd_count = int(fidelity_detached_samples)
+            samp_out = reparameterized_complex_ar1_sample(
                 prediction, cov['L'], cov['sigma'], cov['rho_z'], cov['rho_u'],
-                num_samples=int(num_samples), generator=generator, seed=sample_seed)
+                cov['omega_z'], num_samples=int(num_samples),
+                generator=generator, seed=sample_seed,
+                fidelity_detached_count=fd_count)
+            if fd_count > 0:
+                aux['samples'], aux['samples_fidelity'] = samp_out
+            else:
+                aux['samples'] = samp_out
         if return_future_features:
             aux.update(future_features=future_features, cpm_prediction=cpm_prediction)
         if cond is not None:

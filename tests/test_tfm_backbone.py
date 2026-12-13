@@ -183,7 +183,8 @@ def test_encoder_block_end_to_end():
         "TFMEncoderBlock 泄漏了未来 patch 信息（temporal 轴必须 causal）"
 
     x.requires_grad_(True)
-    block(x, adj).sum().backward()
+    signed_adj = torch.randn(2, 6, 6).clamp(-1.0, 1.0)
+    block(x, adj, signed_adj=signed_adj).sum().backward()
     for name, p in block.named_parameters():
         assert p.grad is not None, f"参数 {name} 无梯度"
         assert torch.isfinite(p.grad).all(), f"参数 {name} 梯度含 NaN/Inf"
