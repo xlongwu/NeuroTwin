@@ -19,11 +19,12 @@ import pandas as pd
 from scipy import stats
 
 from analysis.interpretability import PROTOCOL, dump, load_npz
-from analysis.aal_atlas import load_analysis_atlas
+from analysis.aal_atlas import load_analysis_atlas, resolve_atlas_path
 from analysis.next_point_eval import bh_fdr
 from analysis.official_inference import OFFICIAL_NAME
 from analysis.pathology_dynamics import (anchor_cube, bootstrap_partial_r, fingerprint,
-    icc_absolute, nuisance_design, residualize, site_permutation, split_half_rank)
+    icc_absolute, nuisance_design, residualize, resolve_site_matched_membership,
+    site_permutation, split_half_rank)
 from model import ROOT
 from utils.site_subset import parse_site
 
@@ -59,7 +60,7 @@ def features(data, atlas):
     return np.concatenate(blocks, axis=1), labels
 
 
-def prepare(out):
+def prepare(out, data_root=None):
     datasets, reliability, descriptive, fingers, exclusion = {}, [], [], [], []
     atlas = None
     for model in (OFFICIAL_NAME,):
@@ -69,7 +70,10 @@ def prepare(out):
                 raise ValueError(f'全量标记尚未完成：{model}/{cohort}')
             identity = json.loads((folder / '身份_标记.json').read_text())
             if atlas is None:
-                atlas = load_analysis_atlas(Path(identity['真实数据目录']).parents[2] / 'AAL116.xlsx')
+                atlas_path = Path(identity['真实数据目录']).parents[2] / 'AAL116.xlsx'
+                if not atlas_path.is_file():
+                    atlas_path = resolve_atlas_path(out, data_root)
+                atlas = load_analysis_atlas(atlas_path)
                 if len(atlas) != 116 or atlas['对应网络'].isna().any():
                     raise ValueError('图谱必须完整覆盖116ROI')
             data = load_npz(folder / '标记与指纹.npz')
@@ -188,8 +192,11 @@ def pathology_tests(out, datasets):
     md, mv = demographic(mdd)
     demo, valid = np.r_[hd, md], np.r_[hv, mv]
     gate = (hc['icc'][cols_h] >= .5) & (mdd['icc'][cols_m] >= .5)
-    match = json.loads((ROOT / 'data/splits/site_matched_subset.json').read_text())
-    membership = {p[k] for p in match['pairs'] for k in ('hc', 'mdd')}
+    membership = resolve_site_matched_membership(
+        subjects, x, demo, valid, sites,
+        split_file=ROOT / 'data/splits/site_matched_subset.json',
+        min_per_group=2,
+    )
     matched = np.array([s in membership for s in subjects])
     for view, mask in [('全量测试集', valid), ('站点匹配子集成员_独立test交集', valid & matched)]:
         result = inference_rows(x, y, mask, sites, demo, labels, gate, f'时间尺度_真实历史组差_{view}')
@@ -498,12 +505,13 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m analysis.interpretability_rep
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
+    parser.add_argument('--data_root', type=Path, default=None)
     parser.add_argument('--summary_only', action='store_true', help='仅更新正式概率方案归因状态与报告；复用已完成统计表')
     ns = parser.parse_args()
     out = ns.out_dir.resolve()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', RuntimeWarning)
-        datasets, atlas = prepare(out)
+        datasets, atlas = prepare(out, data_root=ns.data_root)
         if not ns.summary_only:
             pathology_tests(out, datasets)
         status = attribution_summary(out, atlas)

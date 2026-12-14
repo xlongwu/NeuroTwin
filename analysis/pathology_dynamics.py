@@ -1,4 +1,8 @@
 """第一阶段的时间尺度、ICC、指纹及站点保持统计；不拟合预测模型。"""
+import json
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
 from scipy import stats
 
@@ -83,9 +87,13 @@ def fingerprint(features: np.ndarray) -> dict:
         return float(correct.mean())
     accuracy = (direction(similarity) + direction(similarity.T)) / 2
     off = ~np.eye(len(x), dtype=bool)
+    self_sim = float(np.diag(similarity).mean())
+    other_sim = float(similarity[off].mean())
     return {'识别率': accuracy, '混淆率': 1 - accuracy, '随机机会': 1 / len(x),
-            '自相似度': float(np.diag(similarity).mean()),
-            '他人相似度': float(similarity[off].mean()), '被试数': len(x)}
+            '自相似度': self_sim,
+            '他人相似度': other_sim,
+            'I_diff': self_sim - other_sim,
+            '被试数': len(x)}
 
 
 def fc_edges(series: np.ndarray) -> np.ndarray:
@@ -169,3 +177,45 @@ def bootstrap_partial_r(x, y, design, sites, *, repeats=1000, seed=2024):
 def split_half_rank(values: np.ndarray) -> np.ndarray:
     a, b = values[:, :4].mean(1), values[:, 4:].mean(1)
     return np.array([stats.spearmanr(left, right).statistic for left, right in zip(a, b)])
+
+
+def resolve_site_matched_membership(
+    subjects: np.ndarray,
+    is_mdd: np.ndarray,
+    demo: np.ndarray,
+    valid: np.ndarray,
+    sites: np.ndarray,
+    *,
+    split_file: Optional[Path] = None,
+    min_per_group: int = 10,
+    caliper: float = 5.0,
+) -> set[str]:
+    """解析站点内 1:1 年龄/性别匹配被试集合；若登记文件缺失则实时确定性计算。"""
+    if split_file is not None and Path(split_file).is_file():
+        pairs = json.loads(Path(split_file).read_text(encoding='utf-8'))['pairs']
+        return {p[k] for p in pairs for k in ('hc', 'mdd')}
+
+    from utils.site_subset import build_matched_subset
+
+    subj_arr = np.asarray(subjects, str)
+    mdd_mask = np.asarray(is_mdd, dtype=bool)
+    ok = np.asarray(valid, dtype=bool) & np.isfinite(demo[:, :2]).all(axis=1)
+    hc_ids = sorted(set(subj_arr[~mdd_mask].tolist()))
+    mdd_ids = sorted(set(subj_arr[mdd_mask].tolist()))
+    hc_demo: dict[str, dict[str, float]] = {}
+    mdd_demo: dict[str, dict[str, float]] = {}
+    for sid, flag, is_ok, row in zip(subj_arr, mdd_mask, ok, demo):
+        if not is_ok:
+            continue
+        entry = {'Age': float(row[0]), 'Sex': float(row[1]), 'education': None}
+        if flag:
+            mdd_demo[sid] = entry
+        else:
+            hc_demo[sid] = entry
+    if not hc_demo or not mdd_demo:
+        return set()
+    subset = build_matched_subset(
+        hc_ids, mdd_ids, hc_demo, mdd_demo,
+        min_per_group=int(min_per_group), caliper=float(caliper),
+    )
+    return {p[k] for p in subset['pairs'] for k in ('hc', 'mdd')}

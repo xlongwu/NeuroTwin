@@ -22,19 +22,20 @@ from analysis.interpretability_report import write_csv
 from analysis.next_point_eval import bh_fdr
 from analysis.normative_markers import DemographicReference, native_covariates,fit_gaussian_reference,marker_cell
 from analysis.official_inference import OFFICIAL_NAME
-from analysis.pathology_dynamics import icc_absolute
-from analysis.aal_atlas import load_analysis_atlas
+from analysis.pathology_dynamics import icc_absolute, resolve_site_matched_membership
+from analysis.aal_atlas import load_analysis_atlas, resolve_atlas_path
 from analysis.interpretability_report import features as marker_features
-from model import ROOT
+from model import ROOT, default_data_root
 from utils.site_subset import parse_site
 from utils.condition_schema import file_sha256
 
 DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 ALPHAS=(.1,1.,10.,100.)
-LAYERS=('history_tokens','multiscale_state','phase_features','condition_embedding',
-        'A_eff','A_func','oscillation_gate','相位reliability')
+LAYERS=('history_tokens','multiscale_state','phase_features','future_features','condition_embedding',
+        'A_eff','A_func','oscillation_gate','相位reliability','L_roi_norm','sigma_roi')
 CLINICAL_FEATURES=('预测FC','A_eff','真实历史FC','相位reliability','oscillation_gate','常模电路分数','常模偏离分数','LEiDA_96','HMM_96',
-                   '标记_历史_lag1','标记_历史_ACW0','标记_历史_ACW50','标记_长程区间宽度','标记_区间宽度增长率')
+                   '标记_历史_lag1','标记_历史_ACW0','标记_历史_ACW50',
+                   '标记_SVR','标记_Slow5占比','标记_Slow4占比','标记_动态残差绝对z','标记_NLL','标记_马氏距离','标记_协方差有效秩')
 
 
 def pearson(x,y):
@@ -219,7 +220,7 @@ def bootstrap_difference(target,left,right,sites,kind):
 
 
 @lru_cache(maxsize=12)
-def load_cell(root,model,source,cohort,view,split):
+def load_cell(root,model,source,cohort,view,split,data_root=None):
     folder=root/'中间产物/特征'/f'{model}_{source}权重_{cohort}_{view}_{split}'
     if not (folder/'完成.json').exists(): raise ValueError(f'全量特征未就绪：{folder.name}')
     data=load_npz(folder/'被试特征.npz')
@@ -228,8 +229,7 @@ def load_cell(root,model,source,cohort,view,split):
         n=load_npz(norm)
         order=[n['subjects'].tolist().index(s) for s in data['subjects']]
         data['常模电路分数'],data['常模偏离分数']=n['circuit'][order],n['z'][order]
-        identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
-        atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
+        atlas=load_analysis_atlas(resolve_atlas_path(root,data_root))
         raw,labels=marker_features({key.removeprefix('标记_'):value for key,value in data.items() if key.startswith('标记_')},atlas)
         if not np.array_equal(np.asarray(labels,str),n['labels']): raise ValueError('折内常模原始标记列不一致')
         data['常模原始标记']=raw
@@ -242,12 +242,12 @@ def load_cell(root,model,source,cohort,view,split):
     return data,load_npz(folder/'临床协变量.npz')
 
 
-def stacked_data(root,model,source,cohorts,view,splits):
+def stacked_data(root,model,source,cohorts,view,splits,data_root=None):
     blocks,clinical=[],[]
     labels=[]
     for cohort in cohorts:
         for split in splits:
-            x,c=load_cell(root,model,source,cohort,view,split)
+            x,c=load_cell(root,model,source,cohort,view,split,data_root=data_root)
             blocks.append(x)
             clinical.append(c)
             labels.extend([cohort=='MDD']*len(x['subjects']))
@@ -273,22 +273,24 @@ def clinical_target(clinical,field):
 
 
 @lru_cache(maxsize=24)
-def test_marker_cube(root,model,source,cohort,view):
-    identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
-    atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
+def test_marker_cube(root,model,source,cohort,view,data_root=None):
+    atlas=load_analysis_atlas(resolve_atlas_path(root,data_root))
     folder=root/'中间产物/特征'/f'{model}_{source}权重_{cohort}_{view}_test'
     value=marker_cell(folder,atlas)
     return value['cube'],value['labels'],atlas
 
 
-def quality_columns(root,model,source,cohorts,view,feature):
+def quality_columns(root,model,source,cohorts,view,feature,data_root=None):
     if feature.startswith('标记_') or feature in ('相位reliability','oscillation_gate'):
         name=feature.removeprefix('标记_')
         cubes=[]
         for cohort in cohorts:
-            cube,labels,atlas=test_marker_cube(root,model,source,cohort,view)
-            if name=='有效时距': columns=[labels.index((name,'全脑'))]
-            else: columns=[labels.index((name,roi)) for roi in atlas['micro命名']]
+            cube,labels,atlas=test_marker_cube(root,model,source,cohort,view,data_root=data_root)
+            first_roi=str(atlas['micro命名'].iloc[0])
+            if name=='有效时距' or ((name,'全脑') in labels and (name,first_roi) not in labels):
+                columns=[labels.index((name,'全脑'))]
+            else:
+                columns=[labels.index((name,roi)) for roi in atlas['micro命名']]
             cubes.append(cube[:,:,columns])
         return icc_absolute(np.concatenate(cubes))>=.5
     if feature in ('LEiDA_96','HMM_96'):
@@ -300,7 +302,7 @@ def quality_columns(root,model,source,cohorts,view,feature):
     return None
 
 
-def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=False):
+def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=False,data_root=None):
     cache=root/'中间产物/线性探针与预测'
     cache.mkdir(parents=True,exist_ok=True)
     stem=f'{model}_{source}_{feature}_{target}_{view}_{"调整" if adjust else "原始"}'
@@ -326,8 +328,8 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
     if metric_file.exists():
         check_metadata(cache/(stem+'_身份.json'),signature)
         return json.loads(metric_file.read_text())
-    train,cohort_train,dt,vt,st,ct=stacked_data(root,model,source,cohorts,view,('train','val'))
-    test,cohort_test,de,ve,se,ce=stacked_data(root,model,source,cohorts,view,('test',))
+    train,cohort_train,dt,vt,st,ct=stacked_data(root,model,source,cohorts,view,('train','val'),data_root=data_root)
+    test,cohort_test,de,ve,se,ce=stacked_data(root,model,source,cohorts,view,('test',),data_root=data_root)
     if feature not in train or feature not in test:
         return {'模型':model,'来源权重队列':source,'特征':feature,'目标':target,'协变量调整':adjust,'状态':'依赖特征未就绪'}
     if target=='cohort': yt,ye=cohort_train,cohort_test
@@ -349,9 +351,15 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
         yt,mt=clinical_target(ct,target);ye,me=clinical_target(ce,target)
         vt,ve=vt&mt,ve&me
     if matched:
-        from model import ROOT
-        pairs=json.loads((ROOT/'data/splits/site_matched_subset.json').read_text())['pairs']
-        membership={p[k] for p in pairs for k in ('hc','mdd')}
+        membership=resolve_site_matched_membership(
+            np.r_[train['subjects'],test['subjects']],
+            np.r_[cohort_train,cohort_test],
+            np.r_[dt,de],
+            np.r_[vt,ve],
+            np.r_[st,se],
+            split_file=ROOT/'data/splits/site_matched_subset.json',
+            min_per_group=10,
+        )
         vt=vt&np.isin(train['subjects'],list(membership))
         ve=ve&np.isin(test['subjects'],list(membership))
     normative=None
@@ -363,8 +371,7 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
             if feature=='常模电路分数':
                 n=load_npz(root/'中间产物/常模'/f'{model}_{source}权重/HC_train_个体偏离.npz')
                 labels=[tuple(v) for v in n['labels']]
-                identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
-                atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
+                atlas=load_analysis_atlas(resolve_atlas_path(root,data_root))
                 rois=atlas['micro命名'].to_numpy(str);net=atlas['对应网络'].to_numpy(str)
                 masks={'DMN':net=='DMN','扣带':np.char.startswith(rois,'Cingulum'),
                        'FPN_图谱FN':net=='FN','SN':net=='SN'}
@@ -377,7 +384,7 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
     ve=ve&np.isfinite(ye).all(1) if ye.ndim==2 else ve&np.isfinite(ye)
     x,t=train[feature_key][vt],test[feature_key][ve]
     y,z=yt[vt],ye[ve]
-    quality=quality_columns(root,model,source,cohorts,view,feature)
+    quality=quality_columns(root,model,source,cohorts,view,feature,data_root=data_root)
     if feature.startswith('常模') and kind!='diagnosis':
         folder=root/'中间产物/常模'/f'{model}_{source}权重'
         hc=load_npz(folder/'HC_test_个体偏离.npz');mdd=load_npz(folder/'MDD_test_个体偏离.npz')
@@ -447,6 +454,7 @@ def fit_task(root,model,source,feature,target,kind,cohorts,view,adjust,matched=F
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir',type=Path,default=DEFAULT_OUT)
+    parser.add_argument('--data_root',type=Path,default=None)
     parser.add_argument('--part',choices=['probe','clinical'],required=True)
     parser.add_argument('--features',nargs='+',help='仅执行指定的既有特征；用于依赖补齐后的补做')
     ns=parser.parse_args()
@@ -472,7 +480,7 @@ def main():
                 for target,kind,cohorts,view,adjust,matched in tasks:
                     if feature.startswith('常模'):
                         view='仅共享人口学'
-                    row=fit_task(ns.out_dir.resolve(),model,source,feature,target,kind,cohorts,view,adjust,matched)
+                    row=fit_task(ns.out_dir.resolve(),model,source,feature,target,kind,cohorts,view,adjust,matched,data_root=ns.data_root)
                     if row: rows.append(row)
                     print(f'[{ns.part}/{model}/{source}/{feature}/{target}/{adjust}] 完成',flush=True)
             # 每个单元及时落表；不把中途完成的少量探针当完整分析结论。

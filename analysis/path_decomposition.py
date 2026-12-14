@@ -36,29 +36,37 @@ from analysis.mechanistic_features import mapped_condition
 from analysis.pathology_dynamics import icc_absolute
 from main import forecast_batch
 from model import ROOT, default_data_root
-from train.forecast_metrics import h32_stage_metrics
+from models.probabilistic import DEFAULT_SAMPLE_SEED, reparameterized_complex_ar1_sample
+from train.forecast_metrics import h32_stage_metrics, network_spectral_metrics, sample_long_horizon_metrics
+from train.prob_losses import (energy_score_per_horizon,
+                               low_rank_gaussian_nll_per_horizon,
+                               variogram_score_components)
 from utils.common import set_seed
 from utils.condition_schema import ConditionStats, file_sha256, schema_for
 
-DEFAULT_OUT = ROOT / 'results/正式路径分解'
+DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
 VIEW = '仅共享人口学'
 SHARES = ('CPM', '基础振荡', '门控')
-STAGES = ('H1_8', 'H17_32')
-STAGE_SLICE = {'H1_8': slice(0, 8), 'H17_32': slice(16, 32)}
-STAGE_INDEX = {'H1_8': 1, 'H17_32': 3}
-METRICS = ('H1_8_MAE', 'H17_32_PSD形状PCC', 'H17_32_FC_PCC')
-CONDITIONS = ('完整', '仅CPM', '仅振荡')
+STAGES = ('H1_8', 'H9_16', 'H17_32')
+STAGE_SLICE = {'H1_8': slice(0, 8), 'H9_16': slice(8, 16), 'H17_32': slice(16, 32)}
+STAGE_INDEX = {'H1_8': 1, 'H9_16': 2, 'H17_32': 3}
+METRICS = (
+    'H1_8_MAE', 'H9_16_MAE', 'H17_32_PSD形状PCC', 'FC64_PCC',
+    '采样_H17_32_PSD形状PCC', '采样_FC64_PCC', '采样_dFC变异性比',
+    'NLL', 'ES', 'VS',
+)
+CONDITIONS = ('完整', '仅CPM', '仅振荡', '仅对角_L置零', '关闭复振子_omega置零', '关闭AR1_rho置零')
 SHARE_COLORS = {'CPM': '#7F9FCB', '基础振荡': '#F4665B', '门控': '#E3B23C'}
 PROTOCOL = {
-    '版本': 1, '方案': OFFICIAL_NAME, 'seed': 2024,
+    '版本': 3, '方案': OFFICIAL_NAME, 'seed': 2024, 'sample_seed': DEFAULT_SAMPLE_SEED, 'num_samples': 24,
     '权重': '正式概率方案 HC/MDD 权重分别作用于 HC/MDD 目标队列，共 4 单元',
     '数据': '独立 test；每人 8 个固定完整 K64/H32 锚点；K=64 TR，H=32 TR，TR=2 s',
     '条件口径': '仅共享人口学（Sex/Age/education）；来源权重冻结 schema 与统计量，缺失字段保持缺失',
     '分解空间': 'RevIN 归一化空间；pred = alpha*cpm + (1-alpha)*osc + gate*osc',
     '份额': '逐锚点逐 ROI 逐时距的绝对贡献占比',
-    '消融': 'CPM 项置零或振荡项置零后，经同一 RevIN 反归一化再计算指标',
+    '消融': 'CPM 项置零、振荡项置零、L=0 仅对角协方差、omega_z=0 关闭复振子旋转、rho_z=rho_u=omega_z=0 关闭 AR(1)',
     '验收': '重建误差中位数 < 1e-4；CPM 份额 H1–8 的 8 锚点 ICC(2,1) 中位数 ≥ 0.5',
-    '证据等级': '模型内路径分解；不是真实神经机制或治疗因果',
+    '证据等级': '模型内路径与概率头消融；不是真实神经机制或治疗因果',
 }
 
 
@@ -69,15 +77,44 @@ def unit_key(model, source, target):
     return f'{model}｜{source}权重→{target}'
 
 
-def metric_vector(pred, cpm_only, osc_only, target, mask, anchor):
-    """每个条件三个指标，返回 [B, 3 条件, 3 指标]。"""
+def metric_vector(pred, cpm_only, osc_only, L, sigma, rho_z, rho_u, history_tail, target, mask, anchor, omega_z=None):
+    """每个条件十个指标，返回 [B, 6 条件, 10 指标]。"""
+    oz = torch.zeros_like(rho_z) if omega_z is None else omega_z
+    zero_L = torch.zeros_like(L)
+    zero_rz = torch.zeros_like(rho_z)
+    zero_ru = torch.zeros_like(rho_u)
+    zero_oz = torch.zeros_like(oz)
+    specs = (
+        (pred, L, sigma, rho_z, rho_u, oz),
+        (cpm_only, L, sigma, rho_z, rho_u, oz),
+        (osc_only, L, sigma, rho_z, rho_u, oz),
+        (pred, zero_L, sigma, rho_z, rho_u, oz),
+        (pred, L, sigma, rho_z, rho_u, zero_oz),
+        (pred, L, sigma, zero_rz, zero_ru, zero_oz),
+    )
     values = []
-    for value in (pred, cpm_only, osc_only):
-        stage = h32_stage_metrics(value, target, mask, anchor)
+    for mu_c, L_c, sig_c, rz_c, ru_c, oz_c in specs:
+        stage = h32_stage_metrics(mu_c, target, mask, anchor)
+        net = network_spectral_metrics(mu_c, target, mask, history_tail)
+        nll_bh, _ = low_rank_gaussian_nll_per_horizon(mu_c, target, L_c, sig_c, per_dim=True)
+        samples = reparameterized_complex_ar1_sample(
+            mu_c, L_c, sig_c, rz_c, ru_c, oz_c, num_samples=24, seed=DEFAULT_SAMPLE_SEED
+        )
+        samp_net = sample_long_horizon_metrics(samples, target, mask, history_tail)
+        es_bh = energy_score_per_horizon(samples, target)
+        _, _, vs_sp_bh, vs_tp_b = variogram_score_components(samples, target, mask=mask, p=0.5)
+        vs_b = 0.5 * (vs_sp_bh.mean(-1) + vs_tp_b)
         values.append(torch.stack([
             stage['mae'][:, STAGE_INDEX['H1_8']],
+            stage['mae'][:, STAGE_INDEX['H9_16']],
             stage['psd_shape_pcc'][:, STAGE_INDEX['H17_32']],
-            stage['fc_pcc'][:, STAGE_INDEX['H17_32']],
+            net['fc64_pcc'],
+            samp_net['sample_psd_shape_pcc_h17_32'],
+            samp_net['sample_fc64_pcc'],
+            samp_net['sample_dfc_variability_ratio'],
+            nll_bh.mean(-1),
+            es_bh.mean(-1),
+            vs_b,
         ], -1))
     return torch.stack(values, 1)
 
@@ -137,8 +174,12 @@ def collect_unit(model, source_identity, source_args, source_bundle, target, loa
         share = share / share.sum(-1, keepdim=True).clamp_min(1e-12)
         share = share.float().cpu().numpy()
         gate = aux['oscillation_gate'].mean(-1).float().cpu().numpy()
-        metrics = metric_vector(pred, cpm_only, osc_only,
-                                target_future, mask, anchor).cpu().numpy()
+        metrics = metric_vector(
+            pred, cpm_only, osc_only,
+            aux['L'], aux['sigma'], aux['rho_z'], aux['rho_u'],
+            x[:, :, 0, -32:], target_future, mask, anchor,
+            omega_z=aux.get('omega_z'),
+        ).cpu().numpy()
         reconstruction = (reconstructed - pred).abs()
         subjects, blocks = anchor_blocks(anchor_subjects)
         share_subject = np.stack([share[index].mean(0) for index in blocks])
@@ -411,8 +452,8 @@ def figure_roi(ns, units, atlas, out_dir):
                                     for _, _, _, data in units], 1)
     limit = max(np.abs(matrices[stage] - matrices[stage].mean(0, keepdims=True)).max()
                 for stage in STAGES)
-    fig, axes = plt.subplots(1, 2, figsize=(7.6, 7.3), sharey=True)
-    for ax, (letter, stage) in zip(axes, zip('ab', STAGES)):
+    fig, axes = plt.subplots(1, len(STAGES), figsize=(9.6, 7.3), sharey=True)
+    for ax, (letter, stage) in zip(axes, zip('abc', STAGES)):
         matrix = matrices[stage]
         deviation = (matrix - matrix.mean(0, keepdims=True)) * 100
         image = ax.imshow(deviation, aspect='auto', cmap='RdBu_r', vmin=-limit * 100,
@@ -446,41 +487,47 @@ def figure_roi(ns, units, atlas, out_dir):
 def figure_ablation(ns, units, out_dir):
     labels = [f'{source["队列"]}权重\n→{identity["目标队列"]}' for _, source, identity, _ in units]
     x = np.arange(len(units))
-    styles = {'完整': ('o', '#333333', -.16), '仅CPM': ('s', SHARE_COLORS['CPM'], 0),
-              '仅振荡': ('^', SHARE_COLORS['基础振荡'], .16)}
-    fig, axes = plt.subplots(1, 3, figsize=(8.4, 3.2))
-    for m, (metric, title, ylabel) in enumerate([
-            (METRICS[0], '(a) 短程 H1–8 误差', 'MAE（越低越好）'),
-            (METRICS[1], '(b) 长程 H17–32 频谱保真', 'PSD 形状 PCC'),
-            (METRICS[2], '(c) 长程 H17–32 连接保真', 'FC PCC')]):
-        ax = axes[m]
+    styles = {
+        '完整': ('o', '#333333', -.22),
+        '仅CPM': ('s', SHARE_COLORS['CPM'], -.13),
+        '仅振荡': ('^', SHARE_COLORS['基础振荡'], -.04),
+        '仅对角_L置零': ('D', '#9B7FBF', .05),
+        '关闭复振子_omega置零': ('v', '#E3B23C', .14),
+        '关闭AR1_rho置零': ('P', '#6FAE7E', .23),
+    }
+    panels = [
+        ('H1_8_MAE', '(a) 短程 H1–8 误差', 'MAE（越低越好）'),
+        ('采样_H17_32_PSD形状PCC', '(b) 长程采样 PSD 保真', '采样 PSD 形状 PCC'),
+        ('采样_FC64_PCC', '(c) 长程采样 FC64 保真', '采样 FC64 PCC'),
+        ('NLL', '(d) 精确高斯负对数似然', 'NLL（越低越好）'),
+        ('ES', '(e) 系综能量分数', 'Energy Score（越低越好）'),
+        ('VS', '(f) 时空变异函数分数', 'Variogram Score（越低越好）'),
+    ]
+    fig, axes = plt.subplots(2, 3, figsize=(10.2, 5.8))
+    for ax, (metric_name, title, ylabel) in zip(axes.ravel(), panels):
+        m = METRICS.index(metric_name)
         values = {condition: np.asarray([data['metrics_mean'][c, m] for _, _, _, data in units])
                   for c, condition in enumerate(CONDITIONS)}
         for condition, (marker, color, offset) in styles.items():
-            ax.plot(x + offset, values[condition], marker=marker, ls='none', ms=5.2,
-                    mfc=color, mec='white', mew=.7, label=condition)
+            ax.plot(x + offset, values[condition], marker=marker, ls='none', ms=4.8,
+                    mfc=color, mec='white', mew=.6, label=condition)
         for i in range(len(units)):
-            ax.plot([x[i] + styles['仅CPM'][2], x[i] + styles['仅振荡'][2]],
-                    [values['仅CPM'][i], values['仅振荡'][i]], color='#C9C9C9',
-                    lw=.8, zorder=0)
             for condition in ('仅CPM', '仅振荡'):
                 delta = values[condition][i] - values['完整'][i]
                 above = condition == '仅振荡'
                 ax.annotate(f'{delta:+.3f}', (x[i] + styles[condition][2], values[condition][i]),
-                            xytext=(5 if condition == '仅CPM' else 0,
-                                    7 if above else -11),
+                            xytext=(0, 6 if above else -10),
                             textcoords='offset points',
-                            ha='left' if condition == '仅CPM' else 'center',
-                            fontsize=6.2, color='#555555',
-                            bbox=dict(fc='white', ec='none', alpha=.82, pad=.6))
+                            ha='center', fontsize=6.0, color='#555555',
+                            bbox=dict(fc='white', ec='none', alpha=.82, pad=.5))
         ax.set_xticks(x)
         ax.set_xticklabels(labels, fontsize=7)
         ax.set_ylabel(ylabel)
-        ax.set_title(title, loc='left', fontsize=9, fontweight='bold', pad=6)
+        ax.set_title(title, loc='left', fontsize=8.8, fontweight='bold', pad=5)
         style_axis(ax)
-    handles, labels_ = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels_, loc='upper center', ncol=3, bbox_to_anchor=(.5, 1.04),
-               fontsize=8, handletextpad=.3, columnspacing=1.2)
+    handles, labels_ = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels_, loc='upper center', ncol=3, bbox_to_anchor=(.5, 1.03),
+               fontsize=7.8, handletextpad=.3, columnspacing=1.1)
     save(fig, out_dir / '图3_路径消融对预测指标的影响.pdf')
 
 
@@ -488,7 +535,7 @@ def figure_icc(ns, units, out_dir):
     labels = [f'{source["队列"]}权重\n→{identity["目标队列"]}' for _, source, identity, _ in units]
     x = np.arange(len(units))
     offsets = {-1: -.18, 0: 0, 1: .18}
-    fig, axes = plt.subplots(1, 2, figsize=(7.6, 3.1), sharey=True)
+    fig, axes = plt.subplots(1, len(STAGES), figsize=(9.6, 3.1), sharey=True)
     for ax, (s, stage) in zip(axes, enumerate(STAGES)):
         for j, name in enumerate(SHARES):
             values = [data['icc'][s, j] for _, _, _, data in units]
@@ -504,7 +551,7 @@ def figure_icc(ns, units, out_dir):
         ax.set_xticklabels(labels, fontsize=7)
         ax.set_ylim(-.05, 1.02)
         ax.set_ylabel('ICC(2,1)' if s == 0 else '')
-        ax.set_title(f'({"ab"[s]}) {stage.replace("_", "–")} 份额', loc='left',
+        ax.set_title(f'({"abc"[s]}) {stage.replace("_", "–")} 份额', loc='left',
                      fontsize=9, fontweight='bold', pad=6)
         style_axis(ax)
     handles, labels_ = axes[0].get_legend_handles_labels()
@@ -554,11 +601,11 @@ def main():
             for target in ns.target_cohorts:
                 set_seed(2024)
                 loader, _, owner, target_args, target_bundle = registered_target_loader(
-                    name, target, 'test', ns.batch_size)
+                    name, target, 'test', ns.batch_size, data_root=ns.data_root)
                 for source in ns.source_cohorts:
                     set_seed(2024)
                     model, source_args, source_bundle, identity = load_registered(
-                        name, source, ns.device, ns.batch_size)
+                        name, source, ns.device, ns.batch_size, data_root=ns.data_root)
                     folder = collect_unit(model, identity, source_args, source_bundle, target,
                                           loader, owner, target_args, target_bundle, ns)
                     if not ns.limit_batches:

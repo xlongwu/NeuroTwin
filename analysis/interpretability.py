@@ -24,7 +24,7 @@ from analysis.official_inference import (COHORTS, CONFIGS, MODELS, OFFICIAL_NAME
                                          registered_target_loader)
 from analysis.pathology_dynamics import autocorrelation_markers, effective_horizon, fc_edges
 from main import forecast_batch
-from model import ROOT
+from model import ROOT, default_data_root
 from utils.common import set_seed
 from utils.condition_schema import file_sha256, schema_for
 
@@ -247,26 +247,40 @@ def integrated_gradients(model, x, target, condition, baseline, stats, steps=32)
     return attribution.detach(), error.detach(), difference.detach()
 
 
-def attention_probabilities(module, x, adj):
+def attention_probabilities(module, x, adj, log_adj=None, beta_override=None,
+                            signed_adj=None, beta_sign_override=None):
     b, f, p, _ = x.shape
-    qkv = module.qkv(x).permute(0, 2, 1, 3).reshape(b*p, f, 3, module.num_heads, module.head_dim)
+    beta_src = module.beta if beta_override is None else beta_override
+    if beta_src is None:
+        raise ValueError('SCGuidedROIAttention 未启用内部 beta 时必须传入 beta_override')
+    qkv = module.qkv(x).permute(0, 2, 1, 3).reshape(b * p, f, 3, module.num_heads, module.head_dim)
     q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+    bias = torch.log((adj + module.LOG_EPS).clamp_min(0.0)) if log_adj is None else log_adj
+    attn_term = module._expand_graph_term(bias, beta_src, b, p, f, q.dtype)
+    beta_sign_src = module.beta_sign if beta_sign_override is None else beta_sign_override
+    if signed_adj is not None and beta_sign_src is not None:
+        attn_term = attn_term + module._expand_graph_term(
+            signed_adj, beta_sign_src, b, p, f, q.dtype)
     scores = (q @ k.transpose(-1, -2)) / math.sqrt(module.head_dim)
-    bias = torch.log((adj + module.LOG_EPS).clamp_min(0))
-    scores = scores.reshape(b, p, module.num_heads, f, f) + bias[:, None, None] * module.beta[None, None, :, None, None]
+    scores = scores.reshape(b, p, module.num_heads, f, f) + attn_term
     return scores.softmax(-1), v
 
 
 @contextmanager
 def permuted_attention(module, generator):
     original = module.forward
-    def forward(self, x, adj):
+
+    def forward(self, x, adj, log_adj=None, beta_override=None,
+                signed_adj=None, beta_sign_override=None):
         b, f, p, d = x.shape
-        attn, v = attention_probabilities(self, x, adj)
+        attn, v = attention_probabilities(
+            self, x, adj, log_adj=log_adj, beta_override=beta_override,
+            signed_adj=signed_adj, beta_sign_override=beta_sign_override)
         order = torch.randperm(f, generator=generator, device=x.device)
         out = attn[..., order].flatten(0, 1) @ v
-        out = self.out_proj(out.transpose(1, 2).reshape(b*p, f, d))
+        out = self.out_proj(out.transpose(1, 2).reshape(b * p, f, d))
         return out.reshape(b, p, f, d).permute(0, 2, 1, 3)
+
     module.forward = types.MethodType(forward, module)
     try:
         yield
@@ -315,7 +329,8 @@ def normalized_training_wave(name, target, ns):
     path = folder / f'训练归一化波形_{name}_{target}.npz'
     if path.exists():
         return load_npz(path)['wave']
-    loader, _, _, _, _ = registered_target_loader(name, target, 'train', 128)
+    loader, _, _, _, _ = registered_target_loader(
+        name, target, 'train', 128, data_root=getattr(ns, 'data_root', None))
     total = np.zeros((116, 64), dtype=np.float64)
     count = 0
     with torch.no_grad():
@@ -431,10 +446,10 @@ def collect_attribution(model, source_args, source_bundle, source_identity, targ
         baseline = stats[0] + stats[1] * wave_tensor
         with torch.no_grad():
             attention = []
-            def capture(module, inputs, output):
-                probabilities, _ = attention_probabilities(module, *inputs)
+            def capture(module, args, kwargs, output):
+                probabilities, _ = attention_probabilities(module, *args, **kwargs)
                 attention.append(probabilities.mean((1, 2, 3)).cpu().numpy())
-            handles = [b.attn_roi.register_forward_hook(capture) for b in model.blocks]
+            handles = [b.attn_roi.register_forward_hook(capture, with_kwargs=True) for b in model.blocks]
             try:
                 full, _ = model(x, condition=condition)
             finally:
@@ -534,6 +549,7 @@ def main():
                         default=['HC', 'MDD'])
     parser.add_argument('--view', default='仅共享人口学')
     parser.add_argument('--occlusion_chunk', type=int, default=8)
+    parser.add_argument('--data_root', type=Path, default=default_data_root())
     parser.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     parser.add_argument('--limit_batches', type=int, default=None,
                         help='仅处理前 N 个批次；用于冒烟，勿用于正式产物')
@@ -549,7 +565,7 @@ def main():
             for cohort in ns.cohorts:
                 set_seed(2024)
                 model, args, bundle, identity = load_official(name, cohort, ns.device,
-                                                              ns.batch_size)
+                                                              ns.batch_size, data_root=ns.data_root)
                 loader, _, owner = checked_loader(args, bundle, 'test')
                 checked_source(args, owner, cohort)
                 identity = identity_for(args, identity, owner, ns)
@@ -567,12 +583,12 @@ def main():
         for target in ns.target_cohorts:
             set_seed(2024)
             loader, _, owner, target_args, target_bundle = registered_target_loader(
-                name, target, 'test', ns.batch_size)
+                name, target, 'test', ns.batch_size, data_root=ns.data_root)
             wave = normalized_training_wave(name, target, ns)
             for source in ns.source_cohorts:
                 set_seed(2024)
                 model, source_args, source_bundle, identity = load_registered(
-                    name, source, ns.device, ns.batch_size)
+                    name, source, ns.device, ns.batch_size, data_root=ns.data_root)
                 collect_attribution(model, source_args, source_bundle, identity, target, owner,
                                     loader, target_args, target_bundle, wave, ns)
                 del model

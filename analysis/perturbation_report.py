@@ -9,7 +9,7 @@ import pandas as pd
 from scipy.spatial.distance import cdist
 
 from analysis.interpretability import dump,load_npz,save_npz
-from analysis.aal_atlas import load_analysis_atlas
+from analysis.aal_atlas import load_analysis_atlas,resolve_atlas_path
 from analysis.interpretability_report import inference_rows,write_csv
 from analysis.next_point_eval import bh_fdr
 from analysis.normative_markers import native_covariates
@@ -71,7 +71,7 @@ def summarize_cell(folder):
     meta=json.loads((folder/'身份.json').read_text())
     first=load_npz(folder/'单元_000_结果.npz')
     labels=[];values=[];reliability=[];rows=[];curves=[]
-    metrics=('短程绝对响应','长程PSD变化','长程FC变化')
+    metrics=('短程绝对响应','长程PSD变化','长程FC变化','长程区间宽度变化','长程总方差变化','长程SVR变化')
     base={'模型':meta['来源权重']['模型'],'来源权重队列':meta['来源权重']['队列'],'目标队列':meta['目标队列']}
     for path in sorted(folder.glob('单元_*_结果.npz')):
         data=load_npz(path)
@@ -84,6 +84,8 @@ def summarize_cell(folder):
                          'R_H1_8_ICC中位数':np.nanmedian(rs),'R_H1_8通过比例':float(np.mean(rs>=.5)),
                          'R_H1_8缺失比例':float(np.mean(~np.isfinite(rs)))})
             for metric in metrics:
+                if (metric,'全脑') not in marker_labels:
+                    continue
                 j=marker_labels.index((metric,'全脑'))
                 labels.append((f'{unit}::{kind}::δ{delta}::{metric}','全脑'))
                 values.append(data['mean_markers'][:,condition,j])
@@ -172,9 +174,9 @@ def spatial_convergence(rows,atlas,coordinates,base):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir',type=Path,default=DEFAULT_OUT)
+    parser.add_argument('--data_root',type=Path,default=None)
     ns=parser.parse_args();out=ns.out_dir.resolve()
-    identity=json.loads((out/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
-    atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
+    atlas=load_analysis_atlas(resolve_atlas_path(out,ns.data_root))
     coordinates,image=aal_coordinates(atlas)
     write_csv(out/'表格/AAL脑区空间坐标.csv',[{'ROI':r,'MNI_x':x[0],'MNI_y':x[1],'MNI_z':x[2]}
                                         for r,x in zip(atlas['micro命名'],coordinates)])
@@ -189,7 +191,6 @@ def main():
                 asymmetries[cohort]=network_asymmetry(folder,atlas)
                 cf=load_npz(folder/'反事实条件响应.npz')
                 for j,(metric,region) in enumerate(cf['labels']):
-                    if metric=='长程区间宽度变化': continue
                     counterfactual.append({'模型':model,'来源权重队列':source,'目标队列':cohort,
                        '目标模板队列':str(cf['template']),'指标':metric,'网络':region,
                        '均值':np.nanmean(cf['mean_markers'][:,j]),'ICC':cf['marker_icc'][j],

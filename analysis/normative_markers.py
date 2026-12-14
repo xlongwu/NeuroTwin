@@ -18,7 +18,7 @@ from analysis.interpretability_report import features, inference_rows, write_csv
 from analysis.next_point_eval import bh_fdr
 from analysis.official_inference import OFFICIAL_NAME
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
-from model import ROOT
+from model import ROOT, default_data_root
 from utils.site_subset import parse_site
 
 DEFAULT_OUT = ROOT / 'results/正式可解释与病理分析'
@@ -124,8 +124,16 @@ def marker_cell(folder,atlas):
 def circuit_values(cube,labels,atlas):
     networks=atlas['对应网络'].to_numpy(str)
     rois=atlas['micro命名'].to_numpy(str)
-    selections={'DMN':networks=='DMN','扣带':np.char.startswith(rois,'Cingulum'),
-                'FPN_图谱FN':networks=='FN','SN':networks=='SN'}
+    selections={
+        'DMN':networks=='DMN',
+        '扣带':np.char.startswith(rois,'Cingulum'),
+        'FPN_图谱FN':networks=='FN',
+        'SN':networks=='SN',
+        'LN':networks=='LN',
+        'SMN':networks=='SMN',
+        'DAN':networks=='DAN',
+        'VN':networks=='VN',
+    }
     values,names=[],[]
     markers=list(dict.fromkeys(name for name,region in labels if region==rois[0]))
     for marker in markers:
@@ -272,11 +280,19 @@ def analyze_reference(out,model,source,atlas):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out_dir',type=Path,default=DEFAULT_OUT)
+    parser.add_argument('--data_root',type=Path,default=None)
     ns=parser.parse_args()
     root=ns.out_dir.resolve()
-    identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
-    # 从实际登记数据根读取图谱，禁止稀疏NETWORK_GROUPS替代完整分组。
-    atlas=load_analysis_atlas(Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx')
+    if ns.data_root is not None:
+        atlas_path=Path(ns.data_root)/'AAL116.xlsx'
+    else:
+        feat_meta=next((root/'中间产物/特征').glob(f'{OFFICIAL_NAME}_HC权重_HC_*_test/身份.json'),None)
+        if feat_meta is not None:
+            atlas_path=Path(json.loads(feat_meta.read_text())['图谱路径']) if '图谱路径' in feat_meta.read_text() else default_data_root()/'AAL116.xlsx'
+        else:
+            identity=json.loads((root/'中间产物'/f'{OFFICIAL_NAME}_HC'/'身份_标记.json').read_text())
+            atlas_path=Path(identity['真实数据目录']).parents[2]/'AAL116.xlsx'
+    atlas=load_analysis_atlas(atlas_path)
     checks,groups,clinical,reliability=[],[],[],[]
     for model in (OFFICIAL_NAME,):
         for source in ('HC','MDD'):
