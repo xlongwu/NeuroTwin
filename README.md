@@ -4,9 +4,38 @@
 
 输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为有符号历史功能图偏置引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底（含物理谱摘要输出）、动态条件 CPM（1 层交叉注意力 Prelude + 3 轮带时距自适应图门控的共享时空分解 Loop Core）与 `alpha(h)` 振荡主路径融合；概率头输出逐时距低秩空间协方差和条件平稳复 AR(1) 阻尼振子潜变量。
 
-## 正式方案
+## 正式方案：NeuroTwin V9（A-E3-Cal，保留 V8 历史基线）
 
-本项目唯一保留的训练与推理路线为**无数据增强两阶段概率预测方案**：
+当前正式定型版本为 **NeuroTwin V9（`A-E3-Cal`）**，配置见 [configs/experiments/neurotwin_v9.json](configs/experiments/neurotwin_v9.json)，正式说明见 [docs/方案计划/NeuroTwin_V9_正式方案.md](docs/方案计划/NeuroTwin_V9_正式方案.md)。在 V8 无数据增强两阶段概率预测框架上新增三项冻结组件：
+
+1. **精确两帧联合对数评分（PLS）**：`lambda_pls=0.5`，`use_lcr=false`，拟合 lag `1/2/4`，留出 lag `3/5/8`。
+2. **ROI 级局域复阻尼振荡核**：`use_local_osc=true`，`local_freq_init_hz=0.045`（仅增 `116` 个静态频率参数）。
+3. **固定训练集参考共享阻尼校准**：`remove_mean_neg`，`alpha=0.0`，按权重强制绑定对应训练集参考（`HC→HC-train`、`MDD→MDD-train`；`validate_shared_damping_binding` 严格校验 SHA256、`split_hash`、`max_rho` 与 `base_rho_z_logits`）。
+
+| 版本 / 角色 | 登记状态 | 权重 / 参考路径 | best 轮次 | SHA256（前 12 位） |
+|---|---|---|---:|---|
+| **V9 HC 预训练**（主） | 已登记 | `checkpoints/NeuroTwin_V9/HC/pretrain_best.pt` | 60 | `9ed371aa7a1b` |
+| **V9 MDD 微调**（主） | 已登记 | `checkpoints/NeuroTwin_V9/MDD/finetune_best.pt` | 40 | `7eddc0e56b1e` |
+| **V9 校准参考** | 已登记 | `checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json` | — | `dbd059181fff` |
+| **V8 HC 预训练**（基线） | 保留 | `checkpoints/正式概率方案/HC/pretrain_best.pt` | 60 | 见 `configs/neurotwin.json` |
+| **V8 MDD 微调**（基线） | 保留 | `checkpoints/正式概率方案/MDD/finetune_best.pt` | 40 | 见 `configs/neurotwin.json` |
+
+### V9 vs V8 统一独立测试集核心八指标（FP32，S=24，`sample_seed=20261010`）
+
+完整评估表与配对检验见 [results/NeuroTwin_V9_最终验证/统一性能评估/](results/NeuroTwin_V9_最终验证/统一性能评估/)：
+
+| 队列 | 模型 | MAE ↓ | RMSE ↓ | Temporal PCC ↑ | Mean FC64 ↑ | Mean PSD (H1–32) ↑ | Sample PSD (H1–32) ↑ | CRPS ↓ | ES ↓ | VS ↓ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **HC** (218) | V8 | 0.74843 | 1.02060 | 0.52572 | 0.88233 | 0.54859 | 0.51663 | 0.53397 | 0.66785 | 0.17714 |
+| **HC** (218) | **V9** | **0.73970** | **1.01077** | **0.53913** | **0.88460** | **0.55595** | **0.54447** | **0.52746** | **0.65997** | **0.17487** |
+| **MDD** (251) | V8 | 0.73491 | 1.00517 | 0.53365 | 0.88056 | 0.55392 | 0.52547 | 0.52460 | 0.65773 | 0.17545 |
+| **MDD** (251) | **V9** | **0.72748** | **0.99716** | **0.54440** | **0.88259** | **0.55981** | **0.54675** | **0.51888** | **0.65047** | **0.17349** |
+
+> *评估精度说明*：早期 `results/正式概率评估_20261213/` 中的 V8 指标（如 HC MAE `0.74993` / NLL `0.82155`）由 `analysis/prob_eval.py` 在权重默认的 `amp=True`（FP16）下产生；本次 V9 统一评估（`analysis/v9_final_eval.py`）对所有模型统一使用精确 **FP32**。论文主表统一采用 FP32 统一评估口径。
+
+## 历史正式基线说明（V8）
+
+本项目原 V8 基线为**无数据增强两阶段概率预测方案**：
 
 1. **HC 预训练**：在 HC 队列上使用人口学三字段条件（`hc3` / `demo`）从头训练。
 2. **MDD 条件微调**：从 HC 权重迁移并继承共享人口学统计量，在 MDD 队列上扩展至八字段条件（`mdd8` / `cat`）微调。
@@ -286,6 +315,15 @@ with torch.no_grad():
 | `analysis.official_inference` | 正式权重严格加载、固定划分校验与推理缓存 | 调用方中间产物目录 |
 | `analysis.interpretability` | 输入归因、个体信度与可解释性分析 | `results/正式可解释与病理分析/` |
 | `analysis.path_decomposition` | CPM 与振荡路径分解 | `results/正式路径分解/` |
+| `python -m analysis.mechanism_audit` | 冻结内部参数、时距置换、跨权重评测、CKA 与跨站点探针 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.demographic_counterfactual` | 固定历史的年龄、性别、教育反事实扫描 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.horizon_spectral_attribution` | 1217 方案 Q1 时距–频带算子分解、置换与系综 DMD/AR(1) 对齐 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.trait_state_fingerprint` | 1217 方案 Q2 三层级个体指纹、群体均值替换、特质–状态分解与时间尺度层级 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.interpretability_report_1217` | 1217 方案 Q3 常模/时间尺度/稳定谱汇总主表 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.perturbation_audit_1217` | 1217 方案 Q4.1 网络/频带剂量扰动审计与空间组织检验 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.normative_shift_perturbation` | 1217 方案 Q4.2 面向 HC 常模流形的扰动方向投影 | `results/V8机制与可解释性分析/` |
+| `python -m analysis.dynamics_geometry --stage stability` | Q3.2 短程 NPI 响应矩阵稳定谱特征值审计 | `results/V8机制与可解释性分析/表格/` |
+| `python -m analysis.plots.plot_interpretability_1217` | 1217 方案四张多面板英文 PDF 主图（Times New Roman 加粗 14pt） | `results/V8机制与可解释性分析/图片/` |
 
 ```bash
 # 概率统一评估：未指定 --hc_ckpt/--mdd_ckpt 时读取正式权重登记
@@ -305,6 +343,24 @@ python -m analysis.long_horizon_ceiling --source_dir results/正式均值评估 
 # 机制分析默认模型名为“正式概率方案”
 python -m analysis.interpretability --device cuda:0 --part attribution \
   --models "正式概率方案" --out_dir results/正式可解释与病理分析
+```
+
+1217 机制与可解释性分析的完整复现命令、结果和边界见 [可解释性分析方案1217](docs/方案计划/可解释性分析方案1217.md) 与 [1217 可解释性分析报告](results/V8机制与可解释性分析/说明/可解释性分析1217报告.md)。
+
+```bash
+# 1217 可解释性分析（示例：$DATA_ROOT 指向外部 Neurotwin_data 根目录）
+python -m analysis.horizon_spectral_attribution --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 4 --anchors 0 4
+python -m analysis.trait_state_fingerprint --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析 --subjects 48
+python -m analysis.perturbation_audit_1217 --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 3
+python -m analysis.normative_shift_perturbation --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 3 --pca_rank 32
+python -m analysis.interpretability_report_1217 --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析
+python -m analysis.plots.plot_interpretability_1217 --data_root "$DATA_ROOT" \
+  --out_dir results/V8机制与可解释性分析
 ```
 
 - 概率评价数据路径默认取自权重内嵌配置；可通过 `--data_root` 显式覆盖，仍严格校验 `split_hash`。

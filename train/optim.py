@@ -241,6 +241,20 @@ def read_checkpoint(path) -> dict:
     }
     if not required.issubset(raw['state_dict']):
         raise ValueError('仅支持完整正式概率结构权重，不支持旧方案')
+    use_lcr = bool(raw['config'].get('args', {}).get('use_lcr', False))
+    lcr = raw['state_dict'].get('temporal_calibrator.coefficients')
+    if use_lcr and (not isinstance(lcr, torch.Tensor) or lcr.shape != (3,)):
+        raise ValueError('Astra 权重缺少有效的三维 LCR 系数')
+    if not use_lcr and lcr is not None:
+        raise ValueError('权重 LCR 参数与配置 use_lcr 不一致')
+    use_local_osc = bool(raw['config'].get('args', {}).get('use_local_osc', False))
+    freq_u = raw['state_dict'].get('cov_head.freq_u_logits')
+    num_rois = int(raw['config'].get('args', {}).get('num_rois', 0))
+    if use_local_osc and (not isinstance(freq_u, torch.Tensor) or freq_u.ndim != 1
+                          or (num_rois > 0 and freq_u.shape != (num_rois,))):
+        raise ValueError('E3 权重缺少有效的 ROI 级局域频率参数 cov_head.freq_u_logits')
+    if not use_local_osc and freq_u is not None:
+        raise ValueError('权重局域频率参数与配置 use_local_osc 不一致')
     return raw
 
 
@@ -260,6 +274,12 @@ def load_initial_weights(model, path, args) -> dict:
             'multiscale_channels', 'phase_modes', 'tr_seconds',
             'cov_rank', 'temporal_freq_max_hz')
     mismatch = {k: (saved.get(k), getattr(args, k)) for k in keys if saved.get(k) != getattr(args, k)}
+    if bool(saved.get('use_lcr', False)) != bool(getattr(args, 'use_lcr', False)):
+        mismatch['use_lcr'] = (saved.get('use_lcr', False), getattr(args, 'use_lcr', False))
+    if bool(saved.get('use_local_osc', False)) != bool(getattr(args, 'use_local_osc', False)):
+        mismatch['use_local_osc'] = (
+            saved.get('use_local_osc', False), getattr(args, 'use_local_osc', False)
+        )
     if mismatch:
         raise ValueError(f'初始化结构不匹配: {mismatch}')
     condition = raw['config']['condition']

@@ -13,6 +13,7 @@ from tqdm import tqdm
 from model import build_model_from_args, load_model_config
 from models.conditioning import ConditioningConfig
 from models.probabilistic import DEFAULT_SAMPLE_SEED
+from models.temporal_calibration import FIT_LAGS, HELD_OUT_LAGS
 from train.forecast_metrics import (H32_STAGE_LABELS, h32_stage_metrics,
                                     horizon_metrics, network_spectral_metrics,
                                     sample_long_horizon_metrics)
@@ -20,6 +21,7 @@ from train.optim import (ModelEMA, build_optimizer, build_scheduler, load_initia
                          read_checkpoint, save_checkpoint,
                          set_trainability, set_training_mode, unfreeze_while_preserving_state)
 from train.prob_losses import ProbabilisticForecastLoss, compute_probabilistic_horizon_metrics
+from train.paired_horizon import paired_horizon_log_scores, paired_horizon_metrics
 from train.training_state import (TrainingState, load_training_state,
                                   read_training_state_metadata, restore_rng_state,
                                   save_training_state)
@@ -172,6 +174,8 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
     num_samples = int(getattr(args, 'num_samples', 24))
     sample_seed = int(getattr(args, 'sample_seed', DEFAULT_SAMPLE_SEED))
     val_gen = torch.Generator(device=device).manual_seed(sample_seed)
+    inner = getattr(model, '_orig_mod', model)
+    report_pls = criterion.lambda_pls > 0 or getattr(inner, 'temporal_calibrator', None) is not None
     values = defaultdict(lambda: defaultdict(list))
     loss_sums = {}
     n_batches = 0
@@ -180,9 +184,13 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         history_tail = x[:, :, 0, -32:]
         with torch.amp.autocast(device_type=device.type, enabled=amp):
             pred, aux = model(x, condition=cond, num_samples=num_samples, generator=val_gen)
+            paired = (paired_horizon_log_scores(pred, target, aux, mask,
+                        lags=FIT_LAGS + HELD_OUT_LAGS) if report_pls else None)
+            fit_pairs = (paired[0][:, :len(FIT_LAGS)], paired[1][:, :len(FIT_LAGS)]) if paired is not None else None
             loss, stats = criterion(
                 pred, aux['L'], aux['sigma'], target, mask, anchor, history_tail,
-                samples=aux['samples'],
+                samples=aux['samples'], paired_scores=fit_pairs,
+                subject_index=cond.get('subject_index') if cond is not None else None,
             )
         n_batches += 1
         for name, val in {**stats, 'metric_total': loss.detach()}.items():
@@ -205,6 +213,8 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         prob_h, prob_s = compute_probabilistic_horizon_metrics(
             pred, aux['L'], aux['sigma'], aux['samples'], target, mask
         )
+        if paired is not None:
+            prob_s.update(paired_horizon_metrics(*paired))
         # 小批量搬到 CPU，避免逐指标触发设备同步。
         stages = {k:v.cpu().tolist() for k,v in stages.items()}
         steps = {k:v.cpu().tolist() for k,v in steps.items()}
@@ -246,12 +256,18 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
         means = [sum(rows)/len(rows) for rows in subjects.values()]
         metrics[name] = sum(means)/len(means)
         metrics[f'{name}_n_subjects'] = len(means)
-    inner = getattr(model, '_orig_mod', model)
+    if getattr(inner, 'temporal_calibrator', None) is not None:
+        for lag, value in zip(FIT_LAGS, inner.temporal_calibrator.coefficients):
+            metrics[f'lcr_weight_lag{lag}'] = float(value.cpu())
     rho_z, rho_u = inner.cov_head.rho_values()
     metrics['cov_rho_z_mean'] = float(rho_z.mean().cpu())
     metrics['cov_rho_u_mean'] = float(rho_u.mean().cpu())
     freq_z = inner.cov_head.freq_values()
     metrics['cov_freq_z_mean_hz'] = float(freq_z.mean().cpu())
+    freq_u = inner.cov_head.local_freq_values()
+    if freq_u is not None:
+        metrics['cov_freq_u_mean_hz'] = float(freq_u.mean().cpu())
+        metrics['cov_freq_u_std_hz'] = float(freq_u.std(unbiased=False).cpu())
     gate_vals = 2.0 * torch.sigmoid(inner.cpm_head.loop_core.graph_horizon_logits.float())
     metrics['loop_graph_gate_h1_8'] = float(gate_vals[:, :8].mean().cpu())
     metrics['loop_graph_gate_h17_32'] = float(gate_vals[:, 16:].mean().cpu())
@@ -289,7 +305,7 @@ def evaluate_tfm(model, data_loader, criterion, device, args) -> dict:
 def _resume_argument_mismatches(saved: dict, current: dict) -> dict:
     ignored = {'checkpoint_dir','name','pretrained_weight',
                'resume','save_training_state',
-               'eval_after_train','device'}
+               'eval_after_train','device','config'}
     if current['train_epochs'] >= saved['train_epochs']:
         ignored.add('train_epochs')
     return {k:(saved.get(k),current.get(k)) for k in sorted(current)
@@ -308,14 +324,16 @@ def _inspect_resume_file(path: str) -> tuple[str, dict]:
 
 
 def parse_args(argv=None):
-    cfg = load_model_config()
     pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument('--mode', choices=['pretrain', 'finetune'], default='pretrain')
+    pre.add_argument('--config', default='')
     known, _ = pre.parse_known_args(argv)
+    cfg = load_model_config(known.config or None)
     training_defaults = {**cfg['training'],
                          **cfg.get('training_by_mode', {}).get(known.mode, {})}
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--mode', choices=['pretrain','finetune'], default='pretrain')
+    parser.add_argument('--config', default='', help='训练配置 JSON；默认 V8，Astra 使用 configs/experiments/astra.json')
     for section in ('architecture','loss','probabilistic','training','data_and_split'):
         items = training_defaults if section == 'training' else cfg.get(section, {})
         for key, val in items.items():
@@ -357,7 +375,14 @@ def parse_args(argv=None):
 
 
 def main(args):
+    cfg = load_model_config(getattr(args, 'config', '') or None)
     check_seed_separation(args)
+    if getattr(args, 'use_lcr', False) or getattr(args, 'lambda_pls', 0.) > 0 or getattr(args, 'use_local_osc', False):
+        cohort = 'HC' if args.mode == 'pretrain' else 'MDD'
+        if not (Path(args.data_root) / 'AAL116_data' / 'Data' / cohort).is_dir():
+            raise FileNotFoundError('Astra 联合训练需要指定包含 AAL116_data/Data 的外部数据根目录')
+        if not Path(args.split_file).is_file():
+            raise FileNotFoundError(f'Astra 联合训练需要已有固定划分: {args.split_file}')
     if args.mode == 'pretrain':
         args.freeze_backbone_epochs = 0
         args.unfreeze_last_layers = args.tfm_layers
@@ -391,6 +416,9 @@ def main(args):
             raise ValueError(
                 f'续训权重阶段为 {ckpt_cfg["args"]["mode"]}，与当前 --mode {args.mode} 不一致；'
                 'HC→MDD 迁移请使用 --pretrained_weight')
+        for key, default in (('use_lcr', False), ('lambda_pls', 0.0), ('use_local_osc', False)):
+            if ckpt_cfg['args'].get(key, default) != getattr(args, key, default):
+                raise ValueError(f'续训权重的 {key} 与当前训练配置不一致')
         base = ConditionStats.from_dict(schema_for(args.condition_group), ckpt_cfg['condition']['stats'])
     elif args.mode == 'pretrain':
         base = None
@@ -423,10 +451,11 @@ def main(args):
     else:
         migration = load_initial_weights(model, args.pretrained_weight, args)
     criterion = ProbabilisticForecastLoss(
-        fidelity_loss_kwargs={k: getattr(args, k) for k in load_model_config()['loss']},
+        fidelity_loss_kwargs={k: getattr(args, k) for k in cfg['loss']},
         tr_seconds=args.tr_seconds,
         lambda_fidelity=args.lambda_fidelity,
         lambda_nll=args.lambda_nll,
+        lambda_pls=getattr(args, 'lambda_pls', 0.0),
         lambda_es=args.lambda_es,
         lambda_vs=args.lambda_vs,
         vs_order=args.vs_order,
@@ -498,7 +527,7 @@ def main(args):
         writer = None
     if resume_meta and not selector.should_stop:
         restore_rng_state(resume_meta['rng'])
-    label = load_model_config()['_meta']['display_name']
+    label = cfg['_meta']['display_name']
     tb_status = str(tb_dir) if writer is not None else 'disabled(未安装tensorboard)'
     print(f'[{label}] {args.mode} | run={run_dir} | batch={args.batch_size} | epochs={args.train_epochs} | tb={tb_status}',flush=True)
     if resume_kind:
@@ -537,6 +566,9 @@ def main(args):
                     samples=aux.get('samples'),
                     samples_fidelity=aux.get('samples_fidelity'),
                     loop_preds=aux.get('loop_preds'),
+                    rho_z=aux['rho_z'], rho_u=aux['rho_u'], omega_z=aux['omega_z'],
+                    omega_u=aux.get('omega_u'),
+                    subject_index=cond.get('subject_index') if cond is not None else None,
                 )
             scaler.scale(loss).backward()
             if args.grad_clip>0:
@@ -584,11 +616,14 @@ def main(args):
             writer.flush()
         mark = '*' if is_best else ''
         train_loss = train_metrics.get('loss_total', float('nan'))
+        pls_log = (f'| PLS_fit={metrics["metric_pls_fit"]:.4f} '
+                   f'| PLS_heldout={metrics["metric_pls_heldout"]:.4f} ' if 'metric_pls_heldout' in metrics else '')
         print(f'[Epoch {epoch+1}/{args.train_epochs}] train={train_loss:.4f} '
               f'| score={score:.4f} (best={selector.best:.4f}{mark}) '
               f'| NLL={metrics["metric_nll"]:.4f} '
               f'| ES={metrics["metric_energy_score"]:.4f} '
               f'| VS={metrics["metric_variogram_score"]:.4f} '
+              f'{pls_log}'
               f'| Cov90={metrics["metric_coverage_90"]:.3f} '
               f'| MAE={metrics["metric_mae_h1_32"]:.4f} '
               f'| pat={selector.counter}/{selector.patience}', flush=True)

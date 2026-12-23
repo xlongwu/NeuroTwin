@@ -17,6 +17,7 @@ from models.probabilistic import (
     HorizonLowRankCovHead,
     reparameterized_complex_ar1_sample,
 )
+from models.temporal_calibration import TemporalCalibrator
 from models.tfm_backbone import (CausalTemporalAttention, RMSNorm, SCGuidedROIAttention,
                                  TFMEncoderBlock, TemporalPatchEmbed, build_context_grid)
 
@@ -408,7 +409,10 @@ class NeuroTwinTFM(nn.Module):
                  cov_rank: int = 8,
                  max_rho: float = 0.98, min_sigma: float = 1e-3,
                  sample_seed: int = DEFAULT_SAMPLE_SEED,
-                 temporal_freq_max_hz: float = 0.15):
+                 temporal_freq_max_hz: float = 0.15,
+                 use_lcr: bool = False,
+                 use_local_osc: bool = False,
+                 local_freq_init_hz: float = 0.045):
         super().__init__()
         if patch_len < 1 or context_max < patch_len:
             raise ValueError('patch_len 必须位于 [1, context_max]')
@@ -422,6 +426,8 @@ class NeuroTwinTFM(nn.Module):
         self.default_sample_seed = int(sample_seed)
         self.temporal_kernel = 'complex_ar1'
         self.temporal_freq_max_hz = float(temporal_freq_max_hz)
+        self.use_local_osc = bool(use_local_osc)
+        self.local_freq_init_hz = float(local_freq_init_hz)
         self.condition_cfg_dict = dict(condition_config) if condition_config else None
         cfg_arm = (condition_config or {}).get('arm')
         if condition_arm is not None and condition_arm not in ARMS:
@@ -472,7 +478,10 @@ class NeuroTwinTFM(nn.Module):
             tr_seconds=tr_seconds,
             freq_max_hz=self.temporal_freq_max_hz,
             cond_dim=cond_dim,
-            spectral_cond_dim=self.phase_forecast.spectral_summary_dim)
+            spectral_cond_dim=self.phase_forecast.spectral_summary_dim,
+            use_local_osc=self.use_local_osc,
+            local_freq_init_hz=self.local_freq_init_hz)
+        self.temporal_calibrator = TemporalCalibrator.from_model(self, 'lcr') if use_lcr else None
         self.register_buffer('_roi_eye', torch.eye(self.features, dtype=torch.bool), persistent=False)
         h_norm = torch.arange(1, self.cpm_horizon + 1, dtype=torch.float32) / self.cpm_horizon
         self.register_buffer('_horizon_alpha_buf', 1.0 - 0.8 * torch.sigmoid((h_norm - 0.4) * 10), persistent=False)
@@ -543,7 +552,8 @@ class NeuroTwinTFM(nn.Module):
                 return_loop_preds: bool = False,
                 num_samples: int = 0, generator: Optional[torch.Generator] = None,
                 sample_seed: Optional[int] = None,
-                fidelity_detached_samples: int = 0) -> tuple:
+                fidelity_detached_samples: int = 0,
+                return_temporal_logits: bool = False) -> tuple:
         """输出完整 [B,F,H] 预测均值及低秩空间协方差、采样轨迹与图/条件辅助信息；不读取未来。"""
         x_grid, _ = build_context_grid(x)
         norm_stats = None
@@ -577,6 +587,8 @@ class NeuroTwinTFM(nn.Module):
         cov = self.cov_head(
             future_features, channel_scale=channel_scale, cond=cond,
             spectral_summary=spectral_summary)
+        if self.temporal_calibrator is not None:
+            cov = self.temporal_calibrator(cov)
         aux = {
             'sc_prior': graph,
             'norm_stats': norm_stats,
@@ -588,6 +600,13 @@ class NeuroTwinTFM(nn.Module):
             'freq_z_hz': cov['freq_z_hz'],
             'channel_scale': channel_scale,
         }
+        if 'omega_u' in cov:
+            aux['omega_u'] = cov['omega_u']
+            aux['freq_u_hz'] = cov['freq_u_hz']
+        if return_temporal_logits:
+            aux.update({key: cov[key] for key in ('rho_z_logits', 'rho_u_logits', 'freq_z_logits')})
+            if 'freq_u_logits' in cov:
+                aux['freq_u_logits'] = cov['freq_u_logits']
         if loop_cpm_preds is not None:
             aux['loop_preds'] = [
                 self._fuse_and_denorm(p_k, alpha, oscillation, gate, norm_stats)
@@ -598,6 +617,7 @@ class NeuroTwinTFM(nn.Module):
             samp_out = reparameterized_complex_ar1_sample(
                 prediction, cov['L'], cov['sigma'], cov['rho_z'], cov['rho_u'],
                 cov['omega_z'], num_samples=int(num_samples),
+                omega_u=cov.get('omega_u'),
                 generator=generator, seed=sample_seed,
                 fidelity_detached_count=fd_count)
             if fd_count > 0:

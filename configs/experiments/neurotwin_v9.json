@@ -1,0 +1,52 @@
+{
+  "extends": "../neurotwin.json",
+  "_meta": {
+    "name": "neurotwin_v9",
+    "status": "official",
+    "display_name": "NeuroTwin V9（A-E3-Cal：PLS + 局域复阻尼振子 + 固定训练参考共享阻尼校准）",
+    "description": "NeuroTwin V9 正式定型版本：在 V8 主干基础上引入精确两帧联合对数评分（PLS, lambda_pls=0.5, use_lcr=false）、ROI 级局域复阻尼振荡核（use_local_osc=true, local_freq_init_hz=0.045）与按权重绑定的固定训练集参考共享阻尼校准（remove_mean_neg, alpha=0.0）。",
+    "base_commit": "ecced1f",
+    "primary_seed": 2024,
+    "replication_seeds": [
+      2025,
+      2026
+    ],
+    "split_hashes": {
+      "HC": "6bd4dba9229bcfb5",
+      "MDD": "39f1f4f7aa8c501f"
+    },
+    "sample_seed": 20261010,
+    "sampling_seed": 20261009,
+    "cond_dropout_seed": 20261008
+  },
+  "probabilistic": {
+    "use_lcr": false,
+    "lambda_pls": 0.5,
+    "use_local_osc": true,
+    "local_freq_init_hz": 0.045
+  },
+  "calibration": {
+    "method": "remove_mean_neg",
+    "alpha": 0.0,
+    "path": "checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json",
+    "sha256": "dbd059181fffdbabb1229c8e81d8fc8b0f8c31d13c4aeec6f57fd33aed7a4d05",
+    "hc_ref_key": "HC-train",
+    "mdd_ref_key": "MDD-train",
+    "normative_ref_key": "HC-train"
+  },
+  "training": {
+    "checkpoint_dir": "checkpoints/NeuroTwin_V9"
+  },
+  "weights": {
+    "pretrain": {
+      "path": "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt",
+      "sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+      "best_epoch": 60
+    },
+    "finetune": {
+      "path": "checkpoints/NeuroTwin_V9/MDD/finetune_best.pt",
+      "sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+      "best_epoch": 40
+    }
+  }
+}

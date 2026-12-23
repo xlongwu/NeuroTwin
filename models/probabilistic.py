@@ -53,14 +53,16 @@ def reparameterized_complex_ar1_sample(
     omega_z: Optional[torch.Tensor] = None,
     num_samples: int = 24,
     *,
+    omega_u: Optional[torch.Tensor] = None,
     generator: Optional[torch.Generator] = None,
     seed: Optional[int] = None,
     fidelity_detached_count: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """平稳单位方差复 AR(1)（omega_z=None 时为实 AR(1)）跨时距重参数采样。
+    """平稳单位方差复 AR(1)（omega=None 时退化为实 AR(1)）跨时距重参数采样。
 
-    对每个低秩潜因子维护复数旋转状态 z_tilde[h] = r * exp(i*omega) * z_tilde[h-1]
-    + sqrt(1 - r^2) * eps[h]，输出实部 Re(z_tilde[h]) ~ N(0, 1)，严格保持逐时距边缘分布。
+    对低秩潜因子 z（及可选局域残差 u）维护复数旋转状态
+    tilde[h] = r * exp(i*omega) * tilde[h-1] + sqrt(1 - r^2) * eps[h]，
+    输出实部 Re(tilde[h]) ~ N(0, 1)，严格保持逐时距边缘分布。
     传入 fidelity_detached_count > 0 时额外返回对 (mu, L, sigma) 均阻断梯度的采样保真视图。
     """
     s_num = int(num_samples)
@@ -82,9 +84,10 @@ def reparameterized_complex_ar1_sample(
         rz = _normalize_temporal_param(rho_z, b, r, 'rho_z')
         ru = _normalize_temporal_param(rho_u, b, f, 'rho_u')
         wz = None if omega_z is None else _normalize_temporal_param(omega_z, b, r, 'omega_z')
+        wu = None if omega_u is None else _normalize_temporal_param(omega_u, b, f, 'omega_u')
 
         gen = _resolve_generator(mu.device, generator, seed)
-        # 先采样 eps_z_re 与 eps_u，再采样 eps_z_im，保证 omega_z=0 或 None 时实部随机数流一致。
+        # 先采样 eps_z_re 与 eps_u，再按需采样虚部噪声，保证 omega=0 或 None 时实部随机数流一致。
         eps_z_re = _randn_like_device((b, s_num, h, r), mu.device, gen)
         eps_u = _randn_like_device((b, s_num, h, f), mu.device, gen)
 
@@ -93,10 +96,8 @@ def reparameterized_complex_ar1_sample(
 
         if wz is None:
             z_steps = [eps_z_re[:, :, 0, :]]
-            u_steps = [eps_u[:, :, 0, :]]
             for step in range(1, h):
                 z_steps.append(rz * z_steps[-1] + scale_z * eps_z_re[:, :, step, :])
-                u_steps.append(ru * u_steps[-1] + scale_u * eps_u[:, :, step, :])
         else:
             eps_z_im = _randn_like_device((b, s_num, h, r), mu.device, gen)
             cos_w = torch.cos(wz)
@@ -104,13 +105,28 @@ def reparameterized_complex_ar1_sample(
             z_re = eps_z_re[:, :, 0, :]
             z_im = eps_z_im[:, :, 0, :]
             z_steps = [z_re]
-            u_steps = [eps_u[:, :, 0, :]]
             for step in range(1, h):
                 next_re = rz * (cos_w * z_re - sin_w * z_im) + scale_z * eps_z_re[:, :, step, :]
                 next_im = rz * (sin_w * z_re + cos_w * z_im) + scale_z * eps_z_im[:, :, step, :]
                 z_re, z_im = next_re, next_im
                 z_steps.append(z_re)
+
+        if wu is None:
+            u_steps = [eps_u[:, :, 0, :]]
+            for step in range(1, h):
                 u_steps.append(ru * u_steps[-1] + scale_u * eps_u[:, :, step, :])
+        else:
+            eps_u_im = _randn_like_device((b, s_num, h, f), mu.device, gen)
+            cos_wu = torch.cos(wu)
+            sin_wu = torch.sin(wu)
+            u_re = eps_u[:, :, 0, :]
+            u_im = eps_u_im[:, :, 0, :]
+            u_steps = [u_re]
+            for step in range(1, h):
+                next_u_re = ru * (cos_wu * u_re - sin_wu * u_im) + scale_u * eps_u[:, :, step, :]
+                next_u_im = ru * (sin_wu * u_re + cos_wu * u_im) + scale_u * eps_u_im[:, :, step, :]
+                u_re, u_im = next_u_re, next_u_im
+                u_steps.append(u_re)
         z = torch.stack(z_steps, dim=2)  # [B, S, H, r]
         u = torch.stack(u_steps, dim=2)  # [B, S, H, F]
 
@@ -165,6 +181,8 @@ class HorizonLowRankCovHead(nn.Module):
         freq_max_hz: float = 0.15,
         cond_dim: int = 0,
         spectral_cond_dim: int = 0,
+        use_local_osc: bool = False,
+        local_freq_init_hz: float = 0.045,
     ):
         super().__init__()
         if int(dim) < 1 or int(num_rois) < 1 or int(horizon) < 1:
@@ -182,6 +200,10 @@ class HorizonLowRankCovHead(nn.Module):
             raise ValueError(f'freq_max_hz 必须位于 (0, {nyquist_hz}]，收到 {freq_max_hz}')
         if int(cond_dim) < 0 or int(spectral_cond_dim) < 0:
             raise ValueError(f'cond_dim/spectral_cond_dim 必须 >= 0，收到 {(cond_dim, spectral_cond_dim)}')
+        if not 0.0 < float(local_freq_init_hz) < float(freq_max_hz):
+            raise ValueError(
+                f'local_freq_init_hz 必须严格位于 (0, {freq_max_hz})，收到 {local_freq_init_hz}'
+            )
 
         self.dim = int(dim)
         self.num_rois = int(num_rois)
@@ -194,6 +216,8 @@ class HorizonLowRankCovHead(nn.Module):
         self.freq_max_hz = float(freq_max_hz)
         self.cond_dim = int(cond_dim)
         self.spectral_cond_dim = int(spectral_cond_dim)
+        self.use_local_osc = bool(use_local_osc)
+        self.local_freq_init_hz = float(local_freq_init_hz)
 
         self.norm = RMSNorm(self.dim)
         self.global_proj = nn.Linear(self.dim, self.dim)
@@ -224,6 +248,12 @@ class HorizonLowRankCovHead(nn.Module):
             f_grid = torch.exp(torch.linspace(math.log(f_lo), math.log(f_hi), self.cov_rank))
         p_f = (f_grid / self.freq_max_hz).clamp(0.05, 0.95)
         self.freq_z_logits = nn.Parameter(torch.log(p_f / (1.0 - p_f)))
+        if self.use_local_osc:
+            # 避免零初始化导致余弦核 d/d(omega) cos(d*omega)|_{omega=0}=0 梯度消失。
+            p_fu = min(max(self.local_freq_init_hz / self.freq_max_hz, 0.05), 0.95)
+            self.freq_u_logits = nn.Parameter(
+                torch.full((self.num_rois,), math.log(p_fu / (1.0 - p_fu)))
+            )
 
         in_dim = self.dim + self.cond_dim + self.spectral_cond_dim
         lin1 = nn.Linear(in_dim, self.hidden_dim)
@@ -245,6 +275,12 @@ class HorizonLowRankCovHead(nn.Module):
     def freq_values(self) -> torch.Tensor:
         """返回复 AR(1) 潜因子基频率 (Hz, [r])。"""
         return self.freq_max_hz * torch.sigmoid(self.freq_z_logits.float())
+
+    def local_freq_values(self) -> Optional[torch.Tensor]:
+        """返回局域残差复 AR(1) 基频率 (Hz, [F])；未启用局域复振子时返回 None。"""
+        if not self.use_local_osc:
+            return None
+        return self.freq_max_hz * torch.sigmoid(self.freq_u_logits.float())
 
     def forward(
         self,
@@ -320,12 +356,15 @@ class HorizonLowRankCovHead(nn.Module):
             delta = 1.5 * torch.tanh(self.temporal_cond_net(cond_feat))
             d_rho, d_freq = delta.chunk(2, dim=-1)
 
-            rho_z = self.max_rho * torch.sigmoid(self.rho_z_logits.float().unsqueeze(0) + d_rho)
-            freq_z_hz = self.freq_max_hz * torch.sigmoid(self.freq_z_logits.float().unsqueeze(0) + d_freq)
+            rho_z_logits = self.rho_z_logits.float().unsqueeze(0) + d_rho
+            freq_z_logits = self.freq_z_logits.float().unsqueeze(0) + d_freq
+            rho_u_logits = self.rho_u_logits.float()
+            rho_z = self.max_rho * torch.sigmoid(rho_z_logits)
+            freq_z_hz = self.freq_max_hz * torch.sigmoid(freq_z_logits)
             omega_z = (2.0 * math.pi * self.tr_seconds) * freq_z_hz
-            rho_u = self.max_rho * torch.sigmoid(self.rho_u_logits.float())
+            rho_u = self.max_rho * torch.sigmoid(rho_u_logits)
 
-        return {
+        out = {
             'L': L,
             'sigma': sigma,
             'rho_z': rho_z,
@@ -333,4 +372,18 @@ class HorizonLowRankCovHead(nn.Module):
             'omega_z': omega_z,
             'freq_z_hz': freq_z_hz,
             's_raw': s_raw,
+            'rho_z_logits': rho_z_logits,
+            'rho_u_logits': rho_u_logits,
+            'freq_z_logits': freq_z_logits,
         }
+        if self.use_local_osc:
+            with torch.autocast(device_type=future_features.device.type, enabled=False):
+                freq_u_logits = self.freq_u_logits.float()
+                freq_u_hz = self.freq_max_hz * torch.sigmoid(freq_u_logits)
+                omega_u = (2.0 * math.pi * self.tr_seconds) * freq_u_hz
+            out.update({
+                'omega_u': omega_u,
+                'freq_u_hz': freq_u_hz,
+                'freq_u_logits': freq_u_logits,
+            })
+        return out

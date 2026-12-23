@@ -6,6 +6,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def _valid_horizon_mask(mask: Optional[torch.Tensor], b: int, h: int,
+                        device: torch.device) -> torch.Tensor:
+    if mask is None:
+        return torch.ones((b, h), device=device, dtype=torch.bool)
+    if mask.shape != (b, h):
+        raise ValueError(f'mask 期望 [B={b}, H={h}]，收到 {tuple(mask.shape)}')
+    return mask > 0
+
+
 def spatial_pcc(pred: torch.Tensor, target: torch.Tensor,
                 eps: float = 1e-8) -> torch.Tensor:
     """逐 (样本, 偏移) 的**空间** PCC：在 ROI 维比较两种全脑 pattern。

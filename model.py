@@ -19,8 +19,16 @@ MODEL_ALIASES = dict(features='num_rois',patch_len='tfm_patch_len',dim='tfm_dim'
 
 
 def load_model_config(path=None) -> dict:
-    with open(path or MODEL_CONFIG,encoding='utf-8') as f:
-        return json.load(f)
+    path = Path(path or MODEL_CONFIG)
+    with path.open(encoding='utf-8') as f:
+        config = json.load(f)
+    base = config.pop('extends', None)
+    if base is None:
+        return config
+    resolved = load_model_config(path.parent / base)
+    for section, overrides in config.items():
+        resolved[section] = {**resolved.get(section, {}), **overrides}
+    return resolved
 
 
 def default_data_root(config_path=None) -> Path:
@@ -112,6 +120,10 @@ def verify_checkpoint_contract(args,cfg) -> None:
         expected=config_value(cfg,path)
         actual=getattr(args,key,'<missing>')
         if actual!=expected:mismatches.append(f'{key}: checkpoint={actual!r}, config={expected!r}')
+    # Optional Astra fields are absent from the original registered V8 checkpoints.
+    for key, default in (('use_lcr', False), ('lambda_pls', 0.0), ('use_local_osc', False)):
+        if key not in cfg['probabilistic'] and getattr(args, key, default) != default:
+            mismatches.append(f'{key}: checkpoint={getattr(args, key)!r}, config={default!r}')
     expected=cfg['data_and_split']['conditioning'][args.mode]
     for key,val in expected.items():
         if getattr(args,key,None)!=val:mismatches.append(f'{key}: 角色条件不匹配')

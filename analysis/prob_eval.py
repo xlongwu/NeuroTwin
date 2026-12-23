@@ -35,6 +35,13 @@ from train.forecast_metrics import (
 )
 from train.optim import read_checkpoint
 from train.prob_losses import compute_probabilistic_horizon_metrics
+from train.paired_horizon import paired_horizon_log_scores, paired_horizon_metrics
+from models.temporal_calibration import (
+    FIT_LAGS,
+    HELD_OUT_LAGS,
+    SharedDampingForecast,
+    load_shared_damping_reference,
+)
 from utils.common import split_label
 from utils.condition_schema import ConditionStats, schema_for
 
@@ -225,9 +232,11 @@ def evaluate_cohort_arrays(
     num_samples: int,
     sample_seed: int,
     save_arrays: bool = False,
+    include_pls: bool = False,
 ) -> dict:
     """在单个队列（HC 或 MDD）上运行固定 S=24 概率推理与全量信号/网络/概率评估。"""
     model.eval()
+    include_pls = include_pls or getattr(args, 'use_lcr', False) or getattr(args, 'lambda_pls', 0.0) > 0
     amp = device.type == 'cuda' and bool(getattr(args, 'amp', False))
     gen = torch.Generator(device=device).manual_seed(int(sample_seed))
     tr_seconds = float(getattr(args, 'tr_seconds', 2.0))
@@ -276,9 +285,14 @@ def evaluate_cohort_arrays(
             samples, target, mask, history_tail,
             tr_seconds=tr_seconds, dfc_window=dfc_window, dfc_stride=dfc_stride,
         )
+        from analysis.astra_analysis_utils import sample_psd_fc_metrics
+        net_samp.update(sample_psd_fc_metrics(samples, target, mask))
         prob_h, prob_s = compute_probabilistic_horizon_metrics(
             mu, aux['L'], aux['sigma'], samples, target, mask
         )
+        if include_pls:
+            scores = paired_horizon_log_scores(mu, target, aux, mask, lags=FIT_LAGS + HELD_OUT_LAGS)
+            prob_s.update(paired_horizon_metrics(*scores))
 
         for k, v in stages.items():
             stage_buf[k].append(v.cpu().numpy())
@@ -374,6 +388,7 @@ def evaluate_cohort_arrays(
     )
     rho_z, rho_u = model.cov_head.rho_values()
     freq_z = model.cov_head.freq_values()
+    freq_u = model.cov_head.local_freq_values()
 
     arrays_out = None
     if raw_arrays is not None:
@@ -399,6 +414,7 @@ def evaluate_cohort_arrays(
         'rho_z_mean': float(rho_z.mean().cpu()),
         'rho_u_mean': float(rho_u.mean().cpu()),
         'freq_z_mean_hz': float(freq_z.mean().cpu()) if freq_z is not None else None,
+        'freq_u_mean_hz': float(freq_u.mean().cpu()) if freq_u is not None else None,
         'example_traj': example_traj,
         'raw_arrays': arrays_out,
     }
@@ -463,12 +479,22 @@ def _write_paired_comparison(
          baseline['stage_arrays']['mae'][:, H32_STAGE_LABELS.index('H1_8')]),
         ('mae_h1_32', primary['stage_arrays']['mae'][:, H32_STAGE_LABELS.index('H1_32')],
          baseline['stage_arrays']['mae'][:, H32_STAGE_LABELS.index('H1_32')]),
+        ('rmse_h1_32', primary['stage_arrays']['rmse'][:, H32_STAGE_LABELS.index('H1_32')],
+         baseline['stage_arrays']['rmse'][:, H32_STAGE_LABELS.index('H1_32')]),
+        ('temporal_pcc_h1_32', primary['stage_arrays']['temporal_pcc'][:, H32_STAGE_LABELS.index('H1_32')],
+         baseline['stage_arrays']['temporal_pcc'][:, H32_STAGE_LABELS.index('H1_32')]),
+        ('fc_pcc_h1_32', primary['stage_arrays']['fc_pcc'][:, H32_STAGE_LABELS.index('H1_32')],
+         baseline['stage_arrays']['fc_pcc'][:, H32_STAGE_LABELS.index('H1_32')]),
+        ('psd_shape_pcc_h1_32', primary['stage_arrays']['psd_shape_pcc'][:, H32_STAGE_LABELS.index('H1_32')],
+         baseline['stage_arrays']['psd_shape_pcc'][:, H32_STAGE_LABELS.index('H1_32')]),
         ('fc64_pcc', primary['net_arrays']['fc64_pcc'], baseline['net_arrays']['fc64_pcc']),
         ('dfc_pattern_pcc', primary['net_arrays']['dfc_pattern_pcc'], baseline['net_arrays']['dfc_pattern_pcc']),
         ('dfc_variability_ratio', primary['net_arrays']['dfc_variability_ratio'],
          baseline['net_arrays']['dfc_variability_ratio']),
         ('nll', np.nanmean(primary['prob_h_arrays']['nll'], axis=1),
          np.nanmean(baseline['prob_h_arrays']['nll'], axis=1)),
+        ('crps', np.nanmean(primary['prob_h_arrays']['crps'], axis=1),
+         np.nanmean(baseline['prob_h_arrays']['crps'], axis=1)),
         ('energy_score', np.nanmean(primary['prob_h_arrays']['energy_score'], axis=1),
          np.nanmean(baseline['prob_h_arrays']['energy_score'], axis=1)),
         ('variogram_score', primary['prob_s_arrays']['variogram_score'],
@@ -483,16 +509,21 @@ def _write_paired_comparison(
          np.nanmean(baseline['prob_h_arrays']['width_90'], axis=1)),
     ]
     for net_key in (
+        'sample_fc32_pcc',
         'sample_fc64_pcc',
         'sample_dfc_pattern_pcc',
         'sample_dfc_variability_ratio',
         'sample_band_slow4_error',
         'sample_band_slow5_error',
+        'sample_psd_shape_pcc_h1_32',
         'sample_psd_shape_pcc_h17_32',
         'sample_std_ratio_h17_32',
     ):
         if net_key in primary['net_arrays'] and net_key in baseline['net_arrays']:
             candidates.append((net_key, primary['net_arrays'][net_key], baseline['net_arrays'][net_key]))
+    for key in ('pls_fit', 'pls_heldout', *(f'pls_lag{d}' for d in FIT_LAGS + HELD_OUT_LAGS)):
+        if key in primary['prob_s_arrays'] and key in baseline['prob_s_arrays']:
+            candidates.append((key, primary['prob_s_arrays'][key], baseline['prob_s_arrays'][key]))
     if 'residual_acf1_error' in primary['prob_s_arrays'] and 'residual_acf1_error' in baseline['prob_s_arrays']:
         candidates.append((
             'residual_acf1_error',
@@ -687,8 +718,9 @@ def _write_markdown_report(path: Path, summary: dict) -> None:
         '- 波形级数据增强：关闭；聚合口径：先按锚点计算，再在被试内求均值，最后跨被试等权汇总。',
     ]
     for q, ident in proto.get('checkpoints', {}).items():
+        cal_info = f"，校准参考：`{ident['cal_ref']}`（`{ident['cal_key']}`, `alpha={ident['cal_alpha']}`）" if ident.get('cal_ref') else ''
         lines.append(
-            f"- `{q}` 权重：`{ident['path']}`（SHA256：`{ident['sha256']}`，划分哈希：`{ident['split_hash']}`）"
+            f"- `{q}` 权重：`{ident['path']}`（SHA256：`{ident['sha256']}`，划分哈希：`{ident['split_hash']}`{cal_info}）"
         )
     lines.extend([
         '',
@@ -734,6 +766,12 @@ def evaluate_two_stage_probabilistic(
     device=None,
     save_arrays: bool = False,
     data_root: Optional[str] = None,
+    include_pls: bool = False,
+    hc_cal_ref: Optional[str | Path] = None,
+    mdd_cal_ref: Optional[str | Path] = None,
+    hc_cal_key: str = 'HC-train',
+    mdd_cal_key: str = 'MDD-train',
+    cal_alpha: float = 0.0,
 ) -> dict:
     """统一评估两阶段（HC pretrain / MDD finetune）概率模型并按正式目录规范落盘交付物。"""
     cohort_ckpts = {}
@@ -764,6 +802,7 @@ def evaluate_two_stage_probabilistic(
     eff_seed = None
     cov_rank = None
 
+    cal_refs = {'HC': (hc_cal_ref, hc_cal_key), 'MDD': (mdd_cal_ref, mdd_cal_key)}
     for q, path in cohort_ckpts.items():
         model, args, bundle, cfg = _load_prob_checkpoint(path, dev)
         expected_mode = 'pretrain' if q == 'HC' else 'finetune'
@@ -777,8 +816,27 @@ def evaluate_two_stage_probabilistic(
         cov_rank = int(model.cov_rank)
 
         sha = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        cal_path, cal_key = cal_refs[q]
+        if cal_path:
+            calibrator = load_shared_damping_reference(
+                cal_path,
+                ref_key=cal_key,
+                alpha=cal_alpha,
+                enabled=True,
+                model=model,
+                expected_sha256=sha,
+                expected_split_hash=bundle.get('split_hash'),
+            )
+            model = SharedDampingForecast(model, calibrator, verify_binding=False).to(dev).eval()
         loaded[q] = (model, args, bundle, cfg)
-        ckpt_identities[q] = {'path': str(path), 'sha256': sha, 'split_hash': bundle.get('split_hash')}
+        ckpt_identities[q] = {
+            'path': str(path),
+            'sha256': sha,
+            'split_hash': bundle.get('split_hash'),
+            'cal_ref': str(cal_path) if cal_path else None,
+            'cal_key': cal_key if cal_path else None,
+            'cal_alpha': float(cal_alpha) if cal_path else None,
+        }
         ident_rows.append({
             '队列': q,
             '模型名称': str(getattr(args, 'name', '') or f'正式概率_{q}'),
@@ -787,6 +845,11 @@ def evaluate_two_stage_probabilistic(
             '权重路径': str(path),
             '权重SHA256': sha,
             'cov_rank': cov_rank,
+            'LCR': getattr(args, 'use_lcr', False),
+            'lambda_pls': getattr(args, 'lambda_pls', 0.0),
+            '校准参考': str(cal_path) if cal_path else '',
+            '校准键': cal_key if cal_path else '',
+            'cal_alpha': float(cal_alpha) if cal_path else float('nan'),
             '采样数S': eff_samples,
             '采样种子': eff_seed,
             'split_hash': bundle.get('split_hash'),
@@ -794,6 +857,8 @@ def evaluate_two_stage_probabilistic(
         })
     pd.DataFrame(ident_rows).to_csv(tables_dir / '模型与协议身份.csv', index=False, encoding='utf-8-sig')
 
+    include_pls = include_pls or any(getattr(args, 'use_lcr', False) or getattr(args, 'lambda_pls', 0.0) > 0
+                                     for _, args, _, _ in loaded.values())
     all_reports = {}
     for sp in splits:
         sp_label = split_label(sp)
@@ -805,6 +870,7 @@ def evaluate_two_stage_probabilistic(
             res = evaluate_cohort_arrays(
                 model, loader, dev, args,
                 num_samples=eff_samples, sample_seed=eff_seed, save_arrays=save_arrays,
+                include_pls=include_pls,
             )
             sp_results[q] = res
             _write_cohort_tables(tables_dir, q_tag, res)
@@ -827,6 +893,7 @@ def evaluate_two_stage_probabilistic(
                 cmp_res = evaluate_cohort_arrays(
                     cmp_model, cmp_loader, dev, cmp_args,
                     num_samples=eff_samples, sample_seed=eff_seed, save_arrays=False,
+                    include_pls=include_pls,
                 )
                 primary_label = str(getattr(args, 'name', '') or 'primary')
                 cmp_label = str(getattr(cmp_args, 'name', '') or 'baseline')
@@ -845,6 +912,7 @@ def evaluate_two_stage_probabilistic(
                 'rho_z_mean': r['rho_z_mean'],
                 'rho_u_mean': r['rho_u_mean'],
                 'freq_z_mean_hz': r['freq_z_mean_hz'],
+                'freq_u_mean_hz': r.get('freq_u_mean_hz'),
                 'signal_summary': r['signal_summary'],
                 'network_summary': r['network_summary'],
                 'prob_summary': r['prob_summary'],
@@ -859,6 +927,7 @@ def evaluate_two_stage_probabilistic(
             'cov_rank': cov_rank,
             'num_samples': eff_samples,
             'sample_seed': eff_seed,
+            'include_pls': include_pls,
             'checkpoints': ckpt_identities,
             'splits': list(splits),
             'queues': list(cohort_ckpts.keys()),
@@ -886,6 +955,12 @@ def main():
     parser.add_argument('--data_root', default='')
     parser.add_argument('--device', default='')
     parser.add_argument('--save_arrays', action='store_true')
+    parser.add_argument('--include_pls', action='store_true', help='对 V8 等基线也计算拟合和留出 lag 的 PLS')
+    parser.add_argument('--hc_cal_ref', default='', help='HC 权重绑定的 A-E3-Cal 固定训练参考 JSON')
+    parser.add_argument('--mdd_cal_ref', default='', help='MDD 权重绑定的 A-E3-Cal 固定训练参考 JSON')
+    parser.add_argument('--hc_cal_key', default='HC-train', help='HC 参考向量键')
+    parser.add_argument('--mdd_cal_key', default='MDD-train', help='MDD 参考向量键')
+    parser.add_argument('--cal_alpha', type=float, default=0.0, help='remove_mean_neg 校准强度 alpha (0.0=完全去除训练负均值)')
     ns = parser.parse_args()
 
     splits = tuple(s.strip() for s in ns.splits.split(',') if s.strip())
@@ -904,6 +979,12 @@ def main():
         device=ns.device or None,
         save_arrays=ns.save_arrays,
         data_root=ns.data_root or None,
+        include_pls=ns.include_pls,
+        hc_cal_ref=ns.hc_cal_ref or None,
+        mdd_cal_ref=ns.mdd_cal_ref or None,
+        hc_cal_key=ns.hc_cal_key,
+        mdd_cal_key=ns.mdd_cal_key,
+        cal_alpha=ns.cal_alpha,
     )
     print(json.dumps(res['protocol'], ensure_ascii=False, indent=2))
 
