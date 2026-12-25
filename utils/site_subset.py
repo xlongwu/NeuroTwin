@@ -5,7 +5,7 @@
   ``废弃方案与文件/代码/utils/site_stratified_split.py`` 的解析规则同源；被试清单从
   ``Raw/<group>/ROISignals_*.mat`` 枚举（与 raw 数据集同一队列口径）。
 - **计数表**（``--emit-count-table``）：全队列 site×group 计数与人口学有效数，
-  写 ``data/splits/site_count_table.csv`` + ``.json``，供 V2 人工核对解析规则；
+  写 ``data/splits/site_count_table.csv`` + ``.json``，供人工核对站点解析规则；
   若计数表证据显示中间段才是站点码，以证据修正本模块并记录，重跑只影响
   匹配产物，不污染上游缓存。
 - **匹配**（``--match``）：保留 HC/MDD 人数均 ≥ ``--min_per_group`` 的站点；
@@ -158,7 +158,7 @@ def build_matched_subset(hc_ids: Sequence[str], mdd_ids: Sequence[str],
                          hc_demo: Dict[str, Dict[str, float]],
                          mdd_demo: Dict[str, Dict[str, float]],
                          min_per_group: int = 10, caliper: float = 5.0) -> dict:
-    """按 v2 §4 规则构建匹配子集（详见模块 docstring）。"""
+    """按站点分层与 1:1 匹配规则构建匹配子集（详见模块 docstring）。"""
     counts = build_site_counts(hc_ids, mdd_ids, hc_demo, mdd_demo,
                                min_per_group=min_per_group)
     kept_sites = [r['site'] for r in counts if r['keep']]
@@ -220,7 +220,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument('--caliper', type=float, default=5.0,
                     help='Age 匹配卡钳（± 岁，默认 5）')
     ap.add_argument('--emit-count-table', action='store_true',
-                    help='产出 site×group 计数表（V2 人工核对用）')
+                    help='产出 site×group 计数表（人工核对站点解析规则用）')
     ap.add_argument('--match', action='store_true',
                     help='构建站点匹配子集 site_matched_subset.json')
     ns = ap.parse_args(argv)

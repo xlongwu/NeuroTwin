@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 唯一训练入口，默认使用 configs/neurotwin.json（V8）；传入 CONFIG=configs/experiments/neurotwin_v9.json 可训练 V9。
+# 唯一训练入口，默认使用 configs/neurotwin.json（基础概率基线）；传入 CONFIG=configs/experiments/local_osc_calibrated.json 可训练局域复振子与共享阻尼校准方案。
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

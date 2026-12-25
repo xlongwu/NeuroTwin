@@ -221,7 +221,7 @@ def test_hc_mdd_transfer_strict_probabilistic_only_and_rejects_missing_params(tm
 def test_incomplete_or_old_structure_checkpoint_is_rejected(tmp_path):
     old_path = tmp_path / 'old_v7.pt'
     torch.save(dict(arch_version=7, state_dict={}, config={}), old_path)
-    with pytest.raises(ValueError, match='仅支持当前V2权重格式'):
+    with pytest.raises(ValueError, match='仅支持当前架构版本权重格式'):
         optim.read_checkpoint(old_path)
 
     incomplete_path = tmp_path / 'incomplete_v8.pt'

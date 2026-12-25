@@ -285,7 +285,7 @@ def evaluate_cohort_arrays(
             samples, target, mask, history_tail,
             tr_seconds=tr_seconds, dfc_window=dfc_window, dfc_stride=dfc_stride,
         )
-        from analysis.astra_analysis_utils import sample_psd_fc_metrics
+        from analysis.temporal_coupling_utils import sample_psd_fc_metrics
         net_samp.update(sample_psd_fc_metrics(samples, target, mask))
         prob_h, prob_s = compute_probabilistic_horizon_metrics(
             mu, aux['L'], aux['sigma'], samples, target, mask
@@ -955,9 +955,9 @@ def main():
     parser.add_argument('--data_root', default='')
     parser.add_argument('--device', default='')
     parser.add_argument('--save_arrays', action='store_true')
-    parser.add_argument('--include_pls', action='store_true', help='对 V8 等基线也计算拟合和留出 lag 的 PLS')
-    parser.add_argument('--hc_cal_ref', default='', help='HC 权重绑定的 A-E3-Cal 固定训练参考 JSON')
-    parser.add_argument('--mdd_cal_ref', default='', help='MDD 权重绑定的 A-E3-Cal 固定训练参考 JSON')
+    parser.add_argument('--include_pls', action='store_true', help='对基础概率基线等模型也计算拟合和留出 lag 的 PLS')
+    parser.add_argument('--hc_cal_ref', default='', help='HC 权重绑定的固定训练参考共享阻尼校准 JSON')
+    parser.add_argument('--mdd_cal_ref', default='', help='MDD 权重绑定的固定训练参考共享阻尼校准 JSON')
     parser.add_argument('--hc_cal_key', default='HC-train', help='HC 参考向量键')
     parser.add_argument('--mdd_cal_key', default='MDD-train', help='MDD 参考向量键')
     parser.add_argument('--cal_alpha', type=float, default=0.0, help='remove_mean_neg 校准强度 alpha (0.0=完全去除训练负均值)')

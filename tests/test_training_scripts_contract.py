@@ -34,23 +34,27 @@ def test_pretrain_and_finetune_scripts_share_the_formal_config(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which('bash') is None, reason='当前环境未安装 bash，跳过 .sh 脚本契约测试')
-def test_training_scripts_support_v9_config_env(tmp_path):
-    capture=tmp_path/'argv_v9.txt'
+def test_training_scripts_support_calibrated_config_env(tmp_path):
+    capture=tmp_path/'argv_calibrated.txt'
     fake=tmp_path/'python.sh'
     fake.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "${CAPTURE:?}"\n')
     fake.chmod(0o755)
-    v9_cfg='configs/experiments/neurotwin_v9.json'
+    cal_cfg='configs/experiments/local_osc_calibrated.json'
     for mode in ('pretrain','finetune'):
         env=os.environ.copy();env.update(PYTHON=str(fake),CAPTURE=str(capture),
-            CONFIG=v9_cfg,DEVICE='cpu',DATA_ROOT=str(tmp_path/'data'))
+            CONFIG=cal_cfg,DEVICE='cpu',DATA_ROOT=str(tmp_path/'data'))
         result=subprocess.run(['bash',str(ROOT/'scripts'/f'{mode}.sh')],cwd=ROOT,env=env,capture_output=True,text=True)
         assert result.returncode==0,result.stderr
         tokens=capture.read_text().splitlines();index=tokens.index('main.py')
         args=parse_args(tokens[index+1:])
-        assert args.config==v9_cfg and args.mode==mode
+        assert args.config==cal_cfg and args.mode==mode
         assert args.use_local_osc is True and args.use_lcr is False
         assert args.lambda_pls==0.5 and args.local_freq_init_hz==0.045
         assert args.checkpoint_dir=='checkpoints/NeuroTwin_V9'
+    # Also verify legacy config path alias remains loadable for backward compatibility
+    legacy_cfg = load_model_config('configs/experiments/neurotwin_v9.json')
+    current_cfg = load_model_config(cal_cfg)
+    assert legacy_cfg == current_cfg
 
 
 def test_finetune_defaults_to_pretrain_hc_weight():

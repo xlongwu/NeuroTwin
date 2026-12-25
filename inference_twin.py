@@ -170,7 +170,7 @@ class TwinSession:
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config',default='',help='配置 JSON（默认 configs/neurotwin.json；V9 可传 configs/experiments/neurotwin_v9.json）')
+    parser.add_argument('--config',default='',help='配置 JSON（默认 configs/neurotwin.json；局域复振子与共享阻尼校准版可传 configs/experiments/local_osc_calibrated.json）')
     parser.add_argument('--checkpoint',default='')
     parser.add_argument('--mode',choices=['pretrain','finetune'],default='finetune')
     parser.add_argument('--raw',required=True)

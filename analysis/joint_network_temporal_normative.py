@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Task B: Q3 joint network-temporal dynamics analysis for A-E3 (CPU-only, cached features).
+"""Joint network-temporal dynamics normative analysis for the local-oscillator model (CPU-only, cached features).
 
 Examines the four focal MDD normative deviations:
   1. lag 1 DeltaPLS normative z-score
@@ -29,8 +29,8 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.astra_analysis_utils import align_metadata, load_metadata
-from analysis.astra_normative_perturbation import (
+from analysis.temporal_coupling_utils import align_metadata, load_metadata
+from analysis.normative_perturbation_suite import (
     ALL_LAGS, NETWORK_ORDER, _collect_subject_means, _design_fd, bh_fdr, fit_reference, normative_z,
 )
 
@@ -296,7 +296,8 @@ def _make_figure(out_pdf: Path, corr_df: pd.DataFrame, net_df: pd.DataFrame, dia
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--e3_out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
+    parser.add_argument('--local_osc_dir', '--e3_out_dir', dest='local_osc_dir', type=Path,
+                        default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/Q3网络与时间动力学联合分析'))
     args = parser.parse_args()
@@ -307,7 +308,7 @@ def main():
     for d in (tables, figs, notes):
         d.mkdir(parents=True, exist_ok=True)
 
-    df, Z_svr, rois, nets = _load_norm_z_df(args.e3_out_dir, Path(args.data_root))
+    df, Z_svr, rois, nets = _load_norm_z_df(args.local_osc_dir, Path(args.data_root))
     sites = df['Site'].astype(str).to_numpy()
     site_dummies = pd.get_dummies(df['Site'].astype(str), drop_first=True, dtype=float).to_numpy()
     cov_X = np.column_stack([

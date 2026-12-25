@@ -1,5 +1,5 @@
 # coding=utf-8
-"""NeuroTwin-TFM 主干模块（借鉴 TimesFM-3 的多变量时序设计，方案 §4–§7 / §30 V1）。
+"""NeuroTwin-TFM 主干模块（借鉴 TimesFM-3 的多变量时序设计，含因果时间与有符号图引导 ROI 注意力）。
 
 核心思想（方案 §3）：TimesFM 的 Variate ⟺ 脑 ROI，Temporal Attention ⟺ ROI 内时间
 动力学，Variate Attention ⟺ ROI 间脑网络交互。本文件实现四个构件：

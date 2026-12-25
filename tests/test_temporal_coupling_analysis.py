@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Unit checks for Astra analysis helpers (no checkpoint or data needed)."""
+"""Unit checks for temporal coupling & perturbation analysis helpers (no checkpoint or data needed)."""
 from __future__ import annotations
 
 import math
@@ -7,8 +7,8 @@ import math
 import numpy as np
 import torch
 
-from analysis.astra_analysis_utils import delta_pls_from_scores, lcr_arm_loadings
-from analysis.astra_normative_perturbation import perturb_history_fixed
+from analysis.temporal_coupling_utils import delta_pls_from_scores, lcr_arm_loadings
+from analysis.normative_perturbation_suite import perturb_history_fixed
 
 
 def _synthetic_cov(b=2, h=4, f=5, r=2):

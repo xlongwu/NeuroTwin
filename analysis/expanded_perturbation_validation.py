@@ -1,7 +1,7 @@
 # coding=utf-8
-"""T6: Finite expanded Q4 validation (32 HC + 32 MDD fixed test subjects x 8 anchors).
+"""Finite expanded Q4 perturbation validation (32 HC + 32 MDD fixed test subjects x 8 anchors).
 
-Compares ONLY A-E1 (reliability control) vs A-E3-Cal (final model, Seed-0):
+Compares the PLS-only reliability control against the calibrated local-oscillator model:
   - Subject selection: deterministic site-stratified round-robin on fixed test split
     (NEVER uses any model output or prediction quality).
   - Q4.1: all 428 conditions (ROI / NET / BAND Slow-4/5 / PHASE); computes
@@ -33,8 +33,8 @@ from scipy import stats
 from tqdm import tqdm
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.astra_analysis_utils import VIEW_DEMO, VIEW_FULL, align_metadata, load_metadata, mapped_cond
-from analysis.astra_normative_perturbation import (
+from analysis.temporal_coupling_utils import VIEW_DEMO, VIEW_FULL, align_metadata, load_metadata, mapped_cond
+from analysis.normative_perturbation_suite import (
     NETWORK_ORDER,
     _apply_impulse_last_frame,
     _base_cov_forward,
@@ -47,8 +47,8 @@ from analysis.astra_normative_perturbation import (
     fixed_revin,
     perturb_history_fixed,
 )
-from analysis.e3_d_rho_val_scan import _batch_param
-from analysis.e3_q4_fair_comparison import _eval_manifold, _load_manifold_train
+from analysis.shared_damping_val_scan import _batch_param
+from analysis.perturbation_model_comparison import _eval_manifold, _load_manifold_train
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
 from analysis.prob_eval import _bh_fdr, _build_cohort_loader_for_ckpt, _load_prob_checkpoint
 from main import forecast_batch
@@ -303,13 +303,19 @@ def run_q42_model(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--n_subjects', type=int, default=32)
-    parser.add_argument('--e1_hc', default='checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt')
-    parser.add_argument('--e1_mdd', default='checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt')
-    parser.add_argument('--e3_hc', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--pls_hc', '--e1_hc', dest='pls_hc',
+                        default='checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt')
+    parser.add_argument('--pls_mdd', '--e1_mdd', dest='pls_mdd',
+                        default='checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt')
+    parser.add_argument('--local_osc_hc', '--e3_hc', dest='local_osc_hc',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--local_osc_mdd', '--e3_mdd', dest='local_osc_mdd',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--cal_ref', default='checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json')
-    parser.add_argument('--e1_dir', type=Path, default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
-    parser.add_argument('--e3_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
+    parser.add_argument('--pls_dir', '--e1_dir', dest='pls_dir', type=Path,
+                        default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
+    parser.add_argument('--local_osc_dir', '--e3_dir', dest='local_osc_dir', type=Path,
+                        default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/NeuroTwin_V9_最终验证/扰动响应验证'))
     parser.add_argument('--device', default='cuda:1')
@@ -330,7 +336,7 @@ def main():
     # Deterministic site-stratified selection using ONLY test split IDs + metadata
     selected = {}
     proto = {'n_subjects_per_cohort': args.n_subjects, 'selection': 'site-stratified round-robin (model-agnostic)', 'cohorts': {}}
-    for cohort, ckpt in (('HC', args.e3_hc), ('MDD', args.e3_mdd)):
+    for cohort, ckpt in (('HC', args.local_osc_hc), ('MDD', args.local_osc_mdd)):
         _, margs, bundle, _ = _load_prob_checkpoint(ckpt, torch.device('cpu'))
         loader, _, split_h = _build_cohort_loader_for_ckpt(margs, bundle, 'test', args.data_root)
         sids = []
@@ -350,16 +356,16 @@ def main():
     shift_mdd = _cal_shift_tensor(args.cal_ref, 'MDD-train', device)
 
     # Load manifold training references (exact same HC-train fit used in prior Q4 audit)
-    X_tr_e1 = _load_manifold_train(args.e1_dir, nets)
-    X_tr_e3_raw = _load_manifold_train(args.e3_dir, nets)
-    # Exact calibrated HC-train manifold (both OscRho_mean AND DeltaPLS_1 under A-E3-Cal!)
-    from analysis.e3_cal_q3_audit import extract_cal_analytic_delta_pls
+    X_tr_e1 = _load_manifold_train(args.pls_dir, nets)
+    X_tr_e3_raw = _load_manifold_train(args.local_osc_dir, nets)
+    # Exact calibrated HC-train manifold (both OscRho_mean AND DeltaPLS_1 under calibrated model!)
+    from analysis.calibrated_normative_audit import extract_cal_analytic_delta_pls
     from main import build_data_loader
     from model import resolve_checkpoint_data_paths
     from utils.condition_schema import ConditionStats, schema_for
     cal_q3_json = json.loads(Path(args.cal_ref).read_text(encoding='utf-8'))
     mu_neg_hc = cal_q3_json['参考向量']['HC-train']['mu_neg']
-    hc_model_tr, hc_args_tr, hc_bundle_tr, _ = _load_prob_checkpoint(args.e3_hc, device)
+    hc_model_tr, hc_args_tr, hc_bundle_tr, _ = _load_prob_checkpoint(args.local_osc_hc, device)
     resolve_checkpoint_data_paths(hc_args_tr, data_root=args.data_root)
     hc_owner_tr = build_data_loader(
         hc_args_tr,
@@ -385,8 +391,8 @@ def main():
     q42_cond_frames = []
 
     for cohort, e1_c, e3_c, sh_own, view in (
-        ('HC', args.e1_hc, args.e3_hc, shift_hc, VIEW_DEMO),
-        ('MDD', args.e1_mdd, args.e3_mdd, shift_mdd, VIEW_FULL),
+        ('HC', args.pls_hc, args.local_osc_hc, shift_hc, VIEW_DEMO),
+        ('MDD', args.pls_mdd, args.local_osc_mdd, shift_mdd, VIEW_FULL),
     ):
         keep = set(selected[cohort])
         # Build subset tensors once for Q4.1 (own weight)
@@ -400,10 +406,10 @@ def main():
             q41_frames.extend([df_e1, df_cal])
 
         # Q4.2 under HC weight + HC-train ref (unified normative manifold)
-        _, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.e3_hc, torch.device('cpu'))
+        _, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.local_osc_hc, torch.device('cpu'))
         x_q, t_q, m_q, c_q, s_q = _collect_subset_tensors(ldr, own, hc_args, hc_bundle, VIEW_DEMO, keep, device)
-        b_e1, n_e1, p_e1 = run_q42_model('A-E1', args.e1_hc, x_q, t_q, m_q, c_q, s_q, None, atlas, device, cohort)
-        b_cal, n_cal, p_cal = run_q42_model('A-E3-Cal', args.e3_hc, x_q, t_q, m_q, c_q, s_q, shift_hc, atlas, device, cohort)
+        b_e1, n_e1, p_e1 = run_q42_model('A-E1', args.pls_hc, x_q, t_q, m_q, c_q, s_q, None, atlas, device, cohort)
+        b_cal, n_cal, p_cal = run_q42_model('A-E3-Cal', args.local_osc_hc, x_q, t_q, m_q, c_q, s_q, shift_hc, atlas, device, cohort)
 
         for dim_label, dim_idx in (('9维(主)', list(range(9))), ('10维(敏感)', list(range(10)))):
             for mname, Xtr, bf, pf, nm in (
@@ -482,7 +488,7 @@ def main():
     ax.legend(fontsize=8.2)
     fig.savefig(figs / '图1_Q4有限扩样验证.pdf', format='pdf', bbox_inches='tight')
     plt.close(fig)
-    print(f'T6 Q4 expanded validation complete -> {args.out_dir}', flush=True)
+    print(f'Expanded Q4 perturbation validation complete -> {args.out_dir}', flush=True)
 
 
 if __name__ == '__main__':

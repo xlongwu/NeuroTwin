@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Astra Q2.1 群体均值替换、Q3 常模偏离与 Q4 扰动/常模流形分析。
+"""Q2.1 群体均值替换、Q3 常模偏离与 Q4 扰动/常模流形分析。
 
 所有拟合只在 HC-train 上完成；独立 test 冻结评估。所有表格脱敏，
 不写入被试 ID 或原始临床值。
@@ -22,14 +22,14 @@ import pandas as pd
 from scipy import stats
 import torch
 
-from analysis.astra_analysis_utils import (
-    ALL_LAGS, ASTRA_EXPECTED_SHA, DEFAULT_OUT, SAMPLE_SEED,
+from analysis.temporal_coupling_utils import (
+    ALL_LAGS, LOCAL_OSC_EXPECTED_SHA, DEFAULT_OUT, SAMPLE_SEED,
     VIEW_DEMO, VIEW_FULL, align_metadata, as_batch_param_tensor, capture_cov_input,
     condition_stats_for, cov_dict_from_aux, lcr_arm_loadings, load_args_bundle, load_metadata,
     load_prob_checkpoint, make_loader, mapped_cond, resolve_data_root, sample_seed_for,
     sha256_file, view_for_source,
 )
-from analysis.astra_mechanism_audit import ARMS, _agg_by_subject, _merge_cell, _triu_edges
+from analysis.temporal_coupling_audit import ARMS, _agg_by_subject, _merge_cell, _triu_edges
 from analysis.interpretability import check_metadata, dump, fixed_revin, load_npz, save_npz
 from analysis.mechanistic_features import raw_phase_hook, woodbury_decomposition
 from analysis.pathology_dynamics import (
@@ -290,8 +290,8 @@ def run_counterfactual(ns) -> None:
     notes.mkdir(parents=True, exist_ok=True)
     cf_root.mkdir(parents=True, exist_ok=True)
     cells = {
-        'HC': {'checkpoint': ns.astra_hc_ckpt, 'source_cohort': 'HC', 'target_cohort': 'HC'},
-        'MDD': {'checkpoint': ns.astra_mdd_ckpt, 'source_cohort': 'MDD', 'target_cohort': 'MDD'},
+        'HC': {'checkpoint': ns.hc_ckpt, 'source_cohort': 'HC', 'target_cohort': 'HC'},
+        'MDD': {'checkpoint': ns.mdd_ckpt, 'source_cohort': 'MDD', 'target_cohort': 'MDD'},
     }
     cf_rows = []
     for queue, spec in cells.items():
@@ -1205,7 +1205,7 @@ def run_normative(ns) -> None:
 
     # ---- LCR 系数对照（仅 LCR 权重写入对照值；E1 无 LCR 时留空）----
     lcr_rows = []
-    for queue, ckpt in (('HC', ns.astra_hc_ckpt), ('MDD', ns.astra_mdd_ckpt)):
+    for queue, ckpt in (('HC', ns.hc_ckpt), ('MDD', ns.mdd_ckpt)):
         raw = torch.load(ckpt, map_location='cpu', weights_only=True)
         coeff = raw['state_dict'].get('temporal_calibrator.coefficients')
         if coeff is None:
@@ -1765,8 +1765,8 @@ def run_q4_perturb(ns) -> None:
     perturb_root = out_dir / '中间产物' / '扰动'
     perturb_root.mkdir(parents=True, exist_ok=True)
     spec = {
-        'HC': {'checkpoint': ns.astra_hc_ckpt, 'source_cohort': 'HC', 'target_cohort': 'HC'},
-        'MDD': {'checkpoint': ns.astra_mdd_ckpt, 'source_cohort': 'MDD', 'target_cohort': 'MDD'},
+        'HC': {'checkpoint': ns.hc_ckpt, 'source_cohort': 'HC', 'target_cohort': 'HC'},
+        'MDD': {'checkpoint': ns.mdd_ckpt, 'source_cohort': 'MDD', 'target_cohort': 'MDD'},
     }
     for queue, qspec in spec.items():
         cell_dir = perturb_root / f'{qspec["source_cohort"]}权重_{qspec["target_cohort"]}'
@@ -2344,9 +2344,9 @@ def run_q4_manifold(ns) -> None:
         cell_dir.mkdir(parents=True, exist_ok=True)
         meta_file = cell_dir / '身份.json'
         device = torch.device('cpu')
-        model, args, bundle = load_prob_checkpoint(ns.astra_hc_ckpt, device)
+        model, args, bundle = load_prob_checkpoint(ns.hc_ckpt, device)
         if target == 'MDD':
-            load_args, load_bundle = load_args_bundle(ns.astra_mdd_ckpt)
+            load_args, load_bundle = load_args_bundle(ns.mdd_ckpt)
         else:
             load_args, load_bundle = args, bundle
         loader, owner, _ = make_loader(load_args, load_bundle, 'test', data_root, int(ns.batch_size))
@@ -2394,7 +2394,7 @@ def run_q4_manifold(ns) -> None:
                     pass
                 out_path.unlink()
             q42_tasks.append({
-                'base_path': str(base_subset_path), 'checkpoint': ns.astra_hc_ckpt,
+                'base_path': str(base_subset_path), 'checkpoint': ns.hc_ckpt,
                 'out_path': str(out_path), 'conditions': chunk,
                 'networks': networks.tolist(), 'rois': rois.tolist(),
                 'threads': int(ns.threads_per_worker), 'manifold': True,
@@ -2536,8 +2536,10 @@ def main():
         p.add_argument('--data_root', default=None)
         p.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     for p in (p_cf, p_no, p_q4, p_q4s):
-        p.add_argument('--astra_hc_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/HC/pretrain_best.pt'))
-        p.add_argument('--astra_mdd_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/MDD/finetune_best.pt'))
+        p.add_argument('--hc_ckpt', '--astra_hc_ckpt', dest='hc_ckpt',
+                       default=str(ROOT / 'checkpoints/NeuroTwin_V9/HC/pretrain_best.pt'))
+        p.add_argument('--mdd_ckpt', '--astra_mdd_ckpt', dest='mdd_ckpt',
+                       default=str(ROOT / 'checkpoints/NeuroTwin_V9/MDD/finetune_best.pt'))
         p.add_argument('--batch_size', type=int, default=32)
         p.add_argument('--workers', type=int, default=8)
         p.add_argument('--threads_per_worker', type=int, default=8)

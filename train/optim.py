@@ -1,4 +1,4 @@
-"""V2局部解冻、参数分组、AdamW、相对余弦调度与EMA。"""
+"""两阶段局部解冻、参数分组、AdamW、相对余弦调度与 EMA。"""
 from copy import deepcopy
 import hashlib
 import math
@@ -219,7 +219,7 @@ def save_checkpoint(path, model, meta: dict) -> str:
 def read_checkpoint(path) -> dict:
     raw = torch.load(path, map_location='cpu', weights_only=False)
     if not isinstance(raw, dict) or raw.get('arch_version') != ARCH_VERSION:
-        raise ValueError('仅支持当前V2权重格式')
+        raise ValueError(f'仅支持当前架构版本权重格式 (ARCH_VERSION={ARCH_VERSION})')
     if not isinstance(raw.get('state_dict'), dict) or not isinstance(raw.get('config'), dict):
         raise ValueError(f'权重缺少 state_dict/config: {path}')
     required = {
@@ -244,7 +244,7 @@ def read_checkpoint(path) -> dict:
     use_lcr = bool(raw['config'].get('args', {}).get('use_lcr', False))
     lcr = raw['state_dict'].get('temporal_calibrator.coefficients')
     if use_lcr and (not isinstance(lcr, torch.Tensor) or lcr.shape != (3,)):
-        raise ValueError('Astra 权重缺少有效的三维 LCR 系数')
+        raise ValueError('启用 LCR 的权重缺少有效的三维 LCR 系数')
     if not use_lcr and lcr is not None:
         raise ValueError('权重 LCR 参数与配置 use_lcr 不一致')
     use_local_osc = bool(raw['config'].get('args', {}).get('use_local_osc', False))
@@ -252,7 +252,7 @@ def read_checkpoint(path) -> dict:
     num_rois = int(raw['config'].get('args', {}).get('num_rois', 0))
     if use_local_osc and (not isinstance(freq_u, torch.Tensor) or freq_u.ndim != 1
                           or (num_rois > 0 and freq_u.shape != (num_rois,))):
-        raise ValueError('E3 权重缺少有效的 ROI 级局域频率参数 cov_head.freq_u_logits')
+        raise ValueError('启用局域复振子的权重缺少有效的 ROI 级局域频率参数 cov_head.freq_u_logits')
     if not use_local_osc and freq_u is not None:
         raise ValueError('权重局域频率参数与配置 use_local_osc 不一致')
     return raw
@@ -308,7 +308,7 @@ def load_initial_weights(model, path, args) -> dict:
 
 def set_trainability(model, mode: str, encoder_unfrozen: bool,
                      unfreeze_last_layers: int = 2) -> None:
-    """V2仅解冻末尾TFM层及输出模块；条件、预测适配器与概率协方差头始终训练。"""
+    """微调阶段仅解冻末尾 TFM 层及输出模块；条件、预测适配器与概率协方差头始终训练。"""
     inner = getattr(model, '_orig_mod', model)
     if not 0 <= unfreeze_last_layers <= len(inner.blocks):
         raise ValueError('unfreeze_last_layers 必须为有效的末尾层数')

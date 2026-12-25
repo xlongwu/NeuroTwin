@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Task C: Small-sample apples-to-apples Q4 comparison (A-E1 vs A-E3 vs A-E3-Cal).
+"""Small-sample apples-to-apples Q4 perturbation comparison across PLS-only, local-oscillator, and calibrated models.
 
 Keeps the EXACT SAME 4 HC & 4 MDD subjects x 8 anchors, 428 Q4.1 conditions, and
 66 Q4.2 bidirectional perturbations.
@@ -31,8 +31,8 @@ from scipy import stats
 from tqdm import tqdm
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.astra_analysis_utils import VIEW_DEMO, VIEW_FULL, mapped_cond
-from analysis.astra_normative_perturbation import (
+from analysis.temporal_coupling_utils import VIEW_DEMO, VIEW_FULL, mapped_cond
+from analysis.normative_perturbation_suite import (
     NETWORK_ORDER,
     _apply_impulse_last_frame,
     _base_cov_forward,
@@ -45,9 +45,9 @@ from analysis.astra_normative_perturbation import (
     fixed_revin,
     perturb_history_fixed,
 )
-from analysis.e3_cal_q3_audit import extract_cal_analytic_delta_pls
-from analysis.e3_d_rho_val_scan import _batch_param
-from analysis.e3_q4_fair_comparison import _eval_manifold, _load_manifold_train, _load_q42_chunks
+from analysis.calibrated_normative_audit import extract_cal_analytic_delta_pls
+from analysis.shared_damping_val_scan import _batch_param
+from analysis.perturbation_model_comparison import _eval_manifold, _load_manifold_train, _load_q42_chunks
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
 from analysis.prob_eval import _build_cohort_loader_for_ckpt, _load_prob_checkpoint
 from main import build_data_loader
@@ -311,10 +311,14 @@ def _make_figure(out_pdf: Path, q41_dc_df: pd.DataFrame, q42_sum_df: pd.DataFram
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cal_json', type=Path, default=Path('checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json'))
-    parser.add_argument('--e1_dir', type=Path, default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
-    parser.add_argument('--e3_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--pls_only_dir', '--e1_dir', dest='pls_only_dir', type=Path,
+                        default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
+    parser.add_argument('--local_osc_dir', '--e3_dir', dest='local_osc_dir', type=Path,
+                        default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
+    parser.add_argument('--hc_ckpt', '--e3_hc_ckpt', dest='hc_ckpt',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--mdd_ckpt', '--e3_mdd_ckpt', dest='mdd_ckpt',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--alpha', type=float, default=None)
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/Q4三模型同口径复核_A-E3-Cal'))
@@ -336,13 +340,13 @@ def main():
     atlas = load_analysis_atlas(Path(args.data_root) / 'AAL116.xlsx')
     nets = atlas['对应网络'].astype(str).to_numpy()
 
-    # 1. Q4.1 ΔC & ΔC_ICC (exact recompute for A-E3-Cal; reuse E1 & E3 cached tables)
-    cal_dc_hc, _ = recompute_q41_deltaC_cal(args.e3_hc_ckpt, args.e3_dir / '中间产物/扰动/HC权重_HC/基线子集.npz', mu_hc, alpha, atlas, device, 'HC权重_HC')
-    cal_dc_mdd, _ = recompute_q41_deltaC_cal(args.e3_mdd_ckpt, args.e3_dir / '中间产物/扰动/MDD权重_MDD/基线子集.npz', mu_mdd, alpha, atlas, device, 'MDD权重_MDD')
+    # 1. Q4.1 ΔC & ΔC_ICC (exact recompute for calibrated model; reuse archived PLS-only & local-oscillator tables)
+    cal_dc_hc, _ = recompute_q41_deltaC_cal(args.hc_ckpt, args.local_osc_dir / '中间产物/扰动/HC权重_HC/基线子集.npz', mu_hc, alpha, atlas, device, 'HC权重_HC')
+    cal_dc_mdd, _ = recompute_q41_deltaC_cal(args.mdd_ckpt, args.local_osc_dir / '中间产物/扰动/MDD权重_MDD/基线子集.npz', mu_mdd, alpha, atlas, device, 'MDD权重_MDD')
     cal_dc = pd.concat([cal_dc_hc, cal_dc_mdd], ignore_index=True)
 
     q41_rows = []
-    for tag, mdir in (('A-E1', args.e1_dir), ('A-E3', args.e3_dir)):
+    for tag, mdir in (('A-E1', args.pls_only_dir), ('A-E3', args.local_osc_dir)):
         df = pd.read_csv(mdir / '表格/Q4.1_扰动三维审计.csv')
         df['大类'] = df['条件'].str.split('|').str[0]
         for (wq, cat), sub in df.groupby(['权重队列', '大类']):
@@ -355,7 +359,7 @@ def main():
                 '响应ICC通过率': float(sub['响应ICC通过'].mean()),
             })
     for (wq, cat), sub in cal_dc.groupby(['权重队列', '大类']):
-        e3_src = pd.read_csv(args.e3_dir / '表格/Q4.1_扰动三维审计.csv')
+        e3_src = pd.read_csv(args.local_osc_dir / '表格/Q4.1_扰动三维审计.csv')
         e3_src['大类'] = e3_src['条件'].str.split('|').str[0]
         e3_sub = e3_src[(e3_src['权重队列'] == wq) & (e3_src['大类'] == cat)]
         q41_rows.append({
@@ -371,8 +375,8 @@ def main():
 
     # Paired Wilcoxon on ΔC_ICC (A-E3-Cal vs A-E3 and A-E3-Cal vs A-E1)
     q41_pair_rows = []
-    e3_all = pd.read_csv(args.e3_dir / '表格/Q4.1_扰动三维审计.csv')
-    e1_all = pd.read_csv(args.e1_dir / '表格/Q4.1_扰动三维审计.csv')
+    e3_all = pd.read_csv(args.local_osc_dir / '表格/Q4.1_扰动三维审计.csv')
+    e1_all = pd.read_csv(args.pls_only_dir / '表格/Q4.1_扰动三维审计.csv')
     for wq in ('HC权重_HC', 'MDD权重_MDD'):
         dc_cal = cal_dc[cal_dc['权重队列'] == wq].sort_values('条件').reset_index(drop=True)
         for ref_tag, ref_all in (('A-E3', e3_all), ('A-E1', e1_all)):
@@ -393,10 +397,10 @@ def main():
 
     # 2. Q4.2 HC-train manifolds (A-E1, A-E3, A-E3-Cal — unified HC-train reference!)
     Xtr = {
-        'A-E1': _load_manifold_train(args.e1_dir, nets),
-        'A-E3': _load_manifold_train(args.e3_dir, nets),
+        'A-E1': _load_manifold_train(args.pls_only_dir, nets),
+        'A-E3': _load_manifold_train(args.local_osc_dir, nets),
     }
-    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.e3_hc_ckpt, device)
+    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.hc_ckpt, device)
     resolve_checkpoint_data_paths(hc_args, data_root=args.data_root)
     hc_owner = build_data_loader(hc_args, base_stats=ConditionStats.from_dict(schema_for(hc_args.condition_group), hc_bundle['stats']), inherit_all=True)
     _, tr_cal, _ = extract_cal_analytic_delta_pls(hc_model, hc_owner.get_train(), hc_owner, hc_args, hc_bundle, mu_hc, alpha, device, 'Q4.2Train[HC_train]')
@@ -412,9 +416,9 @@ def main():
 
     q42_sum_rows, q42_pair_rows = [], []
     for coh, cdir in (('HC', 'HC权重_HC'), ('MDD', 'HC权重_MDD')):
-        s1, b1, n1, p1 = _load_q42_chunks(args.e1_dir, cdir)
-        s3, b3, n3, p3 = _load_q42_chunks(args.e3_dir, cdir)
-        sc, bc, nc, pc = recompute_q42_cal(args.e3_hc_ckpt, args.e3_dir / f'中间产物/常模流形扰动/{cdir}/基线子集.npz', mu_hc, alpha, atlas, device, cdir)
+        s1, b1, n1, p1 = _load_q42_chunks(args.pls_only_dir, cdir)
+        s3, b3, n3, p3 = _load_q42_chunks(args.local_osc_dir, cdir)
+        sc, bc, nc, pc = recompute_q42_cal(args.hc_ckpt, args.local_osc_dir / f'中间产物/常模流形扰动/{cdir}/基线子集.npz', mu_hc, alpha, atlas, device, cdir)
         assert np.array_equal(s1, s3) and np.array_equal(s1, sc), f'被试顺序不一致: {cdir}'
         assert np.array_equal(n1, n3) and np.array_equal(n1, nc), f'条件列表不一致: {cdir}'
         for dim_lbl, dim_idx in (('9维(主)', list(range(9))), ('10维(敏感)', list(range(10)))):

@@ -1,7 +1,7 @@
 # coding=utf-8
-"""T3: Consolidate Q1-Q3 scientific evidence & augment missing BH-FDR q-values for A-E3-Cal Q3.
+"""Consolidate Q1-Q3 mechanism evidence & augment missing BH-FDR q-values for calibrated normative audit.
 
-Reads existing verified Astra artifacts (never overwrites historical directories!) and writes
+Reads existing verified archived artifacts (never overwrites historical directories!) and writes
 curated, FDR-augmented tables and a concise evidence index to:
   results/NeuroTwin_V9_最终验证/机制与可解释性分析/
 """
@@ -17,7 +17,7 @@ import pandas as pd
 from analysis.prob_eval import _bh_fdr
 
 ROOT = Path(__file__).resolve().parents[1]
-E3_RES = ROOT / 'results/Astra消融_E3_局域复振子'
+LOCAL_OSC_RESULTS_DIR = ROOT / 'results/Astra消融_E3_局域复振子'
 OUT_DIR = ROOT / 'results/NeuroTwin_V9_最终验证/机制与可解释性分析'
 
 
@@ -32,7 +32,7 @@ def _copy_if_exists(src: Path, dst: Path) -> bool:
 def augment_q3_fdr(tables_dir: Path) -> dict:
     summary = {}
     # 1. Q3_校准前后常模偏离对比.csv: 7 tests per model (lag1/2 ΔPLS, M6/M2/M3 freq, DMN SVR, OscRho mean)
-    src_dev = E3_RES / 'Q3校准前后复核_A-E3-Cal/表格/Q3_校准前后常模偏离对比.csv'
+    src_dev = LOCAL_OSC_RESULTS_DIR / 'Q3校准前后复核_A-E3-Cal/表格/Q3_校准前后常模偏离对比.csv'
     if src_dev.is_file():
         df = pd.read_csv(src_dev)
         out_parts = []
@@ -57,7 +57,7 @@ def augment_q3_fdr(tables_dir: Path) -> dict:
         ].to_dict(orient='records')
 
     # 2. 全脑SVR共同因子控制分析.csv: BH-FDR within (模型, 样本口径, 时间指标) 7-network family & (模型, 样本口径) 21-test family
-    src_glob = E3_RES / 'Q3校准前后复核_A-E3-Cal/表格/全脑SVR共同因子控制分析.csv'
+    src_glob = LOCAL_OSC_RESULTS_DIR / 'Q3校准前后复核_A-E3-Cal/表格/全脑SVR共同因子控制分析.csv'
     if src_glob.is_file():
         gdf = pd.read_csv(src_glob)
         gdf = gdf.copy()
@@ -75,7 +75,7 @@ def augment_q3_fdr(tables_dir: Path) -> dict:
         summary['q3_global_svr_rows'] = int(len(gdf))
 
     # 3. 折内无泄漏 CV 诊断预测
-    src_cv = E3_RES / 'Q3校准前后复核_A-E3-Cal/表格/折内无泄漏CV诊断预测.csv'
+    src_cv = LOCAL_OSC_RESULTS_DIR / 'Q3校准前后复核_A-E3-Cal/表格/折内无泄漏CV诊断预测.csv'
     if src_cv.is_file():
         _copy_if_exists(src_cv, tables_dir / 'Q3_折内无泄漏CV诊断预测.csv')
 
@@ -93,31 +93,31 @@ def main():
     # Copy concise Q1-Q3 authoritative summary tables (relative paths recorded, no large intermediate arrays)
     copies = [
         # Q1
-        (E3_RES / '机制与可解释性分析/表格/Q1.1_静态AR1参数对照.csv', 'Q1_静态AR1参数对照.csv'),
-        (E3_RES / '机制与可解释性分析/表格/Q1.2_保空间破时间置换.csv', 'Q1_保空间破时间置换.csv'),
-        (E3_RES / '机制与可解释性分析/表格/Q1.2_纯滞后依赖增益ΔPLS.csv', 'Q1_纯滞后依赖增益ΔPLS.csv'),
-        (E3_RES / '共享与局域动力学贡献诊断/表格/反事实臂汇总指标.csv', 'Q1_核消融反事实臂汇总.csv'),
-        (E3_RES / '共享与局域动力学贡献诊断/表格/反事实臂逐lag依赖增益.csv', 'Q1_核消融逐lag增益.csv'),
-        (E3_RES / '共享与局域动力学贡献诊断/表格/共享与局域Gk分解.csv', 'Q1_共享与局域Gk分解.csv'),
-        (E3_RES / '共享与局域动力学贡献诊断/表格/反事实配对检验_相对full.csv', 'Q1_核消融配对检验_相对full.csv'),
-        (E3_RES / '共享与局域动力学贡献诊断/表格/H1低秩与局域方差校准分解_分时距.csv', 'Q1_H1方差校准分解_分时距.csv'),
-        (E3_RES / 'A-E3-Cal_固定训练参考校准/表格/固定训练参考验证集评估.csv', 'Q1_共享阻尼校准验证集评估.csv'),
-        (E3_RES / 'A-E3-Cal_固定训练参考校准/表格/固定训练参考逐lag增益.csv', 'Q1_共享阻尼校准逐lag增益.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q1.1_静态AR1参数对照.csv', 'Q1_静态AR1参数对照.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q1.2_保空间破时间置换.csv', 'Q1_保空间破时间置换.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q1.2_纯滞后依赖增益ΔPLS.csv', 'Q1_纯滞后依赖增益ΔPLS.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格/反事实臂汇总指标.csv', 'Q1_核消融反事实臂汇总.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格/反事实臂逐lag依赖增益.csv', 'Q1_核消融逐lag增益.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格/共享与局域Gk分解.csv', 'Q1_共享与局域Gk分解.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格/反事实配对检验_相对full.csv', 'Q1_核消融配对检验_相对full.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格/H1低秩与局域方差校准分解_分时距.csv', 'Q1_H1方差校准分解_分时距.csv'),
+        (LOCAL_OSC_RESULTS_DIR / 'A-E3-Cal_固定训练参考校准/表格/固定训练参考验证集评估.csv', 'Q1_共享阻尼校准验证集评估.csv'),
+        (LOCAL_OSC_RESULTS_DIR / 'A-E3-Cal_固定训练参考校准/表格/固定训练参考逐lag增益.csv', 'Q1_共享阻尼校准逐lag增益.csv'),
         # Q2
-        (E3_RES / '机制与可解释性分析/表格/Q2.1_双层个体指纹.csv', 'Q2_双层个体指纹.csv'),
-        (E3_RES / '机制与可解释性分析/表格/Q2.1_群体均值替换反事实.csv', 'Q2_群体均值替换反事实.csv'),
-        (E3_RES / '机制与可解释性分析/表格/Q2.2_时间尺度层级.csv', 'Q2_时间尺度层级.csv'),
-        # Q3 legacy references
-        (E3_RES / 'Q3网络与时间动力学联合分析/表格/协变量控制后独立贡献_回归分解.csv', 'Q3_协变量控制回归分解_A-E3.csv'),
-        (E3_RES / 'Q3网络与时间动力学联合分析/表格/站点与敏感性分析.csv', 'Q3_站点与LOSO敏感性_A-E3.csv'),
-        (E3_RES / '机制与可解释性分析/表格/Q3.1_常模负控校准汇总.csv', 'Q3_常模负控校准汇总_A-E3.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q2.1_双层个体指纹.csv', 'Q2_双层个体指纹.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q2.1_群体均值替换反事实.csv', 'Q2_群体均值替换反事实.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q2.2_时间尺度层级.csv', 'Q2_时间尺度层级.csv'),
+        # Q3 archived references
+        (LOCAL_OSC_RESULTS_DIR / 'Q3网络与时间动力学联合分析/表格/协变量控制后独立贡献_回归分解.csv', 'Q3_协变量控制回归分解_A-E3.csv'),
+        (LOCAL_OSC_RESULTS_DIR / 'Q3网络与时间动力学联合分析/表格/站点与敏感性分析.csv', 'Q3_站点与LOSO敏感性_A-E3.csv'),
+        (LOCAL_OSC_RESULTS_DIR / '机制与可解释性分析/表格/Q3.1_常模负控校准汇总.csv', 'Q3_常模负控校准汇总_A-E3.csv'),
     ]
     for src, dst_name in copies:
         ok = _copy_if_exists(src, tables / dst_name)
         manifest['来源索引'][dst_name] = {'source': str(src.relative_to(ROOT)), 'copied': ok}
 
     # Check actual filenames inside 共享与局域动力学贡献诊断/表格/ in case names differ
-    diag_dir = E3_RES / '共享与局域动力学贡献诊断/表格'
+    diag_dir = LOCAL_OSC_RESULTS_DIR / '共享与局域动力学贡献诊断/表格'
     if diag_dir.is_dir():
         manifest['共享与局域诊断可用表'] = sorted(p.name for p in diag_dir.glob('*.csv'))
 
@@ -127,7 +127,7 @@ def main():
     (notes / 'Q1-Q3证据索引与FDR补齐.json').write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
     )
-    print(f'T3 Q1-Q3 consolidation complete -> {OUT_DIR}', flush=True)
+    print(f'Q1-Q3 evidence consolidation complete -> {OUT_DIR}', flush=True)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 # coding=utf-8
-"""NeuroTwin V9 (A-E3-Cal) unified independent test-set evaluation & paired stats (T2).
+"""Unified FP32 independent test-set evaluation & paired statistical comparison across probabilistic model variants.
 
 Protocol (authoritative: docs/方案计划/固定基准/模型性能对比方案.md):
   - External AAL116 dataset, fixed split hashes (HC 218, MDD 251)
@@ -7,9 +7,9 @@ Protocol (authoritative: docs/方案计划/固定基准/模型性能对比方案
   - S=24, sample_seed=20261010, identical per-batch RNG stream
   - Subject-equal aggregation: anchor -> subject mean -> cohort mean
   - Core 8 metrics strictly separating Mean track vs Sample track and window length
-  - Paired stats (Wilcoxon signed-rank, 95% CI, BH-FDR q) for:
-      A-E3-Cal vs V8, A-E3-Cal vs A-E1, A-E3-Cal vs A-E3, and optional G-E6
-    (for mathematically invariant A-E3-Cal vs A-E3 pairs, reports exact max abs diff)
+  - Paired stats (Wilcoxon signed-rank, 95% CI, BH-FDR q) comparing the calibrated
+    local-oscillator model against the probabilistic baseline, PLS-only, uncalibrated
+    local-oscillator, and optional archived external comparator
   - Specialized dynamics diagnostics written to separate CSV tables.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import torch
 from scipy import stats
 from tqdm import tqdm
 
-from analysis.astra_analysis_utils import (
+from analysis.temporal_coupling_utils import (
     ALL_LAGS,
     VIEW_DEMO,
     VIEW_FULL,
@@ -36,7 +36,7 @@ from analysis.astra_analysis_utils import (
     residual_acf1_error,
     sample_psd_fc_metrics,
 )
-from analysis.e3_d_rho_val_scan import (
+from analysis.shared_damping_val_scan import (
     FIT_LAGS,
     HELD_OUT_LAGS,
     _batch_param,
@@ -322,14 +322,21 @@ def _paired_table(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--v8_hc', default='checkpoints/正式概率方案/HC/pretrain_best.pt')
-    parser.add_argument('--v8_mdd', default='checkpoints/正式概率方案/MDD/finetune_best.pt')
-    parser.add_argument('--e1_hc', default='checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt')
-    parser.add_argument('--e1_mdd', default='checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt')
-    parser.add_argument('--e3_hc', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--baseline_hc', '--v8_hc', dest='baseline_hc',
+                        default='checkpoints/正式概率方案/HC/pretrain_best.pt')
+    parser.add_argument('--baseline_mdd', '--v8_mdd', dest='baseline_mdd',
+                        default='checkpoints/正式概率方案/MDD/finetune_best.pt')
+    parser.add_argument('--pls_hc', '--e1_hc', dest='pls_hc',
+                        default='checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt')
+    parser.add_argument('--pls_mdd', '--e1_mdd', dest='pls_mdd',
+                        default='checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt')
+    parser.add_argument('--local_osc_hc', '--e3_hc', dest='local_osc_hc',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--local_osc_mdd', '--e3_mdd', dest='local_osc_mdd',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--cal_ref', default='checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json')
-    parser.add_argument('--ge6_npz', default='', help='可选：只读导出的 G-E6 逐被试结果 .npz')
+    parser.add_argument('--comparator_npz', '--ge6_npz', dest='comparator_npz', default='',
+                        help='可选：只读导出的外部对比模型逐被试结果 .npz')
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/NeuroTwin_V9_最终验证/统一性能评估'))
     parser.add_argument('--device', default='cuda:1')
@@ -345,10 +352,10 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     models_spec = [
-        ('V8', args.v8_hc, args.v8_mdd, False),
-        ('A-E1', args.e1_hc, args.e1_mdd, False),
-        ('A-E3', args.e3_hc, args.e3_mdd, False),
-        ('A-E3-Cal', args.e3_hc, args.e3_mdd, True),
+        ('V8', args.baseline_hc, args.baseline_mdd, False),
+        ('A-E1', args.pls_hc, args.pls_mdd, False),
+        ('A-E3', args.local_osc_hc, args.local_osc_mdd, False),
+        ('A-E3-Cal', args.local_osc_hc, args.local_osc_mdd, True),
     ]
 
     core_metrics = [
@@ -385,7 +392,11 @@ def main():
         'sample_dfc_pattern_pcc', 'pcc_mean_fc32', 'fc32_sample_dispersion', 'n_eff_time_sample',
     ]
 
-    ge6_data = np.load(args.ge6_npz, allow_pickle=False) if args.ge6_npz and Path(args.ge6_npz).is_file() else None
+    comparator_data = (
+        np.load(args.comparator_npz, allow_pickle=False)
+        if args.comparator_npz and Path(args.comparator_npz).is_file()
+        else None
+    )
     all_summaries = {}
 
     for cohort in ('HC', 'MDD'):
@@ -440,20 +451,20 @@ def main():
             if device.type == 'cuda':
                 torch.cuda.empty_cache()
 
-        # Optional G-E6 read-only per-subject results
-        if ge6_data is not None and f'{cohort}_subjects' in ge6_data:
-            g_subjs = ge6_data[f'{cohort}_subjects'].astype(str)
+        # Optional archived external comparator per-subject results
+        if comparator_data is not None and f'{cohort}_subjects' in comparator_data:
+            g_subjs = comparator_data[f'{cohort}_subjects'].astype(str)
             if not np.array_equal(g_subjs, subj_ref):
-                raise ValueError(f'G-E6 [{cohort}] 被试顺序与 Astra 不一致')
+                raise ValueError(f'外部对比模型 [{cohort}] 被试顺序与主评估基准不一致')
             g_ps = {}
-            for k in ge6_data.files:
+            for k in comparator_data.files:
                 if k.startswith(f'{cohort}_') and k != f'{cohort}_subjects' and not k.startswith(f'{cohort}_scalar_'):
-                    g_ps[k[len(cohort) + 1:]] = ge6_data[k].astype(np.float64)
+                    g_ps[k[len(cohort) + 1:]] = comparator_data[k].astype(np.float64)
             g_summ = {k: float(np.nanmean(v)) for k, v in g_ps.items()}
             for k in ('h1_diag_ratio', 'h1_32_diag_ratio'):
                 sk = f'{cohort}_scalar_{k}'
-                if sk in ge6_data:
-                    g_summ[k] = float(ge6_data[sk].item())
+                if sk in comparator_data:
+                    g_summ[k] = float(comparator_data[sk].item())
             per_subj_map['G-E6'] = g_ps
             all_summaries[cohort]['G-E6'] = g_summ
             mrow = {'模型': 'G-E6', '被试数': len(g_subjs)}
@@ -493,7 +504,7 @@ def main():
     (notes / '统一评估汇总.json').write_text(
         json.dumps(all_summaries, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
     )
-    print(f'T2 unified evaluation complete -> {args.out_dir}', flush=True)
+    print(f'Unified benchmark evaluation complete -> {args.out_dir}', flush=True)
 
 
 if __name__ == '__main__':

@@ -28,7 +28,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from analysis.signal_decomposition import METHODS, Decomposition, decompose, metrics, mvmd
 from analysis.author_decomposition import damd, stvmd, source_identity
-from analysis.h18_data import calibrate_raw
+from analysis.raw_fc_utils import calibrate_raw
 from utils.dataloader import read_mat_array
 
 pipeline = importlib.import_module("analysis.多算法信号分解")

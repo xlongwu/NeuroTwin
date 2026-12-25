@@ -1,4 +1,4 @@
-"""E3 (E1 + Local Complex Oscillator): math correctness, gradients, and compatibility."""
+"""Local complex oscillator (PLS + ROI-level local damped oscillator): math correctness, gradients, and compatibility."""
 from __future__ import annotations
 
 import math
@@ -18,7 +18,9 @@ from train.optim import get_param_groups, read_checkpoint, set_trainability
 from train.paired_horizon import mean_lag_score, paired_horizon_log_scores, subject_lag_scores
 from train.prob_losses import ProbabilisticForecastLoss
 
-E3_CONFIG = Path(__file__).resolve().parents[1] / 'configs/experiments/neurotwin_v9.json'
+LOCAL_OSC_CALIBRATED_CONFIG = (
+    Path(__file__).resolve().parents[1] / 'configs/experiments/local_osc_calibrated.json'
+)
 
 
 def independent_paired_log_scores(mu, target, aux, mask=None, *, lags=FIT_LAGS + HELD_OUT_LAGS):
@@ -41,7 +43,7 @@ def _tiny_model(*, use_local_osc: bool, local_freq_init_hz: float = 0.045) -> Ne
     ).eval()
 
 
-def test_zero_frequency_degenerates_to_e1_exact():
+def test_zero_frequency_degenerates_to_pls_only_exact():
     torch.manual_seed(2024)
     b, h, f, r = 2, 10, 5, 3
     mu = torch.randn(b, f, h)
@@ -75,11 +77,11 @@ def test_single_frame_marginal_invariance_with_local_osc():
     torch.manual_seed(7)
     base = _tiny_model(use_local_osc=False)
     torch.manual_seed(7)
-    e3 = _tiny_model(use_local_osc=True, local_freq_init_hz=0.06)
+    local_osc = _tiny_model(use_local_osc=True, local_freq_init_hz=0.06)
     x = torch.randn(3, 4, 1, 64)
     with torch.no_grad():
         mu0, aux0 = base(x)
-        mu1, aux1 = e3(x)
+        mu1, aux1 = local_osc(x)
     torch.testing.assert_close(mu1, mu0, atol=0.0, rtol=0.0)
     torch.testing.assert_close(aux1['L'], aux0['L'], atol=0.0, rtol=0.0)
     torch.testing.assert_close(aux1['sigma'], aux0['sigma'], atol=0.0, rtol=0.0)
@@ -226,15 +228,15 @@ def test_local_freq_gradients_nonzero_and_match_finite_difference():
     assert omega_zero.grad.abs().max().item() < 1e-12
 
 
-def test_e3_config_contract_param_group_and_indep_scores():
+def test_local_osc_config_contract_param_group_and_indep_scores():
     base = load_model_config()
-    e3_cfg = load_model_config(E3_CONFIG)
+    local_osc_cfg = load_model_config(LOCAL_OSC_CALIBRATED_CONFIG)
     assert 'use_local_osc' not in base['probabilistic']
-    assert e3_cfg['probabilistic']['use_local_osc'] is True
-    assert e3_cfg['probabilistic']['use_lcr'] is False
-    assert e3_cfg['probabilistic']['lambda_pls'] == 0.5
-    args = training.parse_args(['--config', str(E3_CONFIG), '--mode', 'finetune'])
-    verify_checkpoint_contract(args, e3_cfg)
+    assert local_osc_cfg['probabilistic']['use_local_osc'] is True
+    assert local_osc_cfg['probabilistic']['use_lcr'] is False
+    assert local_osc_cfg['probabilistic']['lambda_pls'] == 0.5
+    args = training.parse_args(['--config', str(LOCAL_OSC_CALIBRATED_CONFIG), '--mode', 'finetune'])
+    verify_checkpoint_contract(args, local_osc_cfg)
     with pytest.raises(ValueError, match='use_local_osc'):
         verify_checkpoint_contract(args, base)
 
@@ -258,10 +260,10 @@ def test_e3_config_contract_param_group_and_indep_scores():
     torch.testing.assert_close(cnts_i, cnts_i2)
 
 
-def test_e3_synthetic_two_stage_migration_and_checkpoint_validation(tmp_path):
+def test_local_osc_synthetic_two_stage_migration_and_checkpoint_validation(tmp_path):
     _make_synthetic_dataset(tmp_path, num_rois=6, t_len=110, n_hc=(3, 2, 2), n_mdd=(3, 2, 2))
     common = [
-        '--config', str(E3_CONFIG), '--data_root', str(tmp_path), '--device', 'cpu',
+        '--config', str(LOCAL_OSC_CALIBRATED_CONFIG), '--data_root', str(tmp_path), '--device', 'cpu',
         '--num_rois', '6', '--tfm_dim', '16', '--tfm_layers', '1', '--tfm_heads', '2',
         '--multiscale_channels', '8', '--cov_rank', '3', '--cond_dim', '8', '--cond_d_demo', '4',
         '--cond_d_new', '4', '--cond_h_delta', '12', '--batch_size', '2', '--eval_batch_size', '2',

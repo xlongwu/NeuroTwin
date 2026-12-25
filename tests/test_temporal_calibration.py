@@ -1,4 +1,4 @@
-"""Astra: dense-reference PLS, LCR geometry, masks and frozen calibration paths."""
+"""Temporal coupling calibration: dense-reference PLS, LCR geometry, masks, and frozen calibration paths."""
 import math
 
 import pytest

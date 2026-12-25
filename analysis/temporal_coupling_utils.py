@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Astra（V8 + LCR + PLS）可解释性分析共享工具。
+"""跨时距依赖与振荡概率模型的可解释性分析共享工具。
 
 本模块只做只读推理、特征提取与统计辅助：
 - 冻结权重按显式路径加载并校验 SHA256；
@@ -49,7 +49,7 @@ ALL_LAGS = FIT_LAGS + HELD_OUT_LAGS
 DEFAULT_DATA_ROOT = None  # 由 CLI 或 checkpoint 元数据解析，禁止在业务逻辑中硬编码
 SAMPLE_SEED = 20261010
 DEFAULT_OUT = ROOT / 'results/NeuroTwin_V9_最终验证/机制与可解释性分析'
-ASTRA_EXPECTED_SHA = {
+LOCAL_OSC_EXPECTED_SHA = {
     'HC': '9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707',
     'MDD': '7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10',
 }
@@ -73,7 +73,7 @@ def resolve_data_root(data_root: Optional[str | Path]) -> Path:
 
 
 def load_prob_checkpoint(path: str | Path, device: torch.device):
-    """严格加载 Astra/V8 概率权重。"""
+    """严格加载两阶段概率预测模型权重。"""
     from analysis.prob_eval import _load_prob_checkpoint
 
     path = Path(path)

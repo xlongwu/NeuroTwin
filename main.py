@@ -1,5 +1,5 @@
 # coding=utf-8
-"""V2 唯一训练入口：HC CPM 预训练 → MDD 条件微调。"""
+"""NeuroTwin 唯一训练入口：HC 概率预训练 → MDD 条件微调。"""
 import argparse
 from collections import defaultdict
 import json
@@ -333,7 +333,7 @@ def parse_args(argv=None):
                          **cfg.get('training_by_mode', {}).get(known.mode, {})}
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--mode', choices=['pretrain','finetune'], default='pretrain')
-    parser.add_argument('--config', default='', help='训练配置 JSON；默认 V8（configs/neurotwin.json），V9 使用 configs/experiments/neurotwin_v9.json')
+    parser.add_argument('--config', default='', help='训练配置 JSON；默认基础概率基线（configs/neurotwin.json），局域复振子与共享阻尼校准版使用 configs/experiments/local_osc_calibrated.json')
     for section in ('architecture','loss','probabilistic','training','data_and_split'):
         items = training_defaults if section == 'training' else cfg.get(section, {})
         for key, val in items.items():
@@ -380,14 +380,14 @@ def main(args):
     if getattr(args, 'use_lcr', False) or getattr(args, 'lambda_pls', 0.) > 0 or getattr(args, 'use_local_osc', False):
         cohort = 'HC' if args.mode == 'pretrain' else 'MDD'
         if not (Path(args.data_root) / 'AAL116_data' / 'Data' / cohort).is_dir():
-            raise FileNotFoundError('Astra 联合训练需要指定包含 AAL116_data/Data 的外部数据根目录')
+            raise FileNotFoundError('跨时距依赖/局域复振子联合训练需要指定包含 AAL116_data/Data 的外部数据根目录')
         if not Path(args.split_file).is_file():
-            raise FileNotFoundError(f'Astra 联合训练需要已有固定划分: {args.split_file}')
+            raise FileNotFoundError(f'跨时距依赖/局域复振子联合训练需要已有固定划分: {args.split_file}')
     if args.mode == 'pretrain':
         args.freeze_backbone_epochs = 0
         args.unfreeze_last_layers = args.tfm_layers
     if args.cpm_horizon != 32 or args.context_min != 64 or args.context_max != 64 or args.random_context:
-        raise ValueError('V2使用固定K64 / H32')
+        raise ValueError('当前正式概率模型使用固定 K64 / H32')
     if args.sample_fidelity_count < 1:
         raise ValueError(f'sample_fidelity_count 必须 >= 1，收到 {args.sample_fidelity_count}')
     if not 0.0 <= args.delta_far_floor <= 1.0:

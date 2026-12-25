@@ -1,8 +1,8 @@
 # coding=utf-8
-"""T4/T5: Single-seed A-E3/A-E3-Cal evaluation & key Q1/Q2/Q3 audit, plus 3-seed aggregator.
+"""Single-seed evaluation & key Q1/Q2/Q3 audit for the calibrated local-oscillator model, plus 3-seed aggregator.
 
 Single-seed mode (--seed_tag ... --hc_ckpt ... --mdd_ckpt ... --cal_ref ...):
-  - Core 8 metrics & specialized diagnostics (A-E3 raw vs A-E3-Cal)
+  - Core 8 metrics & specialized diagnostics (uncalibrated vs calibrated shared damping)
   - Q1: G_1..G_8, PLS_heldout, ACF1, far PSD, local freq/rho_u distributions
   - Q2: cross-lag cov fingerprint (I_diff), shared oscillator freq/damping & lag1/2 ICC(2,1)
   - Q3: lag2 & lag1 ΔPLS normative deviation (HC-train ref unified, Age/Sex/Site/FD,
@@ -24,7 +24,7 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from analysis.astra_analysis_utils import (
+from analysis.temporal_coupling_utils import (
     ALL_LAGS,
     VIEW_DEMO,
     VIEW_FULL,
@@ -32,17 +32,17 @@ from analysis.astra_analysis_utils import (
     load_metadata,
     mapped_cond,
 )
-from analysis.astra_normative_perturbation import (
+from analysis.normative_perturbation_suite import (
     _design_fd,
     _fd_site_test,
     fit_reference,
     normative_z,
 )
-from analysis.e3_cal_q3_audit import _apply_design, extract_cal_analytic_delta_pls
-from analysis.e3_d_rho_val_scan import _cov_from_aux, _split_half_idiff
+from analysis.calibrated_normative_audit import _apply_design, extract_cal_analytic_delta_pls
+from analysis.shared_damping_val_scan import _cov_from_aux, _split_half_idiff
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
 from analysis.prob_eval import _bh_fdr, _build_cohort_loader_for_ckpt, _load_prob_checkpoint
-from analysis.v9_final_eval import evaluate_model_cohort
+from analysis.unified_prob_benchmark import evaluate_model_cohort
 from main import build_data_loader, forecast_batch
 from model import resolve_checkpoint_data_paths
 from models.probabilistic import DEFAULT_SAMPLE_SEED

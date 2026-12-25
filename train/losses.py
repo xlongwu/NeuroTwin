@@ -1,5 +1,5 @@
 # coding=utf-8
-"""V2 七项预测损失：平滑时距加权重建、64 TR 静态 FC、滑窗 dFC、复合频域与时序相关约束。"""
+"""七项保真预测损失：平滑时距加权重建、64 TR 静态 FC、滑窗 dFC、复合频域与时序相关约束。"""
 import math
 from typing import Optional
 import torch

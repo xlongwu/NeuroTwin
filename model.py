@@ -13,13 +13,30 @@ from train.optim import read_checkpoint
 
 ROOT = Path(__file__).resolve().parent
 MODEL_CONFIG = ROOT / 'configs/neurotwin.json'
+# 兼容历史配置路径：保留对旧实验配置名的映射，确保历史命令和脚本可复现。
+LEGACY_CONFIG_ALIASES = {
+    'configs/experiments/neurotwin_v9.json': ROOT / 'configs/experiments/local_osc_calibrated.json',
+}
 MODEL_ALIASES = dict(features='num_rois',patch_len='tfm_patch_len',dim='tfm_dim',
                      num_layers='tfm_layers',num_heads='tfm_heads',ff_ratio='tfm_ff_ratio',
                      use_revin='norm')
 
 
+def _resolve_config_path(path=None) -> Path:
+    if path is None:
+        return MODEL_CONFIG
+    p = Path(path)
+    if p.exists():
+        return p
+    norm = p.as_posix().lstrip('./')
+    for legacy, target in LEGACY_CONFIG_ALIASES.items():
+        if norm == legacy or norm.endswith('/' + legacy):
+            return target
+    return p
+
+
 def load_model_config(path=None) -> dict:
-    path = Path(path or MODEL_CONFIG)
+    path = _resolve_config_path(path)
     with path.open(encoding='utf-8') as f:
         config = json.load(f)
     base = config.pop('extends', None)
@@ -120,7 +137,7 @@ def verify_checkpoint_contract(args,cfg) -> None:
         expected=config_value(cfg,path)
         actual=getattr(args,key,'<missing>')
         if actual!=expected:mismatches.append(f'{key}: checkpoint={actual!r}, config={expected!r}')
-    # Optional Astra fields are absent from the original registered V8 checkpoints.
+    # 跨时距依赖与局域复振子扩展字段在早期基础概率权重中缺省，未配置时按默认值核验。
     for key, default in (('use_lcr', False), ('lambda_pls', 0.0), ('use_local_osc', False)):
         if key not in cfg['probabilistic'] and getattr(args, key, default) != default:
             mismatches.append(f'{key}: checkpoint={getattr(args, key)!r}, config={default!r}')

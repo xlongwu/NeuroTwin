@@ -25,7 +25,7 @@ from scipy.integrate import trapezoid
 from scipy.ndimage import uniform_filter1d
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analysis.h18_data import calibrate_raw
+from analysis.raw_fc_utils import calibrate_raw
 from utils.dataloader import read_mat_array
 
 

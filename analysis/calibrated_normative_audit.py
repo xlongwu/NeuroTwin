@@ -1,8 +1,8 @@
 # coding=utf-8
-"""Task B: Q3 before vs after A-E3-Cal calibration audit + leak-free in-fold CV.
+"""Q3 before-vs-after shared damping calibration normative audit + leak-free in-fold CV.
 
 ALWAYS uses the unified HC-train reference vector mu_HC-train^- from
-A-E3-Cal_校准参考.json for HC-train, HC-test, and MDD-test under HC weight.
+shared_damping_reference.json for HC-train, HC-test, and MDD-test under HC weight.
 Checks:
   1. lag 1 & lag 2 DeltaPLS normative deviations (A-E3 vs A-E3-Cal, 10,000 site-preserving perms)
   2. OscFreq Mode_6, 2, 3 (confirm exact invariance under rho_z calibration) & OscRho shift
@@ -36,14 +36,14 @@ from sklearn.model_selection import StratifiedKFold
 from tqdm import tqdm
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.astra_analysis_utils import (
+from analysis.temporal_coupling_utils import (
     ALL_LAGS,
     VIEW_DEMO,
     align_metadata,
     load_metadata,
     mapped_cond,
 )
-from analysis.astra_normative_perturbation import (
+from analysis.normative_perturbation_suite import (
     NETWORK_ORDER,
     _collect_subject_means,
     _design_fd,
@@ -53,8 +53,8 @@ from analysis.astra_normative_perturbation import (
     fit_reference,
     normative_z,
 )
-from analysis.e3_d_rho_val_scan import _batch_param, _cov_from_aux
-from analysis.e3_q3_joint_analysis import _corr_pair, _partial_resid
+from analysis.shared_damping_val_scan import _batch_param, _cov_from_aux
+from analysis.joint_network_temporal_normative import _corr_pair, _partial_resid
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
 from analysis.prob_eval import _build_cohort_loader_for_ckpt, _load_prob_checkpoint
 from main import build_data_loader, forecast_batch
@@ -383,10 +383,13 @@ def _make_figure(out_pdf: Path, dev_df: pd.DataFrame, glob_df: pd.DataFrame, cv_
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cal_json', type=Path, default=Path('checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json'))
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--hc_ckpt', '--e3_hc_ckpt', dest='hc_ckpt',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--mdd_ckpt', '--e3_mdd_ckpt', dest='mdd_ckpt',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--alpha', type=float, default=None, help='覆盖校准 JSON 中的推荐 alpha')
-    parser.add_argument('--e3_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
+    parser.add_argument('--local_osc_dir', '--e3_dir', dest='local_osc_dir', type=Path,
+                        default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/Q3校准前后复核_A-E3-Cal'))
     parser.add_argument('--device', default='cuda:1')
@@ -408,16 +411,16 @@ def main():
     nets = atlas['对应网络'].astype(str).to_numpy()
     meta_df = load_metadata(args.data_root)
 
-    # 1. Load cached A-E3 HC-weight subject means & ICCs
-    core = args.e3_dir / '中间产物/核心特征'
+    # 1. Load cached local-oscillator HC-weight subject means & ICCs
+    core = args.local_osc_dir / '中间产物/核心特征'
     spec = ['svr', 'osc_freq_z_hz', 'osc_rho_z'] + [f'delta_pls_lag{d}' for d in ALL_LAGS]
     tr_s, tr_e3 = _collect_subject_means(core / 'astra_HC权重_HC_train', spec)
     hc_s, hc_e3 = _collect_subject_means(core / 'astra_HC权重_HC_test', spec)
     md_s, md_e3 = _collect_subject_means(core / 'astra_HC权重_MDD_test', spec)
 
-    # 2. Extract exact A-E3-Cal analytic DeltaPLS & OscRho under unified HC-train reference
-    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.e3_hc_ckpt, device)
-    _, mdd_args, mdd_bundle, _ = _load_prob_checkpoint(args.e3_mdd_ckpt, device)
+    # 2. Extract exact calibrated analytic DeltaPLS & OscRho under unified HC-train reference
+    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.hc_ckpt, device)
+    _, mdd_args, mdd_bundle, _ = _load_prob_checkpoint(args.mdd_ckpt, device)
     resolve_checkpoint_data_paths(hc_args, data_root=args.data_root)
     hc_owner = build_data_loader(hc_args, base_stats=ConditionStats.from_dict(schema_for(hc_args.condition_group), hc_bundle['stats']), inherit_all=True)
     mdd_test_ldr, mdd_owner, _ = _build_cohort_loader_for_ckpt(mdd_args, mdd_bundle, 'test', args.data_root)
@@ -433,7 +436,7 @@ def main():
     print(f'[Invariance check] max|dSVR|={svr_diff:.2e}, max|dFreq|={freq_diff:.2e}', flush=True)
 
     # Also compute A-E3 ICCs for lag1/lag2/freq from cached arrays
-    from analysis.astra_normative_perturbation import load_merged_keys
+    from analysis.normative_perturbation_suite import load_merged_keys
     def _icc_from_cache(folder, key):
         m = load_merged_keys(folder, ['anchor_subjects', key])
         v = np.asarray(m[key], np.float64)

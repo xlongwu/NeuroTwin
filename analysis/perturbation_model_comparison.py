@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Task C: Apples-to-apples Q4 comparison between A-E1 and A-E3 (CPU-only, cached arrays).
+"""Apples-to-apples Q4 perturbation comparison between PLS-only and local-oscillator models (CPU-only, cached arrays).
 
 Strictly aligns:
   - Exact same 4 HC and 4 MDD subjects x 8 anchors
@@ -29,7 +29,7 @@ from scipy import stats
 from sklearn.decomposition import PCA
 
 from analysis.aal_atlas import load_analysis_atlas
-from analysis.astra_normative_perturbation import NETWORK_ORDER, _collect_subject_means
+from analysis.normative_perturbation_suite import NETWORK_ORDER, _collect_subject_means
 from analysis.pathology_dynamics import anchor_cube, icc_absolute
 
 FEATURE_NAMES = [f'NetSVR_{n}' for n in NETWORK_ORDER] + ['OscFreq_mean', 'OscRho_mean', 'DeltaPLS_1']
@@ -227,8 +227,10 @@ def _make_figure(out_pdf: Path, q41_cmp: pd.DataFrame, q42_sum: pd.DataFrame, co
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--e1_dir', type=Path, default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
-    parser.add_argument('--e3_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
+    parser.add_argument('--pls_only_dir', '--e1_dir', dest='pls_only_dir', type=Path,
+                        default=Path('results/Astra消融_E1_PLS/机制与可解释性分析'))
+    parser.add_argument('--local_osc_dir', '--e3_dir', dest='local_osc_dir', type=Path,
+                        default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/Q4同口径复核'))
     args = parser.parse_args()
@@ -245,8 +247,8 @@ def main():
     # 1. Verify exact identity of Q4.1 subjects & conditions
     align_info = {}
     for qdir in ('HC权重_HC', 'MDD权重_MDD'):
-        id1 = json.loads((args.e1_dir / f'中间产物/扰动/{qdir}/身份.json').read_text())
-        id3 = json.loads((args.e3_dir / f'中间产物/扰动/{qdir}/身份.json').read_text())
+        id1 = json.loads((args.pls_only_dir / f'中间产物/扰动/{qdir}/身份.json').read_text())
+        id3 = json.loads((args.local_osc_dir / f'中间产物/扰动/{qdir}/身份.json').read_text())
         assert id1['selected_subjects'] == id3['selected_subjects'], f'被试不一致: {qdir}'
         assert id1['n_conditions'] == id3['n_conditions'], f'条件数不一致: {qdir}'
         align_info[qdir] = {'subjects': id1['selected_subjects'], 'n_conditions': id1['n_conditions']}
@@ -254,7 +256,7 @@ def main():
     # Q4.1 comparison table
     q41_rows = []
     q41_detail = {}
-    for tag, mdir in (('E1', args.e1_dir), ('E3', args.e3_dir)):
+    for tag, mdir in (('E1', args.pls_only_dir), ('E3', args.local_osc_dir)):
         df = pd.read_csv(mdir / '表格/Q4.1_扰动三维审计.csv')
         df['大类'] = df['条件'].str.split('|').str[0]
         q41_detail[tag] = df
@@ -293,16 +295,16 @@ def main():
 
     # 2. Q4.2 Unified 9-dim and 10-dim comparisons
     Xtr = {
-        'E1': _load_manifold_train(args.e1_dir, nets),
-        'E3': _load_manifold_train(args.e3_dir, nets),
+        'E1': _load_manifold_train(args.pls_only_dir, nets),
+        'E3': _load_manifold_train(args.local_osc_dir, nets),
     }
     q42_sum_rows, q42_pair_rows = [], []
     cond_pairs = {}
     all_cond_tables = []
     for dim_label, dim_idx in (('9维', list(range(9))), ('10维', list(range(10)))):
         for coh, cdir in (('HC', 'HC权重_HC'), ('MDD', 'HC权重_MDD')):
-            s1, b1, n1, p1 = _load_q42_chunks(args.e1_dir, cdir)
-            s3, b3, n3, p3 = _load_q42_chunks(args.e3_dir, cdir)
+            s1, b1, n1, p1 = _load_q42_chunks(args.pls_only_dir, cdir)
+            s3, b3, n3, p3 = _load_q42_chunks(args.local_osc_dir, cdir)
             assert np.array_equal(s1, s3), f'Q4.2 被试/锚点顺序不一致: {cdir}'
             assert np.array_equal(n1, n3), f'Q4.2 条件列表不一致: {cdir}'
             df1, m1 = _eval_manifold(Xtr['E1'], b1, p1, s1, n1, dim_idx, rank=8)

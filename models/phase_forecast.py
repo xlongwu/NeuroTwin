@@ -1,4 +1,4 @@
-"""V2 基于 Δt=TR 可学习 Slow-4/Slow-5 复指数高斯小波基底的相位、幅值与可靠性预测。"""
+"""基于 Δt=TR 可学习 Slow-4/Slow-5 复指数高斯小波基底的相位、幅值与可靠性预测。"""
 import math
 
 import torch

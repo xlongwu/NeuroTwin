@@ -1,4 +1,4 @@
-"""Frozen V8 temporal coupling calibration (Astra A/B, with kernel-free control)."""
+"""Temporal coupling and shared damping calibration modules (scalar, LCR, kernel-free, and fixed training-reference)."""
 from __future__ import annotations
 
 import hashlib
@@ -56,7 +56,7 @@ def rotate_loadings(L: torch.Tensor, directions: torch.Tensor,
 
 
 class TemporalCalibrator(nn.Module):
-    """Three coefficients, usable standalone on frozen V8 or inside a joint model."""
+    """Three coefficients, usable standalone on a frozen probabilistic backbone or inside a joint model."""
 
     is_probabilistic_head = True
 
@@ -110,7 +110,7 @@ def shuffle_sample_time(samples: torch.Tensor, *, generator: torch.Generator) ->
 
 
 class CalibratedForecast(nn.Module):
-    """History-only full-horizon prediction; strict V8 loading precedes calibration."""
+    """History-only full-horizon prediction; strict checkpoint loading precedes calibration."""
 
     def __init__(self, base: nn.Module, calibrator: TemporalCalibrator):
         super().__init__()
@@ -175,13 +175,13 @@ def _file_sha256(path: str | Path) -> str:
 
 
 class SharedDampingCalibrator(nn.Module):
-    """Fixed training-reference shared damping calibration (remove_mean_neg, A-E3-Cal).
+    """Fixed training-reference shared damping calibration (`remove_mean_neg`).
 
     Given base shared damping logits a_z and conditional shift Delta a_z, the fixed
     training reference is m_z = min(E_train[Delta a_z], 0). At inference:
         Delta a_z^cal = Delta a_z - (1 - alpha) * m_z
         rho_z^cal = max_rho * sigmoid(a_z + Delta a_z^cal)
-    At alpha=0.0 (A-E3-Cal official setting), Delta a_z^cal = Delta a_z - m_z.
+    At alpha=0.0 (formal calibrated setting), Delta a_z^cal = Delta a_z - m_z.
     Single-frame mu, L, sigma, analytic covariance, NLL, omega_z, rho_u, and omega_u
     are strictly unchanged; between-subject differences in Delta a_z are preserved.
     """
@@ -312,7 +312,7 @@ def load_shared_damping_reference(
     expected_sha256: Optional[str] = None,
     expected_split_hash: Optional[str] = None,
 ) -> SharedDampingCalibrator:
-    """Load and optionally validate a fixed training-reference JSON for A-E3-Cal."""
+    """Load and optionally validate a fixed training-reference JSON for shared damping calibration."""
     path = Path(ref_json_path)
     payload = json.loads(path.read_text(encoding='utf-8'))
     ref_map = payload.get('参考向量', {})

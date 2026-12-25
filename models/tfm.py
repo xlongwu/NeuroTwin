@@ -1,5 +1,5 @@
 # coding=utf-8
-"""唯一V2：历史功能图引导TFM、局部—全局相位状态及未来时距交互CPM。"""
+"""NeuroTwin-TFM 主模型：有符号历史功能图引导 TFM、局部—全局相位状态、时空循环 CPM 与低秩协方差概率头。"""
 from contextlib import contextmanager, nullcontext
 from typing import Optional
 

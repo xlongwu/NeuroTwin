@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Task A: Fixed training-reference shared damping calibration (A-E3-Cal).
+"""Fixed training-reference shared damping calibration (`remove_mean_neg`).
 
 Computes exact training-set reference vectors mu_m^- = min(E_train[Delta a_{z,m}], 0):
   - HC-train under HC weight  (official unified reference for HC-normative analysis!)
@@ -9,7 +9,7 @@ No new training; no refitting on val or test. Evaluates on val splits ONLY:
   2. HC weight  x MDD-val  (using HC-train ref — exact HC-normative deployment path!)
   3. MDD weight x MDD-val  (using MDD-train ref, plus cross-check with HC-train ref)
 Compares orig (alpha=1.0) vs remove_mean_neg alpha in {0.0, 0.25, 0.5}.
-Saves official A-E3-Cal calibration JSON, CSV tables, and a 6-panel Chinese PDF.
+Saves fixed training-reference calibration JSON, CSV tables, and a 6-panel Chinese PDF.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from analysis.astra_analysis_utils import (
+from analysis.temporal_coupling_utils import (
     VIEW_DEMO,
     VIEW_FULL,
     mapped_cond,
@@ -39,7 +39,7 @@ from analysis.astra_analysis_utils import (
     sample_psd_fc_metrics,
     temporal_vs_metric,
 )
-from analysis.e3_d_rho_val_scan import (
+from analysis.shared_damping_val_scan import (
     DIAG_LAGS,
     FIT_LAGS,
     HELD_OUT_LAGS,
@@ -361,8 +361,10 @@ def _make_figure(out_pdf: Path, df: pd.DataFrame) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--hc_ckpt', '--e3_hc_ckpt', dest='hc_ckpt',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--mdd_ckpt', '--e3_mdd_ckpt', dest='mdd_ckpt',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/A-E3-Cal_固定训练参考校准'))
     parser.add_argument('--device', default='cuda:1')
@@ -379,8 +381,8 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     # Load both models
-    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.e3_hc_ckpt, device)
-    mdd_model, mdd_args, mdd_bundle, _ = _load_prob_checkpoint(args.e3_mdd_ckpt, device)
+    hc_model, hc_args, hc_bundle, _ = _load_prob_checkpoint(args.hc_ckpt, device)
+    mdd_model, mdd_args, mdd_bundle, _ = _load_prob_checkpoint(args.mdd_ckpt, device)
 
     # 1. Exact training-set references
     hc_tr_loader, _, hc_hash = _build_split_loader(hc_args, hc_bundle, 'train', args.data_root)
@@ -430,16 +432,17 @@ def main():
     df.to_csv(tables / '固定训练参考验证集评估.csv', index=False, encoding='utf-8-sig')
     ldf.to_csv(tables / '固定训练参考逐lag增益.csv', index=False, encoding='utf-8-sig')
 
-    # Save reference JSON (official A-E3-Cal inference calibration artifact)
+    # Save reference JSON (fixed training-reference shared damping calibration artifact)
     cal_payload = {
-        '版本名': 'A-E3-Cal',
-        '方法': 'remove_mean_neg: logit(rho_z/rho_max) = logit(rho_z_E3/rho_max) - (1 - alpha) * mu_train^-',
+        '版本名': 'local_osc_calibrated',
+        '历史代号': 'A-E3-Cal',
+        '方法': 'remove_mean_neg: logit(rho_z/rho_max) = logit(rho_z_orig/rho_max) - (1 - alpha) * mu_train^-',
         '推荐alpha': 0.0,
         '备选alpha': 0.25,
         '常模分析统一参考': 'HC-train',
         '权重身份': {
-            'HC': {'path': args.e3_hc_ckpt, 'sha256': _sha256(args.e3_hc_ckpt), 'split_hash': hc_hash},
-            'MDD': {'path': args.e3_mdd_ckpt, 'sha256': _sha256(args.e3_mdd_ckpt), 'split_hash': mdd_hash},
+            'HC': {'path': args.hc_ckpt, 'sha256': _sha256(args.hc_ckpt), 'split_hash': hc_hash},
+            'MDD': {'path': args.mdd_ckpt, 'sha256': _sha256(args.mdd_ckpt), 'split_hash': mdd_hash},
         },
         '参考向量': {
             'HC-train': hc_ref,
@@ -448,9 +451,9 @@ def main():
         '训练参考与验证均值差异': train_vs_val,
         '适用范围说明': 'HC 权重及统一 HC 常模分析始终使用 HC-train 参考；MDD 自身权重使用 MDD-train 参考（不可混用，因两阶段偏移均值分别为 -1.14 与 -0.84）。',
     }
-    (notes / 'A-E3-Cal_校准参考.json').write_text(json.dumps(cal_payload, ensure_ascii=False, indent=2), encoding='utf-8')
-    _make_figure(figs / '图1_A-E3-Cal固定训练参考验证集评估.pdf', df)
-    print(f'Task A (A-E3-Cal train-ref) complete -> {args.out_dir}', flush=True)
+    (notes / '共享阻尼校准参考.json').write_text(json.dumps(cal_payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    _make_figure(figs / '图1_共享阻尼固定训练参考验证集评估.pdf', df)
+    print(f'Shared damping train-reference calibration complete -> {args.out_dir}', flush=True)
 
 
 if __name__ == '__main__':

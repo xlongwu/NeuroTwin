@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Task A: Frozen A-E3 validation-split scan of shared damping conditional offset (d_rho).
+"""Validation-split scan of shared damping conditional offset (d_rho) for the frozen local-oscillator model.
 
 Strictly uses `--split val` ONLY (hard guard rejects `test`):
   logit(rho_z / rho_max) = a_z + delta_a_z'
@@ -32,7 +32,7 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from analysis.astra_analysis_utils import (
+from analysis.temporal_coupling_utils import (
     residual_acf1_error,
     sample_psd_fc_metrics,
     temporal_vs_metric,
@@ -437,8 +437,10 @@ def _make_figure(out_pdf: Path, df: pd.DataFrame) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--hc_ckpt', '--e3_hc_ckpt', dest='hc_ckpt',
+                        default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--mdd_ckpt', '--e3_mdd_ckpt', dest='mdd_ckpt',
+                        default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--split', default='val')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/共享阻尼条件偏移验证集扫描'))
@@ -448,7 +450,7 @@ def main():
     parser.add_argument('--sample_seed', type=int, default=DEFAULT_SAMPLE_SEED)
     args = parser.parse_args()
     if args.split != 'val':
-        raise SystemExit(f'错误：任务 A 严格仅允许使用验证集 val，拒绝 --split {args.split}')
+        raise SystemExit(f'错误：共享阻尼偏移扫描严格仅允许使用验证集 val，拒绝 --split {args.split}')
 
     device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
     tables = args.out_dir / '表格'
@@ -458,7 +460,7 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     all_rows, all_lags, all_stats = [], [], []
-    ckpts = {'HC': args.e3_hc_ckpt, 'MDD': args.e3_mdd_ckpt}
+    ckpts = {'HC': args.hc_ckpt, 'MDD': args.mdd_ckpt}
     for cohort, mode in COHORTS:
         rows, lrows, st = run_cohort_scan(
             cohort, mode, ckpts[cohort], args.data_root, device,

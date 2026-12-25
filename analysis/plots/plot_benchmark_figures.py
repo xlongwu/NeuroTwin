@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Generate publication-grade Chinese PDF figures for NeuroTwin V9 (T2/T3/T5).
+"""Generate publication-grade Chinese PDF figures for unified benchmark, normative audit, and multiseed replication.
 
 Visual style follows plot-is-all-you-need gallery card `model-results-panel`:
   palette: #27348b (deep blue), #7b5fb8 (purple), #b5121b (deep red),
@@ -13,7 +13,7 @@ import os
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-v9-fig-mpl'))
+os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'neurotwin-benchmark-fig-mpl'))
 import matplotlib
 matplotlib.use('Agg')
 from matplotlib import font_manager
@@ -21,8 +21,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-V9_DIR = ROOT / 'results/NeuroTwin_V9_最终验证'
+ROOT = Path(__file__).resolve().parents[2]
+BENCHMARK_RESULTS_DIR = ROOT / 'results/NeuroTwin_V9_最终验证'
 
 MODEL_COLORS = {
     'V8': '#64748b',
@@ -53,9 +53,9 @@ def _configure_fonts() -> None:
     plt.rcParams['axes.linewidth'] = 0.8
 
 
-def make_t2_figures() -> None:
-    tdir = V9_DIR / '统一性能评估/表格'
-    fdir = V9_DIR / '统一性能评估/图片'
+def make_benchmark_figures() -> None:
+    tdir = BENCHMARK_RESULTS_DIR / '统一性能评估/表格'
+    fdir = BENCHMARK_RESULTS_DIR / '统一性能评估/图片'
     fdir.mkdir(parents=True, exist_ok=True)
 
     df_hc = pd.read_csv(tdir / '核心八指标主表_HC.csv').set_index('模型').reindex(MODEL_ORDER)
@@ -164,9 +164,9 @@ def make_t2_figures() -> None:
     plt.close(fig)
 
 
-def make_t3_figures() -> None:
-    tdir = V9_DIR / '机制与可解释性分析/表格'
-    fdir = V9_DIR / '机制与可解释性分析/图片'
+def make_normative_figures() -> None:
+    tdir = BENCHMARK_RESULTS_DIR / '机制与可解释性分析/表格'
+    fdir = BENCHMARK_RESULTS_DIR / '机制与可解释性分析/图片'
     fdir.mkdir(parents=True, exist_ok=True)
 
     dev_path = tdir / 'Q3_常模偏离校准前后对比_含FDR.csv'
@@ -220,11 +220,11 @@ def make_t3_figures() -> None:
     plt.close(fig)
 
 
-def make_t5_figures() -> None:
-    tdir = V9_DIR / '多随机种子验证/表格'
+def make_multiseed_figures() -> None:
+    tdir = BENCHMARK_RESULTS_DIR / '多随机种子验证/表格'
     if not (tdir / '三种子核心八指标_HC.csv').is_file():
         return
-    fdir = V9_DIR / '多随机种子验证/图片'
+    fdir = BENCHMARK_RESULTS_DIR / '多随机种子验证/图片'
     fdir.mkdir(parents=True, exist_ok=True)
     hc = pd.read_csv(tdir / '三种子核心八指标_HC.csv').set_index('指标')
     md = pd.read_csv(tdir / '三种子核心八指标_MDD.csv').set_index('指标')
@@ -254,16 +254,21 @@ def make_t5_figures() -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--only', choices=['all', 't2', 't3', 't5'], default='all')
+    parser.add_argument(
+        '--only',
+        choices=['all', 'benchmark', 'normative', 'multiseed', 't2', 't3', 't5'],
+        default='all',
+        help='选择绘图子集（benchmark/normative/multiseed；兼容旧别名 t2/t3/t5）',
+    )
     args = parser.parse_args()
     _configure_fonts()
-    if args.only in ('all', 't2'):
-        make_t2_figures()
-    if args.only in ('all', 't3'):
-        make_t3_figures()
-    if args.only in ('all', 't5'):
-        make_t5_figures()
-    print(f'PDF figures generated ({args.only}) -> {V9_DIR}', flush=True)
+    if args.only in ('all', 'benchmark', 't2'):
+        make_benchmark_figures()
+    if args.only in ('all', 'normative', 't3'):
+        make_normative_figures()
+    if args.only in ('all', 'multiseed', 't5'):
+        make_multiseed_figures()
+    print(f'PDF figures generated ({args.only}) -> {BENCHMARK_RESULTS_DIR}', flush=True)
 
 
 if __name__ == '__main__':

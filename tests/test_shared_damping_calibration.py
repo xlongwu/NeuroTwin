@@ -1,4 +1,4 @@
-"""Unit tests for formal A-E3-Cal shared damping calibration and unbiased CRPS."""
+"""Unit tests for fixed training-reference shared damping calibration and unbiased CRPS."""
 from __future__ import annotations
 
 import json
@@ -19,7 +19,7 @@ from train.paired_horizon import paired_horizon_log_scores
 from train.prob_losses import crps_per_horizon, low_rank_gaussian_nll_per_horizon
 
 
-def _tiny_e3(seed: int = 123) -> NeuroTwinTFM:
+def _tiny_local_osc_model(seed: int = 123) -> NeuroTwinTFM:
     torch.manual_seed(seed)
     return NeuroTwinTFM(
         features=6, context_max=64, patch_len=8, dim=8, num_layers=1,
@@ -46,7 +46,7 @@ def _make_ref(model: NeuroTwinTFM, mu_neg: list[float], *, sha: str = 'abc123', 
 
 
 def test_shared_damping_formula_invariance_and_disable():
-    model = _tiny_e3(42)
+    model = _tiny_local_osc_model(42)
     mu_neg = [-1.2, -0.5, 0.0]
     cal = SharedDampingCalibrator(
         mu_neg=torch.tensor(mu_neg),
@@ -69,7 +69,7 @@ def test_shared_damping_formula_invariance_and_disable():
         cal.enabled = True
         mu_cal, aux_cal = wrapped(x, num_samples=8, sample_seed=20261010, return_temporal_logits=True)
 
-    # Disabled wrapper matches raw A-E3 bit-for-bit.
+    # Disabled wrapper matches uncalibrated model bit-for-bit.
     torch.testing.assert_close(mu_off, mu_raw, atol=0.0, rtol=0.0)
     for k in ('L', 'sigma', 'rho_z', 'rho_u', 'omega_z', 'omega_u', 'samples'):
         torch.testing.assert_close(aux_off[k], aux_raw[k], atol=0.0, rtol=0.0)
@@ -127,8 +127,8 @@ def test_preserves_between_subject_shift_differences():
 
 
 def test_binding_rejects_mismatched_weight_or_reference(tmp_path: Path):
-    m1 = _tiny_e3(1)
-    m2 = _tiny_e3(2)
+    m1 = _tiny_local_osc_model(1)
+    m2 = _tiny_local_osc_model(2)
     with torch.no_grad():
         m2.cov_head.rho_z_logits.add_(0.25)
     ref_path = tmp_path / 'ref.json'

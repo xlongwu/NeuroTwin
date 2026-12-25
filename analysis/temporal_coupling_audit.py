@@ -1,11 +1,11 @@
 # coding=utf-8
-"""Astra Q1/Q2 机制审计：LCR 四臂剥离、跨时距置换、ΔPLS_d、双层指纹与特质–状态分解。
+"""跨时距依赖与振荡 Q1/Q2 机制审计：LCR 四臂剥离、跨时距置换、ΔPLS_d、双层指纹与特质–状态分解。
 
-设计要点（与 Astra_可解释性分析方案.md 对齐）：
+设计要点（与 跨时距依赖可解释性分析方案.md 对齐）：
 - 冻结权重与数据协议只读；LCR 四臂在同一次主干前向上通过推理期 hook 复用，
   不修改模型源码或权重；
 - 每批输出保存到 中间产物/核心特征/<cell>/批次_XXXXX.npz，可按批次断点续算；
-- 仅 test 单元执行四臂/指纹/置换/路径分解，HC-train 与 V8 对照单元走轻量路径；
+- 仅 test 单元执行四臂/指纹/置换/路径分解，HC-train 与基线对照单元走轻量路径；
 - 所有被试级汇总先在被试内对 8 锚点求均值，再在跨被试等权统计。
 """
 from __future__ import annotations
@@ -25,8 +25,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from analysis.astra_analysis_utils import (
-    ALL_LAGS, ASTRA_EXPECTED_SHA, COHORT_MODE, DEFAULT_OUT, SAMPLE_SEED,
+from analysis.temporal_coupling_utils import (
+    ALL_LAGS, LOCAL_OSC_EXPECTED_SHA, COHORT_MODE, DEFAULT_OUT, SAMPLE_SEED,
     VIEW_DEMO, VIEW_FULL, acf_markers_numpy, as_batch_param_tensor,
     capture_cov_input, condition_stats_for, continuation_acw_features,
     cov_dict_from_aux, delta_pls_from_scores, lcr_arm_loadings, load_prob_checkpoint,
@@ -366,7 +366,7 @@ def run_extract(ns) -> dict:
         raise FileNotFoundError(f'找不到权重：{ckpt}')
     digest = sha256_file(ckpt)
     if ns.source_type == 'astra' and not getattr(ns, 'skip_expected_sha', False):
-        expected = ASTRA_EXPECTED_SHA.get(ns.source_cohort)
+        expected = LOCAL_OSC_EXPECTED_SHA.get(ns.source_cohort)
         if expected and digest != expected:
             raise ValueError(f'Astra {ns.source_cohort} 权重 SHA256 不一致：{digest}')
     # 构建 loader：目标队列与来源权重不同时使用目标队列 checkpoint 的划分/条件表
@@ -834,25 +834,27 @@ def main():
     p_ext.add_argument('--limit_batches', type=int, default=None)
     p_ext.add_argument('--verbose', action='store_true')
     p_ext.add_argument('--skip_expected_sha', action='store_true',
-                       help='允许使用 E1 等无 LCR 消融权重复用 source_type=astra 的特征与常模流水线')
+                       help='允许使用无 LCR 消融权重复用跨时距依赖特征与常模流水线')
     for flag in ('compute_arms', 'compute_shuffle', 'compute_fp', 'compute_path',
                  'compute_metrics', 'compute_acw'):
         p_ext.add_argument('--' + flag, action='store_true')
     p_sum = sub.add_parser('summarize', help='由核心特征缓存汇总 Q1/Q2 表格')
     p_sum.add_argument('--data_root', default=None)
     p_sum.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
-    p_sum.add_argument('--astra_hc_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/HC/pretrain_best.pt'))
-    p_sum.add_argument('--astra_mdd_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/MDD/finetune_best.pt'))
-    p_sum.add_argument('--v8_hc_ckpt', default=None)
-    p_sum.add_argument('--v8_mdd_ckpt', default=None)
+    p_sum.add_argument('--primary_hc_ckpt', '--astra_hc_ckpt', dest='primary_hc_ckpt',
+                       default=str(ROOT / 'checkpoints/NeuroTwin_V9/HC/pretrain_best.pt'))
+    p_sum.add_argument('--primary_mdd_ckpt', '--astra_mdd_ckpt', dest='primary_mdd_ckpt',
+                       default=str(ROOT / 'checkpoints/NeuroTwin_V9/MDD/finetune_best.pt'))
+    p_sum.add_argument('--baseline_hc_ckpt', '--v8_hc_ckpt', dest='baseline_hc_ckpt', default=None)
+    p_sum.add_argument('--baseline_mdd_ckpt', '--v8_mdd_ckpt', dest='baseline_mdd_ckpt', default=None)
     ns = parser.parse_args()
     if ns.action == 'extract':
         print(json.dumps(run_extract(ns), ensure_ascii=False, indent=2))
     elif ns.action == 'summarize':
         summarize_q1q2(ns)
         write_static_ar1_parameters(Path(ns.out_dir).resolve(), {
-            'Astra_HC': ns.astra_hc_ckpt, 'Astra_MDD': ns.astra_mdd_ckpt,
-            'V8_HC': ns.v8_hc_ckpt, 'V8_MDD': ns.v8_mdd_ckpt,
+            'Primary_HC': ns.primary_hc_ckpt, 'Primary_MDD': ns.primary_mdd_ckpt,
+            'Baseline_HC': ns.baseline_hc_ckpt, 'Baseline_MDD': ns.baseline_mdd_ckpt,
         })
 
 

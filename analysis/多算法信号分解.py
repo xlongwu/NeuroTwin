@@ -26,7 +26,7 @@ import pandas as pd
 import pywt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analysis.h18_data import calibrate_raw
+from analysis.raw_fc_utils import calibrate_raw
 from analysis.signal_decomposition import METHODS, Decomposition, decompose, metrics, mvmd
 from analysis.author_decomposition import damd, stvmd, source_identity
 from analysis.训练数据多尺度分解 import configure_plot
