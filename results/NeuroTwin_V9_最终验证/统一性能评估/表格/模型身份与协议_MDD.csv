@@ -1,0 +1,5 @@
+﻿队列,模型,权重路径,权重SHA256,split_hash,被试数,校准
+MDD,V8,/data3/Digital_Brain/NeuroTwin/checkpoints/正式概率方案/MDD/finetune_best.pt,6405dcb4e0323863603919bf5eea52e55e1352cfe7c76267c85772070bca0072,39f1f4f7aa8c501f,251,无
+MDD,A-E1,checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt,f0207f9eeacfffd1ea08a5c2706437e2ab119da56ffdd2ea1e43076e6f958d9f,39f1f4f7aa8c501f,251,无
+MDD,A-E3,checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt,7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10,39f1f4f7aa8c501f,251,无
+MDD,A-E3-Cal,checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt,7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10,39f1f4f7aa8c501f,251,MDD-train(alpha=0.0)

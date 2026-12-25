@@ -382,9 +382,9 @@ def _make_figure(out_pdf: Path, dev_df: pd.DataFrame, glob_df: pd.DataFrame, cv_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cal_json', type=Path, default=Path('results/Astra消融_E3_局域复振子/A-E3-Cal_固定训练参考校准/说明/A-E3-Cal_校准参考.json'))
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt')
+    parser.add_argument('--cal_json', type=Path, default=Path('checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json'))
+    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--alpha', type=float, default=None, help='覆盖校准 JSON 中的推荐 alpha')
     parser.add_argument('--e3_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/机制与可解释性分析'))
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')

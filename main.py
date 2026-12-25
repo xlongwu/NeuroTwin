@@ -333,7 +333,7 @@ def parse_args(argv=None):
                          **cfg.get('training_by_mode', {}).get(known.mode, {})}
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--mode', choices=['pretrain','finetune'], default='pretrain')
-    parser.add_argument('--config', default='', help='训练配置 JSON；默认 V8，Astra 使用 configs/experiments/astra.json')
+    parser.add_argument('--config', default='', help='训练配置 JSON；默认 V8（configs/neurotwin.json），V9 使用 configs/experiments/neurotwin_v9.json')
     for section in ('architecture','loss','probabilistic','training','data_and_split'):
         items = training_defaults if section == 'training' else cfg.get(section, {})
         for key, val in items.items():

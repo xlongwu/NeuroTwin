@@ -48,10 +48,10 @@ from utils.site_subset import parse_site
 ALL_LAGS = FIT_LAGS + HELD_OUT_LAGS
 DEFAULT_DATA_ROOT = None  # 由 CLI 或 checkpoint 元数据解析，禁止在业务逻辑中硬编码
 SAMPLE_SEED = 20261010
-DEFAULT_OUT = ROOT / 'results/Astra联合训练/机制与可解释性分析'
+DEFAULT_OUT = ROOT / 'results/NeuroTwin_V9_最终验证/机制与可解释性分析'
 ASTRA_EXPECTED_SHA = {
-    'HC': '6bc17917773e4be065c201427185a86c7fa56710a82595ea40addcba8facd1ae',
-    'MDD': 'fb05fb2afe99fbf57d5b4f941227edcdc48b4a942cea1ec7322329fae4668371',
+    'HC': '9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707',
+    'MDD': '7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10',
 }
 COHORT_MODE = {'HC': 'pretrain', 'MDD': 'finetune'}
 VIEW_DEMO = '仅共享人口学'

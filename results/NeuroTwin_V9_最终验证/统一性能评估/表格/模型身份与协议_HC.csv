@@ -1,0 +1,5 @@
+﻿队列,模型,权重路径,权重SHA256,split_hash,被试数,校准
+HC,V8,/data3/Digital_Brain/NeuroTwin/checkpoints/正式概率方案/HC/pretrain_best.pt,32d1abcf148219fdb7bafe27246417dee8cd35cd93d8f0ab3bcda2ab3ecb844a,6bd4dba9229bcfb5,218,无
+HC,A-E1,checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt,de54bc026cbbb37190c3aba5999b706dffc92b2a4fac1dd797407e401ab83cc5,6bd4dba9229bcfb5,218,无
+HC,A-E3,checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt,9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707,6bd4dba9229bcfb5,218,无
+HC,A-E3-Cal,checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt,9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707,6bd4dba9229bcfb5,218,HC-train(alpha=0.0)

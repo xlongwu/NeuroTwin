@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # Serial execution of Seed-1 (2025) and Seed-2 (2026) on cuda:1
-# Strictly preserves configs/experiments/astra_e3_local_osc.json and changes ONLY --seed.
+# Strictly preserves configs/experiments/neurotwin_v9.json and changes ONLY --seed.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 DATA_ROOT="${DATA_ROOT:-/home/user/Neurotwin_data}"
 DEVICE="${DEVICE:-cuda:1}"
-CONFIG="configs/experiments/astra_e3_local_osc.json"
+CONFIG="configs/experiments/neurotwin_v9.json"
 CKPT_BASE="checkpoints/NeuroTwin_V9_多随机种子"
 OUT_BASE="results/NeuroTwin_V9_最终验证/多随机种子验证"
 mkdir -p "$CKPT_BASE" "$OUT_BASE/中间产物" "$OUT_BASE/说明"
@@ -75,9 +75,9 @@ run_seed "Seed-2" 2026
 echo "[$(date '+%F %T')] Running Seed-0 review & 3-seed aggregation"
 python3 -m analysis.v9_seed_review \
   --seed_tag "Seed-0" \
-  --hc_ckpt "checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt" \
-  --mdd_ckpt "checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt" \
-  --cal_ref "results/Astra消融_E3_局域复振子/A-E3-Cal_固定训练参考校准/说明/A-E3-Cal_校准参考.json" \
+  --hc_ckpt "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt" \
+  --mdd_ckpt "checkpoints/NeuroTwin_V9/MDD/finetune_best.pt" \
+  --cal_ref "checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json" \
   --data_root "$DATA_ROOT" --device "$DEVICE" \
   --out_dir "$OUT_BASE/中间产物"
 

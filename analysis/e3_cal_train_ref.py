@@ -361,8 +361,8 @@ def _make_figure(out_pdf: Path, df: pd.DataFrame) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--e3_hc_ckpt', default='checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt')
+    parser.add_argument('--e3_hc_ckpt', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--e3_mdd_ckpt', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/Astra消融_E3_局域复振子/A-E3-Cal_固定训练参考校准'))
     parser.add_argument('--device', default='cuda:1')

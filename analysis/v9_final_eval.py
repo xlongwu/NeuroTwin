@@ -322,13 +322,13 @@ def _paired_table(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--v8_hc', default='/data3/Digital_Brain/NeuroTwin/checkpoints/正式概率方案/HC/pretrain_best.pt')
-    parser.add_argument('--v8_mdd', default='/data3/Digital_Brain/NeuroTwin/checkpoints/正式概率方案/MDD/finetune_best.pt')
+    parser.add_argument('--v8_hc', default='checkpoints/正式概率方案/HC/pretrain_best.pt')
+    parser.add_argument('--v8_mdd', default='checkpoints/正式概率方案/MDD/finetune_best.pt')
     parser.add_argument('--e1_hc', default='checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt')
     parser.add_argument('--e1_mdd', default='checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt')
-    parser.add_argument('--e3_hc', default='checkpoints/Astra消融_E3_局域复振子/HC/pretrain_best.pt')
-    parser.add_argument('--e3_mdd', default='checkpoints/Astra消融_E3_局域复振子/MDD/finetune_best.pt')
-    parser.add_argument('--cal_ref', default='results/Astra消融_E3_局域复振子/A-E3-Cal_固定训练参考校准/说明/A-E3-Cal_校准参考.json')
+    parser.add_argument('--e3_hc', default='checkpoints/NeuroTwin_V9/HC/pretrain_best.pt')
+    parser.add_argument('--e3_mdd', default='checkpoints/NeuroTwin_V9/MDD/finetune_best.pt')
+    parser.add_argument('--cal_ref', default='checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json')
     parser.add_argument('--ge6_npz', default='', help='可选：只读导出的 G-E6 逐被试结果 .npz')
     parser.add_argument('--data_root', default='/home/user/Neurotwin_data')
     parser.add_argument('--out_dir', type=Path, default=Path('results/NeuroTwin_V9_最终验证/统一性能评估'))

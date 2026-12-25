@@ -170,6 +170,7 @@ class TwinSession:
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config',default='',help='配置 JSON（默认 configs/neurotwin.json；V9 可传 configs/experiments/neurotwin_v9.json）')
     parser.add_argument('--checkpoint',default='')
     parser.add_argument('--mode',choices=['pretrain','finetune'],default='finetune')
     parser.add_argument('--raw',required=True)
@@ -182,7 +183,7 @@ def main():
     parser.add_argument('--out_npz',default='')
     parser.add_argument('--output',default='')
     ns=parser.parse_args()
-    checkpoint=ns.checkpoint or str(registered_weight_path(load_model_config(),ns.mode))
+    checkpoint=ns.checkpoint or str(registered_weight_path(load_model_config(ns.config or None),ns.mode))
     session=TwinSession(checkpoint,ns.device,ns.condition_file or None,
                         data_root=ns.data_root or None)
     session.subject_id=ns.subject_id

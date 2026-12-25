@@ -2536,8 +2536,8 @@ def main():
         p.add_argument('--data_root', default=None)
         p.add_argument('--out_dir', type=Path, default=DEFAULT_OUT)
     for p in (p_cf, p_no, p_q4, p_q4s):
-        p.add_argument('--astra_hc_ckpt', default=str(ROOT / 'checkpoints/Astra联合训练/HC/pretrain_best.pt'))
-        p.add_argument('--astra_mdd_ckpt', default=str(ROOT / 'checkpoints/Astra联合训练/MDD/finetune_best.pt'))
+        p.add_argument('--astra_hc_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/HC/pretrain_best.pt'))
+        p.add_argument('--astra_mdd_ckpt', default=str(ROOT / 'checkpoints/NeuroTwin_V9/MDD/finetune_best.pt'))
         p.add_argument('--batch_size', type=int, default=32)
         p.add_argument('--workers', type=int, default=8)
         p.add_argument('--threads_per_worker', type=int, default=8)

@@ -40,22 +40,41 @@ V9 参数量：HC `6,796,008`、MDD `6,806,728`（较 V8 仅增 `116` 个静态�
 
 ## 五、复现命令
 
+正式推理仅需上表中的两份最佳权重和校准参考。多种子复核按以下目录配对，权重、结果和中间产物均需在本地准备。
+
+- 复核种子目录名为 `Seed-1_2025` 和 `Seed-2_2026`。各自最佳权重位于 `checkpoints/NeuroTwin_V9_多随机种子/<目录名>/` 下的 HC 和 MDD 子目录。
+- 各种子使用 `results/NeuroTwin_V9_最终验证/多随机种子验证/中间产物/<目录名>_校准参考/说明/A-E3-Cal_校准参考.json`，不得跨种子替换。
+- 五模型复评另需 V8、`checkpoints/Astra消融_E1_PLS/` 的两队列最佳权重及下方 G-E6 数据。Q1–Q4 复核沿用 `results/Astra消融_E3_局域复振子/` 的源表及 E1、E3 的核心特征与常模流形扰动缓存。历史训练断点和日志不参与推理。
+- 运行前设置外部数据根目录 DATA_ROOT 和独立输出目录 V9_EVAL_OUT，避免覆盖已归档结果。
+
 ```bash
+# V9 两阶段训练与固定训练集校准参考生成（可选，复现权重时执行）
+python3 main.py --config configs/experiments/neurotwin_v9.json --mode pretrain --data_root "$DATA_ROOT" --device cuda:0
+python3 main.py --config configs/experiments/neurotwin_v9.json --mode finetune --data_root "$DATA_ROOT" --device cuda:0
+python3 -m analysis.e3_cal_train_ref \
+  --e3_hc_ckpt checkpoints/NeuroTwin_V9/HC/pretrain_best.pt \
+  --e3_mdd_ckpt checkpoints/NeuroTwin_V9/MDD/finetune_best.pt \
+  --data_root "$DATA_ROOT" --device cuda:0
+# 多种子复核串行脚本（Seed-1 2025 / Seed-2 2026 + 三种子汇总）
+DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/run_v9_multiseed.sh
+
 # 严格加载与 SHA256 校验（V8 基线 + V9 正式版）
 python3 model.py --mode pretrain --device cpu
 python3 model.py --mode finetune --device cpu
 python3 model.py --config configs/experiments/neurotwin_v9.json --mode pretrain --device cpu
 python3 model.py --config configs/experiments/neurotwin_v9.json --mode finetune --device cpu
 
-# V9 统一 FP32 评估（对照 V8 / V9）
+# V9 统一 FP32 评估（V8、A-E1、A-E3、A-E3-Cal、G-E6）
 python3 -m analysis.v9_final_eval \
   --v8_hc checkpoints/正式概率方案/HC/pretrain_best.pt \
   --v8_mdd checkpoints/正式概率方案/MDD/finetune_best.pt \
   --e3_hc checkpoints/NeuroTwin_V9/HC/pretrain_best.pt \
   --e3_mdd checkpoints/NeuroTwin_V9/MDD/finetune_best.pt \
   --cal_ref checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json \
+  --ge6_npz results/NeuroTwin_V9_最终验证/统一性能评估/中间产物/G-E6_逐被试指标.npz \
+  --out_dir "${V9_EVAL_OUT:?}" \
   --data_root "$DATA_ROOT" --device cuda:1
 
 # V9 正式回归测试
-python3 -m pytest tests/test_shared_damping_calibration.py tests/test_temporal_calibration.py tests/test_e3_local_osc.py -q
+python3 -m pytest tests/test_shared_damping_calibration.py tests/test_temporal_calibration.py tests/test_e3_local_osc.py tests/test_astra_analysis.py -q
 ```

@@ -20,6 +20,8 @@
 | **V8 HC 预训练**（基线） | 保留 | `checkpoints/正式概率方案/HC/pretrain_best.pt` | 60 | 见 `configs/neurotwin.json` |
 | **V8 MDD 微调**（基线） | 保留 | `checkpoints/正式概率方案/MDD/finetune_best.pt` | 40 | 见 `configs/neurotwin.json` |
 
+主权重、复核种子及分析输入在本地单独保存。目录与五模型复评命令见 [V9 正式方案](docs/方案计划/NeuroTwin_V9_正式方案.md#五复现命令)。
+
 ### V9 vs V8 统一独立测试集核心八指标（FP32，S=24，`sample_seed=20261010`）
 
 完整评估表与配对检验见 [results/NeuroTwin_V9_最终验证/统一性能评估/](results/NeuroTwin_V9_最终验证/统一性能评估/)：
@@ -161,14 +163,14 @@ $$
 ## 目录结构
 
 ```text
-configs/            唯一正式配置（configs/neurotwin.json）
+configs/            V8 基线配置（configs/neurotwin.json）与 V9 正式配置（configs/experiments/neurotwin_v9.json）
 model.py            配置加载、模型构建、SHA256 与权重严格核对
-main.py             唯一训练入口（HC 预训练 → MDD 条件微调）
-inference_twin.py   原始扫描与字段表推理（TwinSession）
-models/             主干、多尺度、相位、图先验、条件与概率模块
-train/              保真损失、概率损失、优化器、训练状态与评价指标
-analysis/           概率评估、均值评估、机制与病理分析
-scripts/             pretrain.sh / finetune.sh / train.sh
+main.py             唯一训练入口（支持 V8 基线与 V9 两阶段训练：HC 预训练 → MDD 条件微调）
+inference_twin.py   原始扫描与字段表推理（TwinSession，支持 --config 切换 V8/V9 注册权重）
+models/             主干、多尺度、相位、图先验、条件、概率与共享阻尼校准模块
+train/              保真损失、概率损失、精确 PLS 评分、优化器、训练状态与评价指标
+analysis/           概率评估、V9 统一评估与校准参考生成、均值评估、机制与病理分析
+scripts/            pretrain.sh / finetune.sh / train.sh / run_v9_multiseed.sh
 tests/              pytest 测试
 results/            本地分析产物
 checkpoints/        本地模型权重与训练状态
@@ -223,6 +225,31 @@ python inference_twin.py \
 
 ## 两阶段训练
 
+### NeuroTwin V9（A-E3-Cal，正式版）
+
+```bash
+# 1. V9 HC 从头预训练（默认输出 checkpoints/NeuroTwin_V9/HC/）
+python main.py --config configs/experiments/neurotwin_v9.json --mode pretrain \
+  --data_root "$DATA_ROOT" --device cuda:0
+
+# 2. V9 MDD 条件微调（默认加载 checkpoints/NeuroTwin_V9/HC/pretrain_best.pt）
+python main.py --config configs/experiments/neurotwin_v9.json --mode finetune \
+  --data_root "$DATA_ROOT" --device cuda:0
+
+# 3. 基于训练集生成并固化共享阻尼校准参考（禁止使用 val/test）
+python -m analysis.e3_cal_train_ref \
+  --e3_hc_ckpt checkpoints/NeuroTwin_V9/HC/pretrain_best.pt \
+  --e3_mdd_ckpt checkpoints/NeuroTwin_V9/MDD/finetune_best.pt \
+  --data_root "$DATA_ROOT" --device cuda:0
+
+# 也可通过脚本入口训练或串行复核多种子（2025/2026）
+CONFIG=configs/experiments/neurotwin_v9.json DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/pretrain.sh
+CONFIG=configs/experiments/neurotwin_v9.json DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
+DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/run_v9_multiseed.sh
+```
+
+### V8 历史正式基线
+
 ```bash
 # HC 从头预训练（默认输出 checkpoints/正式概率方案/HC/）
 python main.py --mode pretrain --data_root "$DATA_ROOT" --device cuda:0
@@ -249,6 +276,7 @@ DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 | 变量 | 作用 |
 |---|---|
 | `PYTHON` | Python 解释器 |
+| `CONFIG` | 配置 JSON（未设时默认 `configs/neurotwin.json`；V9 设为 `configs/experiments/neurotwin_v9.json`） |
 | `DATA_ROOT` | 数据根目录 |
 | `DEVICE` | `cuda:0` / `cpu` |
 | `CHECKPOINT_DIR` | 输出根目录 |
@@ -387,8 +415,11 @@ checkpoints/<实验目录>/
 
 ```bash
 python -m pytest -q
+python -m pytest tests/test_shared_damping_calibration.py tests/test_temporal_calibration.py tests/test_e3_local_osc.py tests/test_astra_analysis.py tests/test_training_scripts_contract.py -q
 python model.py --mode pretrain --device cpu
 python model.py --mode finetune --device cpu
+python model.py --config configs/experiments/neurotwin_v9.json --mode pretrain --device cpu
+python model.py --config configs/experiments/neurotwin_v9.json --mode finetune --device cpu
 ```
 
 ## 协作与参考
