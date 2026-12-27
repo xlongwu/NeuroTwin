@@ -1,0 +1,19 @@
+{
+  "n_subjects_per_cohort": 32,
+  "hc_sites_covered": 32,
+  "mdd_sites_covered": 32,
+  "cross_weight_receiver_spearman": 0.9914888709491407,
+  "cross_weight_ec_spearman": 0.8773091041422606,
+  "mdd_vs_hc_global_receiver_r": -0.28760104361733185,
+  "mdd_vs_hc_global_receiver_p": 0.15176964607078583,
+  "manifolds": {
+    "主口径_9维": {
+      "explained_var": 0.9697126746177673,
+      "dim": 6
+    },
+    "扩展口径_17维": {
+      "explained_var": 0.98273766040802,
+      "dim": 10
+    }
+  }
+}

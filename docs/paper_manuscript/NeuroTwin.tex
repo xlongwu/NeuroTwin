@@ -1,0 +1,209 @@
+%% 
+%% Copyright 2007-2024 Elsevier Ltd
+%% 
+%% This file is part of the 'Elsarticle Bundle'.
+%% ---------------------------------------------
+%% 
+%% It may be distributed under the conditions of the LaTeX Project Public
+%% License, either version 1.3 of this license or (at your option) any
+%% later version.  The latest version of this license is in
+%%    http://www.latex-project.org/lppl.txt
+%% and version 1.3 or later is part of all distributions of LaTeX
+%% version 1999/12/01 or later.
+%% 
+%% The list of all files belonging to the 'Elsarticle Bundle' is
+%% given in the file `manifest.txt'.
+%% 
+%% Adapted from elsarticle-template-num.tex for NeuroTwin.
+\documentclass[preprint,12pt]{elsarticle}
+\usepackage{amsmath,amssymb,booktabs}
+\usepackage[hidelinks]{hyperref}
+\begin{document}
+\begin{frontmatter}
+\title{NeuroTwin models spatial uncertainty and temporal dependence in multi-step forecasts of resting-state brain activity}
+% Author names, affiliations and correspondence to be supplied.
+\begin{abstract}
+A digital brain twin designed to simulate an individual's ongoing brain activity must capture how the current brain state constrains what can happen next. Resting-state functional magnetic resonance imaging (rs-fMRI) provides a record of spontaneous regional fluctuations against which such forecasts can be tested. Point forecasts can attenuate oscillations when plausible trajectories differ in phase. Generative models can reproduce spectral and connectivity patterns, but agreement in these statistics alone leaves open how much uncertainty to assign to each region and how fluctuations should persist across time. Training a model to match oscillatory power can also change the amplitude of its mean forecast or the width of its prediction intervals. We propose NeuroTwin, a probabilistic framework that forecasts 64 seconds of regional activity from 128 seconds of rs-fMRI history. NeuroTwin uses signed correlations between 116 brain regions to guide a spatiotemporal Transformer and gradually increases the contribution of a wavelet-based forecast of low-frequency oscillations. It models uncertainty at each horizon through shared and region-specific fluctuations. Damped stochastic oscillators couple the shared fluctuations across time while preserving their variance at each step. During training, spectral and connectivity losses act on sampled trajectories through the temporal dynamics, with direct gradients to the predicted mean and spatial covariance blocked. We evaluate the framework in healthy controls and participants with major depressive disorder, examining regional prediction errors, interval coverage and connectivity across the forecast origin.
+% Results and conclusion to be completed after comparative evaluation.
+\end{abstract}
+\begin{keyword}
+Resting-state fMRI \sep Probabilistic forecasting \sep Functional connectivity \sep Predictive uncertainty
+\end{keyword}
+\end{frontmatter}
+
+\section{Introduction}
+Personalized digital brain twins offer a way to study how nonlinear interactions among brain regions give rise to the activity observed in an individual \cite{jirsa,herzog}. This question is particularly relevant to major depressive disorder (MDD), where differences in functional connectivity (FC) between patients and controls can depend on clinical history. For example, a multisite study detected reduced default mode network connectivity in recurrent MDD but found no such reduction in first-episode, drug-naive participants \cite{yan}. Resting-state functional magnetic resonance imaging (rs-fMRI) records the spontaneous fluctuations in blood oxygen level-dependent (BOLD) signals from which FC is estimated \cite{biswal}. These recordings allow us to ask how much of an individual's future activity can be anticipated from their current state. We propose four criteria for a brain twin intended to address this question in clinical research. It should quantify uncertainty at multiple forecast horizons, preserve regional covariance, low-frequency power and time-varying connectivity, and retain individual specificity across acquisition sites. Ultimately, it should also support tests of whether deviations from a healthy reference predict clinical variation and whether virtual perturbations yield independently verifiable hypotheses about the mechanisms involved.
+
+Existing approaches address different parts of this problem. The Virtual Brain simulates network dynamics under explicit biophysical assumptions \cite{tvb}, MINDy estimates individual nonlinear dynamics \cite{singh}, and neural perturbation inference (NPI) probes effective connectivity in a learned surrogate \cite{luo}. Neither successful simulation nor a reproducible perturbation response establishes how often a future observation falls inside a predicted interval. Point forecasts from models such as iTransformer and FFAformer \cite{liu,du} describe one continuation, leaving the dispersion of alternatives unspecified. Generative models can represent multiple futures. Diffusion-TS and NsDiff address spectral reconstruction and changing uncertainty, respectively \cite{yuan,ye}, while PDH-Diffusion incorporates regional interactions and multifractal dynamics into fMRI forecasting \cite{hu}. DSFM instead generates signals conditioned on diagnostic class \cite{dsfm}, a condition shared by participants whose current brain states can differ substantially. BrainLM and Brain-JEPA learn transferable representations, with BrainLM also supporting forecasting \cite{brainlm,jepa}. ComBat harmonization and normative modelling with PCNtoolkit address site effects and individual deviations \cite{combat,pcn}. Using these deviations to interpret a forecast requires knowing how much prediction error to expect for that participant, region and lead time.
+
+Three dependencies make it difficult to combine these capabilities. First, uncertainty about the phase of a slow oscillation grows as plausible continuations diverge. Their mean can lose power even if each trajectory retains the observed rhythm. Forcing the mean to recover that power can increase waveform error, whereas increasing the variance of independent noise can widen intervals without restoring residual autocorrelation. Second, regional errors can covary positively or negatively. Independently shuffling the simulated trajectories of each region preserves every regional prediction interval but disrupts this spatial dependence. Even shuffling whole volumes across trajectories at each time step preserves spatial covariance while disrupting temporal order. Third, acquisition effects can alter measured FC \cite{combat}. A large forecast error at a particular site could reflect a shift in the measurement distribution, ordinary uncertainty at a long horizon or an unusual individual trajectory. Distinguishing these explanations is a prerequisite for interpreting prediction errors as candidate markers of disease.
+
+We introduce NeuroTwin to model the conditional distribution of the next 64 seconds of regional BOLD activity given 128 seconds of history. We pretrain a spatiotemporal Transformer in healthy controls (HC) with demographic covariates and fine-tune it in MDD with additional clinical information. Signed correlations estimated from the visible history guide interactions among 116 regions. A wavelet-based forecast of low-frequency phase contributes progressively more to the predicted mean as lead time increases. Around this mean, shared damped oscillators and local autoregressive processes generate temporally correlated fluctuations. Regional loadings and scales specify their spatial covariance at each horizon. We train the spatial distribution with Gaussian likelihood and probabilistic scores, and direct spectral and connectivity losses through the temporal dynamics of sampled trajectories. The resulting distributions provide a reference for analysing individual residuals. The same conditional model can be queried after perturbing its input to examine how simulated responses depend on the initial state.
+
+We make three contributions. \textit{First}, we combine a signed graph with phase extrapolation and assess how regional errors evolve from 2 to 64 seconds in held-out HC and MDD participants (Table~\ref{tab:error}). \textit{Second}, we derive a joint model in which temporal persistence can vary at fixed spatial covariance (Section~\ref{sec:covariance}). We assess the uncertainty it assigns to regional activity using both analytic and sample-based intervals (Table~\ref{tab:coverage}). \textit{Third}, we restrict the direct influence of trajectory losses on the predicted mean and spatial scales and evaluate the resulting forecasts against empirical error covariance, residual autocorrelation, spectra and FC (Table~\ref{tab:structure}). This evaluation separates agreement in spatial patterns from agreement in how activity evolves over time.
+
+\section{Related work}
+\subsection{Forecasting regional activity}
+Multivariate forecasting models can represent an entire regional history as a token and use attention to estimate relationships among variables, as in iTransformer \cite{liu}. In rs-fMRI, the sign of an observed correlation and the phase of a low-frequency fluctuation provide additional information about the state at the forecast origin. Frequency filtering in FFAformer \cite{du} offers one way to exploit this structure. NeuroTwin uses a signed graph to guide interactions between regions and retains a separate oscillatory prediction whose contribution changes with lead time. The graph describes statistical dependence in the observed window. Directed responses to an intervention, as studied with surrogate perturbations \cite{luo}, require a different interpretation.
+
+\subsection{Generating conditional trajectories}
+Diffusion-TS combines signal reconstruction with a Fourier-domain objective \cite{yuan}. NsDiff models changes in predictive uncertainty through a non-stationary diffusion process \cite{ye}. In the setting closest to ours, PDH-Diffusion incorporates physiological constraints at multiple temporal resolutions \cite{hu}. These approaches motivate evaluating both the distribution of signal amplitudes and the structure of generated sequences. We use an explicit Gaussian model to make the relation between the two tractable. Its restriction to Gaussian conditional fluctuations gives closed-form intervals and a cross-horizon covariance that can be inspected directly.
+
+\section{Materials and methods}
+\subsection{Forecasting task and cohorts}
+We used regional BOLD time series from 116 regions of the Automated Anatomical Labeling atlas. The repetition time was $\Delta=2$~s. We used the first 32 volumes of each scan for fixed calibration. At each forecast origin, the model received the most recent $T=64$ volumes, denoted by $X\in\mathbb{R}^{T\times R}$ with $R=116$, and a vector of participant characteristics $c$. The target was the next $H=32$ volumes. We denote the vector of regional observations at lead $h$ by $Y_h\in\mathbb{R}^{R}$. All distributional statements below condition on $X$ and $c$.
+% Complete cohort provenance, eligibility, acquisition, preprocessing,
+% ethics, consent and training/validation counts from the study records.
+
+\subsection{History-dependent prediction of the mean}
+We normalize each regional history using its own window statistics and retain the inverse transformation for the forecast. A four-layer spatiotemporal Transformer uses signed functional associations estimated from this history as attention biases. In parallel, causal convolutions summarize changes at multiple time scales. Learnable complex wavelets with Gaussian envelopes extract oscillatory features in the Slow-4 and Slow-5 bands. We use the sampling interval to express wavelet frequencies in physical units.
+
+Future queries attend to the encoded history and undergo three rounds of refinement with shared parameters. Each round combines causal attention over forecast horizons with attention across regions. A horizon-dependent gate controls the influence of the signed graph. The resulting prediction $p_h$ captures changes supported by recent activity. A second path uses the estimated oscillatory state to extrapolate a regional signal $o_h$. Before reversing the window normalization, we combine the two predictions as
+\begin{align}
+ a_h &= 1-0.8\,\operatorname{sigmoid}\bigl(10(h/H-0.4)\bigr),\\
+ \widetilde{\mu}_h &= a_h p_h+(1-a_h)o_h+g_h\odot o_h ,
+\end{align}
+where $g_h$ denotes the learned oscillatory correction at horizon $h$ and $\odot$ is elementwise multiplication. The fixed coefficient of $p_h$ decreases from approximately 0.98 to 0.20. The correction allows the oscillatory amplitude to depend on the history. Inverting the normalization gives the conditional mean $\mu_h$ on the calibrated signal scale.
+
+\subsection{Spatial uncertainty and temporal dependence}
+\label{sec:covariance}
+We generate a continuation by adding shared and local fluctuations to the mean,
+\begin{equation}
+ Y_h=\mu_h+L_h z_h+D_h u_h,\qquad
+ D_h=\operatorname{diag}(\sigma_h).
+\end{equation}
+The decoder predicts a loading matrix $L_h\in\mathbb{R}^{R\times 8}$ and positive regional scales $\sigma_h$. Each component of $z_h$ is the first coordinate of a two-dimensional stochastic oscillator. For oscillator $k$, let $v_{h,k}$ denote its two coordinates and let $Q(\theta)$ denote a planar rotation through angle $\theta$. We use
+\begin{align}
+ v_{h,k}&=\rho_k Q(2\pi f_k\Delta)v_{h-1,k}
+          +\sqrt{1-\rho_k^2}\,\epsilon_{h,k},\\
+ u_{h,i}&=\eta_i u_{h-1,i}+\sqrt{1-\eta_i^2}\,\xi_{h,i},
+\end{align}
+where $i$ indexes regions. The initial states and innovations are independent standard Gaussian vectors or scalars of the appropriate dimension. The damping coefficients have magnitude below one. Spectral summaries and participant characteristics modulate the shared dynamics, with frequencies $f_k$ bounded above by 0.15~Hz.
+
+A rotation preserves the identity covariance. The innovation scales therefore maintain unit latent variance at every step, giving
+\begin{equation}
+ \Sigma_h=\operatorname{Cov}(Y_h\mid X,c)=L_hL_h^\top+D_h^2 .
+\end{equation}
+For a positive lag $d$ with $h+d\le H$, the corresponding cross-covariance is
+\begin{align}
+ \operatorname{Cov}(Y_{h+d},Y_h\mid X,c)
+ &=L_{h+d}A_d L_h^\top+D_{h+d}B_d D_h,\\
+ A_d&=\operatorname{diag}_{k}\bigl(\rho_k^d\cos(2\pi f_k d\Delta)\bigr),\\
+ B_d&=\operatorname{diag}_{i}\bigl(\eta_i^d\bigr).
+\end{align}
+Thus, at fixed loadings and scales, changing the oscillator frequency changes lagged covariance while preserving $\Sigma_h$. Stationarity of the latent processes is compatible with a different spatial covariance at each horizon.
+
+\subsection{Training objectives}
+We train the mean using waveform error, first differences, global and local correlations, and short-window spectral agreement. Intermediate predictions receive additional supervision during refinement. We evaluate the Gaussian negative log likelihood at each horizon using the low-rank covariance and the Woodbury identity. We sum these negative log densities over horizons for a given forecast, up to a normalization factor. The full path density would also involve the off-diagonal blocks of the cross-horizon covariance.
+
+We use 24 reparameterized trajectories for the energy and variogram scores. For six of these trajectories we construct an additional view for spectral and connectivity losses. Writing $\operatorname{sg}$ for an operation that preserves the forward value and sets its derivative to zero, this view is
+\begin{equation}
+ Y_h^{\mathrm{aux}}=\operatorname{sg}(\mu_h)
+ +\operatorname{sg}(L_h)z_h+\operatorname{sg}(D_h)u_h .
+\end{equation}
+We compare power spectra, relative band power, FC and sliding-window FC with their observed counterparts. The sliding windows span eight volumes and advance by four. The auxiliary losses can update the temporal dynamics through $z_h$ and $u_h$. They have no direct gradient through the three stopped outputs, although changes to shared features can still affect those outputs on subsequent passes.
+
+\section{Experiments and results}
+\subsection{Training and evaluation protocol}
+We trained the HC model with sex, age and education as conditioning variables. For MDD fine-tuning, we retained the preprocessing statistics for these variables and added episode status, an illness measure, medication status, and Hamilton depression and anxiety ratings. We froze the encoder and forecast refinement layers for three epochs. From epoch four, we updated the last two encoder blocks, the refinement layers and the associated normalization parameters alongside the adaptation modules. Neither stage used waveform augmentation. Validation selected the HC checkpoint at epoch 60 and the MDD checkpoint at epoch 40.
+% Confirm the clinical definition and units of the source field "illness".
+
+We split participants into training, validation and test sets in an 8:1:1 ratio, stratifying by dataset and acquisition site. The held-out evaluation included 1,744 forecast origins from 218 controls and 2,008 origins from 251 participants with MDD. Each participant contributed eight origins. For metrics defined at individual origins, we averaged across origins within each participant and then gave participants equal weight. We sampled 24 trajectories per origin with a fixed sampling seed of 20261010. We report descriptive estimates separately for the two fitted models.
+
+\subsection{Prediction error across horizons}
+We measured mean absolute error (MAE) between the conditional mean and the observed regional signals on the calibrated scale. The error was smallest at the first forecast step and increased substantially within the first 16 seconds (Table~\ref{tab:error}). In controls, MAE increased from 0.019 at two seconds to 0.613 at 16 seconds and 0.902 at 64 seconds. The corresponding values in the MDD cohort were 0.016, 0.592 and 0.890. A single average across the forecast period therefore obscures the difference between predicting the next volume and predicting activity one minute ahead.
+
+\begin{table}[htbp]
+\centering
+\caption{Regional prediction error at selected lead times and over the full forecast. The final column averages all 32 horizons.}
+\label{tab:error}
+\begin{tabular}{lrrrrr}
+\toprule
+Cohort & Participants & 2 s & 16 s & 64 s & Mean MAE\\
+\midrule
+HC  &218&0.0185&0.6135&0.9024&0.7499\\
+MDD &251&0.0164&0.5923&0.8897&0.7371\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Coverage and width of prediction intervals}
+For region $i$, the central 90\% Gaussian interval has endpoints $\mu_{h,i}\pm 1.645\sqrt{(\Sigma_h)_{ii}}$. We also estimated the fifth and ninety-fifth percentiles from the 24 draws at each region and horizon. We measured the fraction of observations inside each interval and the distance between its endpoints.
+
+Gaussian intervals widened as forecast error increased (Table~\ref{tab:coverage}). Coverage exceeded 90\% during the first eight steps and fell below 90\% during the final sixteen steps in both cohorts. Averaging over all horizons brought coverage closer to the nominal level. The sample quantiles produced narrower intervals in every time window. Across all horizons, the difference in coverage between the two procedures was 6.45 percentage points in controls and 6.51 percentage points in participants with MDD.
+
+\begin{table}[htbp]
+\centering
+\caption{Coverage and width of nominal 90\% regional prediction intervals. Coverage is expressed as a percentage and width in calibrated signal units. The two procedures use the same fitted distribution.}
+\label{tab:coverage}
+\begin{tabular}{llrrrr}
+\toprule
+& &\multicolumn{2}{c}{Gaussian}&\multicolumn{2}{c}{24 draws}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Cohort & Steps & Coverage & Width & Coverage & Width\\
+\midrule
+HC &1--8&91.20&1.528&84.89&1.359\\
+&9--16&89.50&3.485&83.03&3.106\\
+&17--32&89.36&3.741&82.85&3.329\\
+&1--32&89.86&3.124&83.41&2.781\\
+\midrule
+MDD &1--8&90.95&1.463&84.58&1.302\\
+&9--16&89.24&3.399&82.65&3.028\\
+&17--32&89.19&3.667&82.65&3.265\\
+&1--32&89.64&3.049&83.14&2.715\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Connectivity across the forecast origin}
+We joined the final 32 observed volumes to the 32 predicted volumes and compared the resulting FC pattern with the pattern obtained using the observed continuation. For the mean forecast, the Pearson correlations between connectivity patterns were 0.882 in HC and 0.880 in MDD. For sampled continuations, the corresponding values were 0.827 and 0.822. Both comparisons include the same 32 historical volumes in the predicted and reference windows. The correlations thus quantify agreement across the forecast boundary, with a contribution from the shared history.
+
+\subsection{Spatial and temporal structure of the forecasts}
+At each horizon, we pooled complete forecast origins within each cohort and compared the mean predicted covariance with the empirical covariance of the observed residuals. We correlated the upper triangular entries excluding the diagonal and averaged the correlations over horizons. For each origin, we also measured the absolute difference between observed and simulated lag-one residual autocorrelations after averaging over regions and, for simulations, over draws. We assessed spectral shape by correlating regional power spectra across nonzero Fourier bins in steps 17--32. For dynamic FC, we compared edge patterns in corresponding eight-volume windows entirely within the forecast, advancing four volumes at a time.
+
+\begin{table}[htbp]
+\centering
+\caption{Spatial and temporal agreement on held-out scans. Correlations describe pattern agreement. The residual autocorrelation row reports absolute error, for which smaller values indicate closer agreement.}
+\label{tab:structure}
+\begin{tabular}{lrr}
+\toprule
+Measure & HC & MDD\\
+\midrule
+Spatial error covariance, $r$ & 0.9199 & 0.9159\\
+Lag-one residual autocorrelation error & 0.2445 & 0.2091\\
+Spectral shape, steps 17--32, $r$ & 0.5236 & 0.5432\\
+Static FC, history and forecast, $r$ & 0.8268 & 0.8223\\
+Dynamic FC, forecast only, $r$ & 0.1994 & 0.1996\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Spatial covariance patterns correlated above 0.91 in both cohorts (Table~\ref{tab:structure}). This statistic measures the linear association of regional covariances across pairs and is insensitive to a common positive rescaling. Dynamic FC correlations were approximately 0.20. The shorter windows and exclusion of shared history distinguish this measure from static FC, so the difference between them cannot be attributed solely to changes in network dynamics.
+
+% Add matched external comparisons and module ablations when available.
+% \subsection{Comparison with other forecasting methods}
+% \subsection{Ablation studies}
+
+\section{Discussion}
+\subsection{What the prediction intervals establish}
+NeuroTwin assigned progressively wider ranges to regional activity as the forecast extended further from the observed scan. Across all 64 seconds, the Gaussian intervals covered close to nine in ten observations in both cohorts. The early and late windows show why this aggregate needs qualification. Excess coverage early in the forecast partly offset lower coverage later. Moreover, regional coverage averages over participants and regions, so it gives limited information about uncertainty for an individual participant.
+
+The difference between analytic and sampled intervals has a practical consequence for comparing forecasting methods. With 24 draws, the fifth percentile lies near the second smallest value in the ensemble. Few observations determine either tail, and a change in the quantile estimator can alter the reported width. The analytic interval provides a reference for measuring this effect in NeuroTwin. Repeated sampling at several ensemble sizes would help determine how much of the observed gap arises from finite sampling.
+
+\subsection{What remains uncertain about temporal structure}
+The covariance decomposition identifies a direct test of temporal dependence. Permuting the sample identities independently at each horizon while keeping regional vectors intact would preserve all empirical spatial distributions. A change in lagged residual correlations or spectral agreement after this permutation would isolate information carried by the ordering of the simulated volumes. Whether the learned oscillators improve these properties over simpler autoregressive dynamics remains an open empirical question.
+
+The connectivity analysis has two further limits. The shared history can increase agreement even when the continuations diverge. Computing connectivity on the forecast segment alone removes this overlap but leaves only 32 observations per region. The same 64-second window has a Fourier spacing of approximately 0.016~Hz, limiting the precision with which individual low-frequency peaks can be resolved. Longer observations would help distinguish persistent oscillations from short-window fluctuations.
+
+The site-stratified split tests new participants from the multisite sample. Generalization to an unseen scanner requires a separate site-held-out evaluation. Before interpreting a residual as a normative deviation, a healthy reference must be validated across sites and clinical subgroups. Likewise, a response to a virtual perturbation describes model sensitivity until tested against independent intervention data.
+
+Finally, the MDD model received additional clinical information and underwent cohort-specific fine-tuning. Differences between the two rows of Table~\ref{tab:error} therefore combine differences in participants, inputs and fitted parameters. Isolating the contribution of clinical information requires predictions for the same participants with those fields withheld under matched training conditions.
+
+\section{Conclusion}
+NeuroTwin describes spatial uncertainty at each forecast horizon and connects successive fluctuations through shared oscillators and local autoregressive processes. Across two held-out cohorts, regional coverage depended on both lead time and the procedure used to construct prediction intervals. The explicit covariance model makes it possible to assess temporal structure separately from these regional coverage estimates.
+
+% Insert verified ethics, data and code availability, funding, competing
+% interests and author contribution statements before submission.
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+\end{document}

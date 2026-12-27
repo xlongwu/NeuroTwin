@@ -1,0 +1,47 @@
+{
+  "HC_自权重_hc3": {
+    "ckpt_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+    "train_split_hash": "6bd4dba9229bcfb5",
+    "test_split_hash": "6bd4dba9229bcfb5",
+    "n_total": 218,
+    "n_nonov_96tr": 163,
+    "match_diag": {
+      "matched_receivers": 210,
+      "total_subjects": 218,
+      "k_donors_target": 3,
+      "mean_abs_age_gap": 6.755632582322357,
+      "mean_abs_fd_gap": 0.03033512222797927,
+      "sex_match_rate": 0.779896013864818
+    }
+  },
+  "MDD_自权重_完整条件": {
+    "ckpt_sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+    "train_split_hash": "39f1f4f7aa8c501f",
+    "test_split_hash": "39f1f4f7aa8c501f",
+    "n_total": 251,
+    "n_nonov_96tr": 193,
+    "match_diag": {
+      "matched_receivers": 247,
+      "total_subjects": 251,
+      "k_donors_target": 3,
+      "mean_abs_age_gap": 7.089080459770115,
+      "mean_abs_fd_gap": 0.032548871467236465,
+      "sex_match_rate": 0.8646723646723646
+    }
+  },
+  "MDD_统一HC权重_hc3": {
+    "ckpt_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+    "train_split_hash": "6bd4dba9229bcfb5",
+    "test_split_hash": "39f1f4f7aa8c501f",
+    "n_total": 251,
+    "n_nonov_96tr": 193,
+    "match_diag": {
+      "matched_receivers": 247,
+      "total_subjects": 251,
+      "k_donors_target": 3,
+      "mean_abs_age_gap": 7.089080459770115,
+      "mean_abs_fd_gap": 0.032548871467236465,
+      "sex_match_rate": 0.8646723646723646
+    }
+  }
+}

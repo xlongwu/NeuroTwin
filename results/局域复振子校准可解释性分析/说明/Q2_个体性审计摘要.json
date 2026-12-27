@@ -1,0 +1,16 @@
+{
+  "HC": {
+    "cohort": "HC",
+    "n_test_subjects": 218,
+    "replace_subset_n": 64,
+    "cal_delta_a_var_retention": 1.0000001192092896,
+    "cal_delta_a_rank_corr": 0.9999999954047903
+  },
+  "MDD": {
+    "cohort": "MDD",
+    "n_test_subjects": 251,
+    "replace_subset_n": 64,
+    "cal_delta_a_var_retention": 1.0000004768371582,
+    "cal_delta_a_rank_corr": 0.9999999993515623
+  }
+}

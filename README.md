@@ -2,11 +2,13 @@
 
 > 面向静息态 fMRI 的脑数字孪生模型：以 116 个 AAL ROI 的 64 TR 可见历史预测未来 32 TR 脑活动。
 
-输入为 `[B,64,116]`（TR=2 秒，扫描最早 32 TR 固定校准 + 历史窗口 RevIN），输出未来 32 TR，即 64 秒。主干为有符号历史功能图偏置引导的时空 Transformer、多尺度因果卷积历史编码、基于 `Δt=TR` 的可学习 Slow-4/Slow-5 复指数高斯小波基底（含物理谱摘要输出）、动态条件 CPM（1 层交叉注意力 Prelude + 3 轮带时距自适应图门控的共享时空分解 Loop Core）与 `alpha(h)` 振荡主路径融合；概率头输出逐时距低秩空间协方差和条件平稳复 AR(1) 阻尼振子潜变量。
+当前正式版本为 **V9 局域复振子与共享阻尼校准版**。模型接收形状为 `[B,64,116]` 的历史序列，输出未来 64 秒的条件均值和联合采样轨迹（TR = 2 秒）。扫描最早 32 TR 用于固定输入尺度，训练集估计的共享阻尼参考用于校准预测轨迹的跨时距依赖。
 
-## 正式方案：局域复振子与共享阻尼校准方案（保留基础概率基线）
+[快速开始](#快速开始) · [两阶段训练](#两阶段训练) · [性能分析报告](results/局域复振子校准性能评估/说明/性能分析综合报告.md) · [可解释性分析报告](results/局域复振子校准可解释性分析/说明/可解释性分析综合报告.md)
 
-当前正式定型方案为 **局域复振子与共享阻尼校准方案**（配置名 `neurotwin_local_osc_calibrated`，历史归档代号 `NeuroTwin V9` / `A-E3-Cal`），配置见 [configs/experiments/local_osc_calibrated.json](configs/experiments/local_osc_calibrated.json)，正式说明见 [docs/方案计划/局域复振子与共享阻尼校准正式方案.md](docs/方案计划/局域复振子与共享阻尼校准正式方案.md)。在基础无数据增强两阶段概率预测框架上新增三项冻结组件：
+## V9 正式配置与权重
+
+V9（配置名 `neurotwin_local_osc_calibrated`，历史归档代号 `NeuroTwin V9` / `A-E3-Cal`），配置见 [configs/experiments/local_osc_calibrated.json](configs/experiments/local_osc_calibrated.json)，正式说明见 [docs/方案计划/局域复振子与共享阻尼校准正式方案.md](docs/方案计划/局域复振子与共享阻尼校准正式方案.md)。在基础无数据增强两阶段概率预测框架上新增三项冻结组件：
 
 1. **精确两帧联合对数评分（PLS）**：`lambda_pls=0.5`，`use_lcr=false`，拟合 lag `1/2/4`，留出 lag `3/5/8`。
 2. **ROI 级局域复阻尼振荡核**：`use_local_osc=true`，`local_freq_init_hz=0.045`（仅增 `116` 个静态频率参数）。
@@ -20,45 +22,40 @@
 | **基础概率基线 HC 预训练**（保留） | 保留 | `checkpoints/正式概率方案/HC/pretrain_best.pt` | 60 | 见 `configs/neurotwin.json` |
 | **基础概率基线 MDD 微调**（保留） | 保留 | `checkpoints/正式概率方案/MDD/finetune_best.pt` | 40 | 见 `configs/neurotwin.json` |
 
-主权重、复核种子及分析输入在本地单独保存。目录与五模型复评命令见 [局域复振子与共享阻尼校准正式方案](docs/方案计划/局域复振子与共享阻尼校准正式方案.md#五复现命令)。
+主权重、复核种子及分析输入在本地单独保存。目录与含外部对照的复评命令见 [局域复振子与共享阻尼校准正式方案](docs/方案计划/局域复振子与共享阻尼校准正式方案.md#五复现命令)。
 
-### 局域复振子校准版 vs 基础概率基线统一独立测试集核心八指标（FP32，S=24，`sample_seed=20261010`）
+### 独立测试集核心八指标
 
-完整评估表与配对检验见 [results/NeuroTwin_V9_最终验证/统一性能评估/](results/NeuroTwin_V9_最终验证/统一性能评估/)：
+主权重训练种子为 2024，复核种子为 2025、2026。下表使用主权重和固定划分，每名被试取 8 个锚点，以 FP32 生成 24 条轨迹（`sample_seed=20261010`）。先在被试内平均，再对被试等权平均。FC64 拼接历史末 32 TR 和未来 32 TR，PSD 使用未来 H1–32。
 
-| 队列 | 模型 | MAE ↓ | RMSE ↓ | Temporal PCC ↑ | Mean FC64 ↑ | Mean PSD (H1–32) ↑ | Sample PSD (H1–32) ↑ | CRPS ↓ | ES ↓ | VS ↓ |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **HC** (218) | 基础概率基线 | 0.74843 | 1.02060 | 0.52572 | 0.88233 | 0.54859 | 0.51663 | 0.53397 | 0.66785 | 0.17714 |
-| **HC** (218) | **局域复振子校准版** | **0.73970** | **1.01077** | **0.53913** | **0.88460** | **0.55595** | **0.54447** | **0.52746** | **0.65997** | **0.17487** |
-| **MDD** (251) | 基础概率基线 | 0.73491 | 1.00517 | 0.53365 | 0.88056 | 0.55392 | 0.52547 | 0.52460 | 0.65773 | 0.17545 |
-| **MDD** (251) | **局域复振子校准版** | **0.72748** | **0.99716** | **0.54440** | **0.88259** | **0.55981** | **0.54675** | **0.51888** | **0.65047** | **0.17349** |
+**均值轨**
 
-> *评估精度说明*：早期 `results/正式概率评估_20261213/` 中的基线指标（如 HC MAE `0.74993` / NLL `0.82155`）由 `analysis/prob_eval.py` 在权重默认的 `amp=True`（FP16）下产生；统一评估（`analysis/unified_prob_benchmark.py`）对所有模型统一使用精确 **FP32**。论文主表统一采用 FP32 统一评估口径。
+| 队列 | 模型 | MAE ↓ | RMSE ↓ | Temporal PCC ↑ | FC64 PCC ↑ | PSD PCC ↑ |
+|---|---|---:|---:|---:|---:|---:|
+| HC (218) | 基础概率基线 | 0.74843 | 1.02060 | 0.52572 | 0.88233 | 0.54859 |
+| HC (218) | V9 | 0.73970 | 1.01077 | 0.53913 | 0.88460 | 0.55595 |
+| MDD (251) | 基础概率基线 | 0.73491 | 1.00517 | 0.53365 | 0.88056 | 0.55392 |
+| MDD (251) | V9 | 0.72748 | 0.99716 | 0.54440 | 0.88259 | 0.55981 |
 
-## 基础概率基线说明
+**采样轨**
 
-本项目基础概率基线（历史代号 `V8`）为**无数据增强两阶段概率预测方案**：
+| 队列 | 模型 | CRPS ↓ | ES ↓ | VS ↓ | FC64 PCC ↑ | PSD PCC ↑ |
+|---|---|---:|---:|---:|---:|---:|
+| HC (218) | 基础概率基线 | 0.53397 | 0.66785 | 0.17714 | 0.82745 | 0.51663 |
+| HC (218) | V9 | 0.52746 | 0.65997 | 0.17487 | 0.81900 | 0.54447 |
+| MDD (251) | 基础概率基线 | 0.52460 | 0.65773 | 0.17545 | 0.82314 | 0.52547 |
+| MDD (251) | V9 | 0.51888 | 0.65047 | 0.17349 | 0.81294 | 0.54675 |
+
+两个队列的均值轨五项指标均改善，采样轨的 CRPS、ES、VS 均降低，PSD PCC 提高，但采样轨 FC64 PCC 下降。单独比较同一权重校准前后，均值轨指标保持不变。详见[消融与配对检验表](results/局域复振子校准性能评估/表格/)和[性能图件](results/局域复振子校准性能评估/图片/)。
+
+> *评估精度说明*：早期 `废弃方案与文件/results/正式概率评估_20261213/` 中的基线指标（如 HC MAE `0.74993` / NLL `0.82155`）由 `analysis/prob_eval.py` 在权重默认的 `amp=True`（FP16）下产生；统一评估（`analysis/unified_prob_benchmark.py`）对所有模型统一使用精确 **FP32**。论文主表统一采用 FP32 统一评估口径。
+
+## V9 与基础概率基线共用的训练流程
+
+两版均关闭波形级数据增强，按以下顺序训练。
 
 1. **HC 预训练**：在 HC 队列上使用人口学三字段条件（`hc3` / `demo`）从头训练。
 2. **MDD 条件微调**：从 HC 权重迁移并继承共享人口学统计量，在 MDD 队列上扩展至八字段条件（`mdd8` / `cat`）微调。
-
-固定数据流与训练口径：关闭全部波形级数据增强；校准 → 历史 RevIN → 有符号历史功能图偏置与四层 TFM 编码 → 多尺度历史与可学习小波状态/物理谱摘要 → 动态查询 → 条件 CPM Prelude（1 层）→ 3 轮时距自适应图门控共享时空分解 Loop Core（未来因果时间注意力 + 有符号图引导跨 ROI 注意力 + 输入锚定）→ `alpha(h)` 振荡主路径融合 → 逐时距低秩空间协方差头（`r=8` + 小波与临床条件调制的平稳复 AR(1) 阻尼振子，频率上界 `0.15 Hz`）。损失采用均值/协方差双解耦保真损失（均值守短中程 `rec/delta/corr/local_corr/freq_short`，`delta_far_floor=0.05`；同时阻断 `mu/L/sigma` 梯度的 `S_sub=6` 重参数采样轨承载长程 `PSD/BandPower/FC64/dFC`）+ Ouro 式循环深监督（`lambda_loop_ds=0.25`）+ FP32 Woodbury 精确高斯 NLL（`lambda_nll=0.5`）+ 固定采样 `S=24` 重参数化 Energy Score / Variogram Score；验证集按采样轨长程 `metric_selection_prob` 联合选模。
-
-| 角色 | 登记状态 | 正式权重 | best 轮次 |
-|---|---|---|---|
-| **HC 预训练** | 已登记 | `checkpoints/正式概率方案/HC/pretrain_best.pt` | 60 |
-| **MDD 条件微调** | 已登记 | `checkpoints/正式概率方案/MDD/finetune_best.pt` | 40 |
-
-正式权重的路径、SHA256 与轮次统一登记在 `configs/neurotwin.json`；正式权重和评价产物只保留本地，不随 Git 推送。
-
-### 独立测试集基线指标（2026-12-13）
-
-完整评估报表、配对检验表与 PDF 图件见 `results/正式概率评估_20261213/`（`S=24`，`sample_seed=20261010`）：
-
-| 队列 | 被试/锚点 | H1 MAE | MAE (H1–8 / H1–32) | Gaussian NLL | Energy Score | Mahalanobis Ratio | 90% 高斯 / 经验覆盖率 | 空间 Cov 非对角 PCC | `sample_fc64_pcc` | `sample_psd_shape_pcc_h17_32` | `sample_band_slow4_error` | `residual_acf1_error` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **HC** | 218 / 1744 | 0.0185 | 0.3624 / 0.7499 | 0.8216 | 0.6690 | 0.9909 | 0.8986 / 0.8341 | 0.9199 | 0.8268 | 0.5236 | 0.2118 | 0.2445 |
-| **MDD** | 251 / 2008 | 0.0164 | 0.3483 / 0.7371 | 0.8178 | 0.6598 | 1.0046 | 0.8964 / 0.8314 | 0.9159 | 0.8223 | 0.5432 | 0.2072 | 0.2091 |
 
 ## 模型结构（ASCII）
 
@@ -114,7 +111,7 @@ A_eff [B, 116, 116]               ▼
                                                                     │              BrainRevIN(denorm) ──► mu [B, 116, 32]
                                                                     └──────────┬───────────────┘
                                                                                ▼
-                                                           reparameterized_complex_ar1_sample (2D 平稳复旋转振子)
+                                                           reparameterized_complex_ar1_sample (共享核 + ROI 局域核，静态频率 f_u)
                                                            ├─► samples          [B, 24, 116, 32]  (用于 ES / VS / 评估)
                                                            └─► samples_fidelity [B,  6, 116, 32]  (阻断 mu/L/sigma 梯度)
 ```
@@ -125,25 +122,25 @@ A_eff [B, 116, 116]               ▼
 | 主干与解码器 | `tfm_dim=256`、`tfm_layers=4`、`tfm_heads=4`、`patch_len=8`、`cpm_layers=1`、`cpm_loop_steps=3`、`loop_ff_ratio=4` |
 | 图与多尺度/小波 | `sc_prior_rank=12`、`sc_sinkhorn_iters=64`、`multiscale_channels=64`、`phase_modes=13`（`spectral_summary_dim=45`） |
 | 概率协方差头 | `cov_rank=8`、`max_rho=0.98`、`min_sigma=1e-3`、`temporal_freq_max_hz=0.15 Hz`（复 AR(1) 阻尼振子） |
-| 参数量与版本 | HC 预训练 **`6,795,892`**；MDD 微调 **`6,806,612`**；权重格式 `ARCH_VERSION=8` |
+| 参数量与版本 | HC 预训练 **`6,796,008`**；MDD 微调 **`6,806,728`**；权重格式 `ARCH_VERSION=8` |
 
 ## 损失函数与选模口径
 
-总训练目标由双解耦保真损失、FP32 Woodbury 精确高斯 NLL、联合概率分布恰当评分（ES / VS）与 Ouro 式循环深监督五项组成：
+V9 在基础概率基线的五项损失上增加两帧联合负对数似然 PLS。共享阻尼后校准在训练完成后执行。
 
 $$
-\mathcal{L} = \lambda_{\text{fid}}\mathcal{L}_{\text{fid}} + \lambda_{\text{nll}}\mathcal{L}_{\text{NLL}} + \lambda_{\text{es}}\mathcal{L}_{\text{ES}} + \lambda_{\text{vs}}\mathcal{L}_{\text{VS}} + \lambda_{\text{loop}}\mathcal{L}_{\text{loop\_ds}},
+\mathcal{L} = \lambda_{\text{fid}}\mathcal{L}_{\text{fid}} + \lambda_{\text{nll}}\mathcal{L}_{\text{NLL}} + \lambda_{\text{es}}\mathcal{L}_{\text{ES}} + \lambda_{\text{vs}}\mathcal{L}_{\text{VS}} + \lambda_{\text{loop}}\mathcal{L}_{\text{loop\_ds}} + 0.5\mathcal{L}_{\text{PLS}}.
 $$
 
 正式损失超参为 $\lambda_{\text{fid}}=1.0$、$\lambda_{\text{nll}}=0.5$、$\lambda_{\text{es}}=1.0$、$\lambda_{\text{vs}}=1.0$、$\lambda_{\text{loop}}=0.25$（仅在训练期由 2 路中间 `loop_preds` 以线性权重 $1/3, 2/3$ 提供 `mean_only=True, detach_uncertainty=True` 深监督）。
 
-### 双解耦梯度路由分工
+### 保真损失的梯度路由
 
 | 监督对象 | 接入损失项 | 关键设计细节与权重 |
 |---|---|---|
 | **均值轨 `mu`** | `rec`、`delta`、`corr`、`local_corr`、`freq_short` + `NLL` + `ES` + `VS` + `loop_ds` | 短中程保真由 Kendall 同方差不确定性自动加权（$\log\sigma^2 \in [-4, 4]$）：`rec` 按 `smooth_rec_weights` 在 H16 后衰减；`delta` 按 `smooth_delta_weights(far_floor=0.05)` 弱化远端单步拉扯；`corr` 限 H1–16；`local_corr` 限 8-TR 窗（步长 4，覆盖 H1–16）；`freq_short` 限 H1–16 复数 rFFT |
 | **空间协方差 `(L, sigma)`** | Woodbury `NLL` + `ES` + `VS` | **不接收**采样轨长程保真损失梯度（由 `samples_fidelity` 显式 `.detach()` 隔离），保持精确高斯校准（`Mahalanobis Ratio ≈ 1.00`，`90%` 高斯覆盖率 `≈ 0.90`） |
-| **复 AR(1) 核与小波条件** | `samples_fidelity`（`S_sub=6`，同时阻断 `mu/L/sigma` 梯度）承载 `fc`、`dfc`、`freq` 长程项 + `VS_temporal` | `fc` 为 64 TR（历史 32 + 未来 32）拼接 FC MSE + `0.5·(1 - FC_PCC)`；`dfc` 为窗长 8 / 步长 4 滑窗边拓扑 MSE + `0.5·var_l1`；`freq` 长程项为 `2·stat_psd + 2·psd_long(H17–32) + 2·band_relative_power_l1(Slow-5/4/Mid/High)`；在 `mu/L/sigma` 阻断下专职驱动 $(\rho_z, f_z, \rho_u)$、零初值 `temporal_cond_net` 与小波 `freq_logits` |
+| **复 AR(1) 核与小波条件** | `samples_fidelity`（`S_sub=6`，同时阻断 `mu/L/sigma` 梯度）承载 `fc`、`dfc`、`freq` 长程项 + `VS_temporal` | `fc` 为 64 TR（历史 32 + 未来 32）拼接 FC MSE + `0.5·(1 - FC_PCC)`；`dfc` 为窗长 8 / 步长 4 滑窗边拓扑 MSE + `0.5·var_l1`；`freq` 长程项为 `2·stat_psd + 2·psd_long(H17–32) + 2·band_relative_power_l1(Slow-5/4/Mid/High)`；在 `mu/L/sigma` 阻断下专职驱动 $(\rho_z, f_z, \rho_u, f_u)$、零初值 `temporal_cond_net` 与小波 `freq_logits` |
 
 ### 验证集联合选模公式
 
@@ -187,22 +184,22 @@ checkpoints/        本地模型权重与训练状态
 ## 快速开始
 
 ```bash
-# 1. 指定数据根目录（configs/neurotwin.json 默认为 data/）
+# 将路径和被试 ID 替换为实际值
 export DATA_ROOT=/path/to/Neurotwin_data
+CONFIG=configs/experiments/local_osc_calibrated.json
+SUBJECT_ID='实际被试ID'
 
-# 2. 严格加载已登记的 MDD 正式权重（配置契约、参数键与 SHA256 均校验）
-python model.py --mode finetune --device cpu
+# 严格核对 V9 微调权重的配置、参数键和 SHA256
+python model.py --config "$CONFIG" --mode finetune --device cpu
 
-# 3. 最小原始扫描推理（显式指定权重与被试 ID）
-python inference_twin.py \
-  --checkpoint checkpoints/正式概率方案/MDD/finetune_best.pt \
-  --raw "$DATA_ROOT/AAL116_data/Data/MDD/<被试文件>.npz" \
-  --subject_id <被试ID> --mode finetune --horizon 32 --device cuda:0 \
-  --data_root "$DATA_ROOT" \
-  --out_npz results/neurotwin_prediction.npz
+# 预测未来 32 TR 的条件均值
+python inference_twin.py --config "$CONFIG" --mode finetune \
+  --raw "$DATA_ROOT/AAL116_data/Data/MDD/${SUBJECT_ID}.npz" \
+  --subject_id "$SUBJECT_ID" --horizon 32 --device cuda:0 \
+  --data_root "$DATA_ROOT" --out_npz results/neurotwin_prediction.npz
 ```
 
-`model.py` 任一配置指纹、SHA256 或参数键不一致都会直接报错，不静默跳过。
+请先准备上表登记的本地权重。省略 `--config` 时，这两个入口默认读取基础概率基线 `configs/neurotwin.json`。原始扫描推理输出首 32 TR 校准尺度下的均值，校准后的概率轨迹评估见[评估与分析入口](#评估与分析入口)。
 
 ## 数据准备
 
@@ -227,6 +224,8 @@ python inference_twin.py \
 
 ### 局域复振子与共享阻尼校准方案（正式版）
 
+以下命令展示默认权重目录。若已有正式权重，请在两个训练阶段使用相同的独立 `--checkpoint_dir`，并同步调整校准命令中的权重路径。
+
 ```bash
 # 1. HC 从头预训练（默认输出 checkpoints/NeuroTwin_V9/HC/）
 python main.py --config configs/experiments/local_osc_calibrated.json --mode pretrain \
@@ -236,8 +235,9 @@ python main.py --config configs/experiments/local_osc_calibrated.json --mode pre
 python main.py --config configs/experiments/local_osc_calibrated.json --mode finetune \
   --data_root "$DATA_ROOT" --device cuda:0
 
-# 3. 基于训练集生成并固化共享阻尼校准参考（禁止使用 val/test）
+# 3. 仅用训练集估计参考，再在验证集评估
 python -m analysis.shared_damping_train_ref \
+  --out_dir "${CAL_OUT:?请指定新的校准输出目录}" \
   --hc_ckpt checkpoints/NeuroTwin_V9/HC/pretrain_best.pt \
   --mdd_ckpt checkpoints/NeuroTwin_V9/MDD/finetune_best.pt \
   --data_root "$DATA_ROOT" --device cuda:0
@@ -247,6 +247,8 @@ CONFIG=configs/experiments/local_osc_calibrated.json DATA_ROOT="$DATA_ROOT" DEVI
 CONFIG=configs/experiments/local_osc_calibrated.json DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/run_multiseed_replication.sh
 ```
+
+脚本写入 `$CAL_OUT/说明/共享阻尼校准参考.json`。复评自训权重时，使用对应的 `--local_osc_hc`、`--local_osc_mdd` 和 `--cal_ref`。
 
 ### 基础概率基线
 
@@ -302,7 +304,7 @@ DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 | `cpm_lr_scale` | 1.0 | 0.20 |
 | `patience` | 8 | 40 |
 
-完整参数以 `configs/neurotwin.json` 为准。
+V9 从 `configs/neurotwin.json` 继承训练参数，覆盖项见 `configs/experiments/local_osc_calibrated.json`。
 
 ### 训练策略与工程约定
 
@@ -319,7 +321,10 @@ DATA_ROOT="$DATA_ROOT" DEVICE=cuda:0 bash scripts/finetune.sh
 import torch
 from model import build_model
 
-model, config = build_model(device='cpu', mode='finetune')
+model, config = build_model(
+    device='cpu', mode='finetune',
+    config_path='configs/experiments/local_osc_calibrated.json',
+)
 history = torch.randn(2, 64, 116)  # [B,K,F]
 condition = None  # 实际条件编码推理应使用 TwinSession 或字段条件字典
 
@@ -333,7 +338,24 @@ with torch.no_grad():
 
 原始扫描推理使用 `inference_twin.py` 的 `TwinSession`；H1 由同一次 H32 前向截取，不存在独立单步预测头。
 
+上述前向返回未做共享阻尼后校准的采样轨迹。复现 V9 概率指标时需要额外加载匹配的训练集参考。
+
 ## 评估与分析入口
+
+### V9 统一评估
+
+以下命令对比基础概率基线、仅加 PLS、局域复振子和校准版。需另备 PLS 消融权重，可用 `--pls_hc` 和 `--pls_mdd` 指定。其余权重和参考默认读取上表登记路径。
+
+```bash
+python -m analysis.unified_prob_benchmark \
+  --data_root "$DATA_ROOT" --device cuda:0 --num_samples 24 --sample_seed 20261010 \
+  --cal_ref checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json \
+  --out_dir "${EVAL_OUT:?请指定新的评估输出目录}"
+```
+
+[可解释性分析方案](docs/方案计划/局域复振子与共享阻尼校准可解释性分析方案.md)覆盖多时间尺度机制、个体特异性、MDD 常模偏离和虚拟扰动。[对应证据表](results/局域复振子校准可解释性分析/表格/)中，常模分析对两队列统一使用冻结 HC 权重、同种子 HC-train 参考和共享人口学条件。局域频率是群体参数，跨窗信度限于单次扫描，虚拟扰动仅反映模型敏感性。
+
+### 基础概率基线与历史分析入口
 
 | 入口 | 用途 | 默认输出 |
 |---|---|---|
@@ -373,22 +395,23 @@ python -m analysis.interpretability --device cuda:0 --part attribution \
   --models "正式概率方案" --out_dir results/正式可解释与病理分析
 ```
 
-冻结模型机制与可解释性分析的完整复现命令、结果和边界见 [冻结模型可解释性分析方案](docs/方案计划/冻结模型可解释性分析方案.md) 与 [可解释性分析报告](results/V8机制与可解释性分析/说明/可解释性分析1217报告.md)。
+冻结模型机制与可解释性分析的完整复现命令、结果和边界见 [冻结模型可解释性分析方案](docs/方案计划/冻结模型可解释性分析方案.md)。
 
 ```bash
-# 冻结模型可解释性分析（示例：$DATA_ROOT 指向外部 Neurotwin_data 根目录）
+# V8 冻结模型历史复现（示例：$DATA_ROOT 指向外部 Neurotwin_data 根目录）
+V8_OUT=$(mktemp -d)
 python -m analysis.horizon_spectral_attribution --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 4 --anchors 0 4
+  --out_dir "$V8_OUT" --subjects_per_cell 4 --anchors 0 4
 python -m analysis.trait_state_fingerprint --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析 --subjects 48
+  --out_dir "$V8_OUT" --subjects 48
 python -m analysis.structured_perturbation_audit --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 3
+  --out_dir "$V8_OUT" --subjects_per_cell 3
 python -m analysis.normative_shift_perturbation --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析 --subjects_per_cell 3 --pca_rank 32
+  --out_dir "$V8_OUT" --subjects_per_cell 3 --pca_rank 32
 python -m analysis.normative_summary_report --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析
+  --out_dir "$V8_OUT"
 python -m analysis.plots.plot_interpretability_main --data_root "$DATA_ROOT" \
-  --out_dir results/V8机制与可解释性分析
+  --out_dir "$V8_OUT"
 ```
 
 - 概率评价数据路径默认取自权重内嵌配置；可通过 `--data_root` 显式覆盖，仍严格校验 `split_hash`。
@@ -401,6 +424,7 @@ python -m analysis.plots.plot_interpretability_main --data_root "$DATA_ROOT" \
 
 ```text
 checkpoints/<实验目录>/
+├── calibration/shared_damping_reference.json  # V9 登记参考
 ├── HC/
 │   ├── pretrain_best.pt      # 验证集 EMA best，默认推理权重
 │   ├── pretrain_last.pt      # 最后完整轮

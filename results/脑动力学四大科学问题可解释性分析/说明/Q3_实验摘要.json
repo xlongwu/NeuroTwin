@@ -1,0 +1,39 @@
+{
+  "hc_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+  "hc_split_hash": "6bd4dba9229bcfb5",
+  "mdd_split_hash": "39f1f4f7aa8c501f",
+  "n_hc_train": 1766,
+  "n_hc_val": 217,
+  "n_hc_test": 218,
+  "n_mdd_test": 251,
+  "missing_sites": {
+    "HC-val": [
+      "S4"
+    ],
+    "HC-test": [
+      "S4"
+    ],
+    "MDD-test": []
+  },
+  "svr_pc1_var_ratio": 0.6669147610664368,
+  "group_x_lag_2_vs_1": {
+    "n": 465,
+    "hc_mean": -0.052913153839418796,
+    "mdd_mean": 0.04160308574322845,
+    "diff": 0.09451623958264724,
+    "cohens_d": 0.21723204625309198,
+    "partial_r": 0.1317122572906177,
+    "p_perm": 0.0071992800719928
+  },
+  "group_x_lag_4_vs_2": {
+    "n": 465,
+    "hc_mean": 0.19461580757365152,
+    "mdd_mean": -0.3930866512132231,
+    "diff": -0.5877024587868747,
+    "cohens_d": -0.32646280697167906,
+    "partial_r": -0.18065088292428552,
+    "p_perm": 9.999000099990002e-05
+  },
+  "group_x_net_lag2_min_p": 0.011398860113988602,
+  "group_x_net_lag2_min_q": 0.07979202079792021
+}

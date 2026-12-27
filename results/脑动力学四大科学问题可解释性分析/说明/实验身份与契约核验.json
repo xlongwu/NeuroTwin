@@ -1,0 +1,312 @@
+{
+  "方案来源": "docs/方案计划/脑动力学四大科学问题可解释性分析方案.md",
+  "模型配置": "configs/experiments/local_osc_calibrated.json",
+  "主种子权重": {
+    "HC": {
+      "path": "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt",
+      "sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+      "split_hash": "6bd4dba9229bcfb5"
+    },
+    "MDD": {
+      "path": "checkpoints/NeuroTwin_V9/MDD/finetune_best.pt",
+      "sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+      "split_hash": "39f1f4f7aa8c501f"
+    },
+    "校准参考": "checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json"
+  },
+  "采样与统计协议": {
+    "anchors_per_subject": 8,
+    "history_tr": 64,
+    "horizon_tr": 32,
+    "calibration_prefix_tr": 32,
+    "num_samples": 24,
+    "sample_seed": 20261010,
+    "precision": "FP32",
+    "bootstrap_resamples": 2000,
+    "group_permutations": 10000,
+    "nonoverlap_rule": "t_7 - t_0 >= 96 TR (96-TR full span [cutoff-63, cutoff+32])"
+  },
+  "契约核验": {
+    "Q1_单帧协方差与NLL最大偏差": {
+      "HC": 0.0,
+      "MDD": 0.0
+    },
+    "Q2_严格非重叠96TR人数": {
+      "HC_自权重_hc3": 163,
+      "MDD_自权重_完整条件": 193,
+      "MDD_统一HC权重_hc3": 193
+    },
+    "Q3_缺失HC参照站点": {
+      "HC-val": [
+        "S4"
+      ],
+      "HC-test": [
+        "S4"
+      ],
+      "MDD-test": []
+    },
+    "Q4_零剂量最大均值误差": {
+      "HC": 0.0,
+      "MDD_HCw": 0.0,
+      "MDD_own": 0.0
+    },
+    "Q4_镜像线性度r": {
+      "HC": 0.958300,
+      "MDD_HCw": 0.964412,
+      "MDD_own": 0.975760
+    },
+    "Q4_非重叠跨度TR": {
+      "HC_min": 104,
+      "HC_median": 134.0,
+      "MDD_min": 104,
+      "MDD_median": 134.0
+    },
+    "Q4_训练输入p1_p99范围": [
+      -3.0162581992149353,
+      3.063179652690887
+    ]
+  },
+  "交付物清单": {
+    "图片_PDF": [
+      "图1_Q1时空交互与振荡协同机制.pdf",
+      "图2_Q2个体动力学特异性与预测价值.pdf",
+      "图3_Q3抑郁症常模空间与时间联合偏离.pdf",
+      "图4_Q4多尺度虚拟扰动传播组织与个体复现.pdf"
+    ],
+    "表格_CSV": [
+      "主表1_Q1时空交互与振荡协同核心结果.csv",
+      "主表2_Q2个体特异性识别与预测价值核心结果.csv",
+      "主表3_Q3抑郁症常模空间与时间联合偏离核心结果.csv",
+      "主表4_Q4多尺度虚拟扰动组织与复现核心结果.csv",
+      "补表1A_真实与生成动力学参照_七网络.csv",
+      "补表1B_均值路径四条件交互_时距与网络.csv",
+      "补表1C_频带移除与等能量对照交互变化.csv",
+      "补表1D_七臂保边际时间核消融复核.csv",
+      "补表2A_非重叠96TR与折半个体指纹及输入参照.csv",
+      "补表2B_本人匹配他人与群体组件替换预测价值.csv",
+      "补表2C_统一HC权重hc3复核与八锚点ICC.csv",
+      "补表3A_HC留出常模校准与缺失站点审计.csv",
+      "补表3B_全脑与七网络SVR及双方式共同因子控制.csv",
+      "补表3C_网络内边际逐Lag_DeltaPLS与14单元校正.csv",
+      "补表3D_空间时间分块回归与四重稳健性复核.csv",
+      "补表4A_单脑区116ROI传播组织与距离分层零模型.csv",
+      "补表4B_七网络与频带相位扰动及精确等能量对照.csv",
+      "补表4C_扰动下模块消融机制定位.csv",
+      "补表4D_非重叠跨窗个体复现与跨窗Top1验证.csv",
+      "补表4E_Q4健康参考流形距离推移补充表.csv"
+    ],
+    "说明_文件": [
+      "Q1_实验摘要.json",
+      "Q2_实验摘要.json",
+      "Q3_实验摘要.json",
+      "Q4_实验摘要.json",
+      "实验身份与契约核验.json",
+      "可解释性实验结果与核心发现总览.md",
+      "脑动力学四大科学问题可解释性分析报告.md"
+    ]
+  },
+  "各问摘要": {
+    "Q1": {
+      "HC": {
+        "sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+        "split_hash": "6bd4dba9229bcfb5",
+        "n_subjects": 218,
+        "n_tr2s": 207,
+        "n_low_motion": 211,
+        "kern_invar": {
+          "Arm0_完整校准": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm1_未校准": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm2_仅共享复振子": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm3_仅局域复振子": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm4_关闭局域旋转": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm5_关闭共享旋转": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm6_零时间耦合": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          }
+        }
+      },
+      "MDD": {
+        "sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+        "split_hash": "39f1f4f7aa8c501f",
+        "n_subjects": 251,
+        "n_tr2s": 239,
+        "n_low_motion": 243,
+        "kern_invar": {
+          "Arm0_完整校准": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm1_未校准": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm2_仅共享复振子": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm3_仅局域复振子": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm4_关闭局域旋转": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm5_关闭共享旋转": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          },
+          "Arm6_零时间耦合": {
+            "mu": 0.0,
+            "cov": 0.0,
+            "nll": 0.0
+          }
+        }
+      }
+    },
+    "Q2": {
+      "HC_自权重_hc3": {
+        "ckpt_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+        "train_split_hash": "6bd4dba9229bcfb5",
+        "test_split_hash": "6bd4dba9229bcfb5",
+        "n_total": 218,
+        "n_nonov_96tr": 163,
+        "match_diag": {
+          "matched_receivers": 210,
+          "total_subjects": 218,
+          "k_donors_target": 3,
+          "mean_abs_age_gap": 6.755632582322357,
+          "mean_abs_fd_gap": 0.03033512222797927,
+          "sex_match_rate": 0.779896013864818
+        }
+      },
+      "MDD_自权重_完整条件": {
+        "ckpt_sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+        "train_split_hash": "39f1f4f7aa8c501f",
+        "test_split_hash": "39f1f4f7aa8c501f",
+        "n_total": 251,
+        "n_nonov_96tr": 193,
+        "match_diag": {
+          "matched_receivers": 247,
+          "total_subjects": 251,
+          "k_donors_target": 3,
+          "mean_abs_age_gap": 7.089080459770115,
+          "mean_abs_fd_gap": 0.032548871467236465,
+          "sex_match_rate": 0.8646723646723646
+        }
+      },
+      "MDD_统一HC权重_hc3": {
+        "ckpt_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+        "train_split_hash": "6bd4dba9229bcfb5",
+        "test_split_hash": "39f1f4f7aa8c501f",
+        "n_total": 251,
+        "n_nonov_96tr": 193,
+        "match_diag": {
+          "matched_receivers": 247,
+          "total_subjects": 251,
+          "k_donors_target": 3,
+          "mean_abs_age_gap": 7.089080459770115,
+          "mean_abs_fd_gap": 0.032548871467236465,
+          "sex_match_rate": 0.8646723646723646
+        }
+      }
+    },
+    "Q3": {
+      "hc_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+      "hc_split_hash": "6bd4dba9229bcfb5",
+      "mdd_split_hash": "39f1f4f7aa8c501f",
+      "n_hc_train": 1766,
+      "n_hc_val": 217,
+      "n_hc_test": 218,
+      "n_mdd_test": 251,
+      "missing_sites": {
+        "HC-val": [
+          "S4"
+        ],
+        "HC-test": [
+          "S4"
+        ],
+        "MDD-test": []
+      },
+      "svr_pc1_var_ratio": 0.6669147610664368,
+      "group_x_lag_2_vs_1": {
+        "n": 465,
+        "hc_mean": -0.052913153839418796,
+        "mdd_mean": 0.04160308574322845,
+        "diff": 0.09451623958264724,
+        "cohens_d": 0.21723204625309198,
+        "partial_r": 0.1317122572906177,
+        "p_perm": 0.0071992800719928
+      },
+      "group_x_lag_4_vs_2": {
+        "n": 465,
+        "hc_mean": 0.19461580757365152,
+        "mdd_mean": -0.3930866512132231,
+        "diff": -0.5877024587868747,
+        "cohens_d": -0.32646280697167906,
+        "partial_r": -0.18065088292428552,
+        "p_perm": 9.999000099990002e-05
+      },
+      "group_x_net_lag2_min_p": 0.011398860113988602,
+      "group_x_net_lag2_min_q": 0.07979202079792021
+    },
+    "Q4": {
+      "hc_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+      "mdd_sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+      "hc_split_hash": "6bd4dba9229bcfb5",
+      "mdd_split_hash": "39f1f4f7aa8c501f",
+      "hc_nonoverlap_eligible": 163,
+      "hc_selected": 32,
+      "hc_min_span_tr": 104,
+      "hc_median_span_tr": 134.0,
+      "mdd_nonoverlap_eligible": 193,
+      "mdd_selected": 32,
+      "mdd_min_span_tr": 104,
+      "mdd_median_span_tr": 134.0,
+      "hc_train_input_p1_p99": [
+        -3.0162581992149353,
+        3.063179652690887
+      ],
+      "manifold9_explained_var": 0.9697126746177673,
+      "zero_dose_max_mu_err": {
+        "HC": 0.0,
+        "MDD_HCw": 0.0,
+        "MDD_own": 0.0
+      },
+      "cross_weight_r_h1": 0.8953093896746851,
+      "cross_group_r_h1": 0.6192421306377573
+    }
+  }
+}

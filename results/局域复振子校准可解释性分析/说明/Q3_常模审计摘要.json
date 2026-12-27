@@ -1,0 +1,32 @@
+{
+  "hc_ckpt": "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt",
+  "hc_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+  "hc_split_hash": "6bd4dba9229bcfb5",
+  "mdd_split_hash": "39f1f4f7aa8c501f",
+  "cal_ref": "checkpoints/NeuroTwin_V9/calibration/shared_damping_reference.json",
+  "cal_ref_key": "HC-train",
+  "n_hc_train": 1766,
+  "n_hc_test": 218,
+  "n_mdd_test": 251,
+  "n_tr2s": 446,
+  "n_low_motion": 454,
+  "loso_sites": [
+    "IS001",
+    "S20",
+    "IS014",
+    "IS002",
+    "IS005",
+    "IS023",
+    "IS006",
+    "S21",
+    "IS010",
+    "IS011",
+    "IS016",
+    "S1",
+    "S15",
+    "IS015",
+    "S10"
+  ],
+  "svr_pc1_var_ratio": 0.6669147610664368,
+  "top_osc_mode": "OscFreq_M6"
+}

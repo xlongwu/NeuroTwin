@@ -1,0 +1,26 @@
+{
+  "hc_sha256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+  "mdd_sha256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+  "hc_split_hash": "6bd4dba9229bcfb5",
+  "mdd_split_hash": "39f1f4f7aa8c501f",
+  "hc_nonoverlap_eligible": 163,
+  "hc_selected": 32,
+  "hc_min_span_tr": 104,
+  "hc_median_span_tr": 134.0,
+  "mdd_nonoverlap_eligible": 193,
+  "mdd_selected": 32,
+  "mdd_min_span_tr": 104,
+  "mdd_median_span_tr": 134.0,
+  "hc_train_input_p1_p99": [
+    -3.0162581992149353,
+    3.063179652690887
+  ],
+  "manifold9_explained_var": 0.9697126746177673,
+  "zero_dose_max_mu_err": {
+    "HC": 0.0,
+    "MDD_HCw": 0.0,
+    "MDD_own": 0.0
+  },
+  "cross_weight_r_h1": 0.8953093896746851,
+  "cross_group_r_h1": 0.6192421306377573
+}

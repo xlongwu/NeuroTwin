@@ -1,0 +1,143 @@
+{
+  "评估协议": {
+    "精度": "FP32",
+    "输入输出": "K=64 -> H=32 (TR=2.0 s)",
+    "锚点数": 8,
+    "采样数": 24,
+    "采样种子": 20261010,
+    "聚合顺序": "逐锚点计算 -> 被试内平均 -> 跨被试等权平均",
+    "校准方法": "remove_mean_neg (alpha=0.0)"
+  },
+  "模型身份": {
+    "HC": [
+      {
+        "模型": "基础概率基线",
+        "权重路径": "checkpoints/正式概率方案/HC/pretrain_best.pt",
+        "权重SHA256": "32d1abcf148219fdb7bafe27246417dee8cd35cd93d8f0ab3bcda2ab3ecb844a",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "无"
+      },
+      {
+        "模型": "PLS联合训练",
+        "权重路径": "checkpoints/Astra消融_E1_PLS/HC/pretrain_best.pt",
+        "权重SHA256": "de54bc026cbbb37190c3aba5999b706dffc92b2a4fac1dd797407e401ab83cc5",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "无"
+      },
+      {
+        "模型": "局域复振子未校准",
+        "权重路径": "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt",
+        "权重SHA256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "无"
+      },
+      {
+        "模型": "局域复振子校准版",
+        "权重路径": "checkpoints/NeuroTwin_V9/HC/pretrain_best.pt",
+        "权重SHA256": "9ed371aa7a1bf7e2af455a9f860e7a884bc7340abc951eb7e120f9ae47d89707",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "HC-train(alpha=0.0, sha=dbd059181fff)"
+      },
+      {
+        "模型": "Seed-1_2025",
+        "权重路径": "checkpoints/NeuroTwin_V9_多随机种子/Seed-1_2025/HC/pretrain_best.pt",
+        "权重SHA256": "6791f14a4b40742035d3dce2d6a24a1ccd29625b5e359906e932acf2f3fa8df2",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "HC-train(alpha=0.0, sha=828e06a2e1dc)"
+      },
+      {
+        "模型": "Seed-2_2026",
+        "权重路径": "checkpoints/NeuroTwin_V9_多随机种子/Seed-2_2026/HC/pretrain_best.pt",
+        "权重SHA256": "cdd8407227a081d435b6c23d389c7a148fe3752b78a067747cd52ef6ec740305",
+        "split_hash": "6bd4dba9229bcfb5",
+        "被试数": 218,
+        "校准": "HC-train(alpha=0.0, sha=b30a97f1caf6)"
+      }
+    ],
+    "MDD": [
+      {
+        "模型": "基础概率基线",
+        "权重路径": "checkpoints/正式概率方案/MDD/finetune_best.pt",
+        "权重SHA256": "6405dcb4e0323863603919bf5eea52e55e1352cfe7c76267c85772070bca0072",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "无"
+      },
+      {
+        "模型": "PLS联合训练",
+        "权重路径": "checkpoints/Astra消融_E1_PLS/MDD/finetune_best.pt",
+        "权重SHA256": "f0207f9eeacfffd1ea08a5c2706437e2ab119da56ffdd2ea1e43076e6f958d9f",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "无"
+      },
+      {
+        "模型": "局域复振子未校准",
+        "权重路径": "checkpoints/NeuroTwin_V9/MDD/finetune_best.pt",
+        "权重SHA256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "无"
+      },
+      {
+        "模型": "局域复振子校准版",
+        "权重路径": "checkpoints/NeuroTwin_V9/MDD/finetune_best.pt",
+        "权重SHA256": "7eddc0e56b1e2e4715d7dd45b308a51f2f567c4f5377c8a8475ae1c9468f5c10",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "MDD-train(alpha=0.0, sha=dbd059181fff)"
+      },
+      {
+        "模型": "Seed-1_2025",
+        "权重路径": "checkpoints/NeuroTwin_V9_多随机种子/Seed-1_2025/MDD/finetune_best.pt",
+        "权重SHA256": "b13fb0d617f2d8fdd51f8ad38e8f3d0cc7e5b5e8ac126c492eed5848d53c92ce",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "MDD-train(alpha=0.0, sha=828e06a2e1dc)"
+      },
+      {
+        "模型": "Seed-2_2026",
+        "权重路径": "checkpoints/NeuroTwin_V9_多随机种子/Seed-2_2026/MDD/finetune_best.pt",
+        "权重SHA256": "6fcf9527eaa652a56c0b8e1ed0f1c1c7a7c6d9a59bf6db52f5b49838241a92fe",
+        "split_hash": "39f1f4f7aa8c501f",
+        "被试数": 251,
+        "校准": "MDD-train(alpha=0.0, sha=b30a97f1caf6)"
+      }
+    ]
+  },
+  "不变量守恒断言": {
+    "HC": {
+      "mae_h1_32": 0.0,
+      "rmse_h1_32": 0.0,
+      "temporal_pcc_h1_32": 0.0,
+      "mean_fc64_pcc": 0.0,
+      "mean_fc32_pcc": 0.0,
+      "mean_psd_pcc_h1_32": 0.0,
+      "mae_h1_8": 0.0,
+      "rmse_h1_8": 0.0,
+      "nll": 0.0,
+      "mahalanobis_ratio": 0.0,
+      "gauss_coverage_90": 0.0,
+      "low_rank_var_ratio": 0.0
+    },
+    "MDD": {
+      "mae_h1_32": 0.0,
+      "rmse_h1_32": 0.0,
+      "temporal_pcc_h1_32": 0.0,
+      "mean_fc64_pcc": 0.0,
+      "mean_fc32_pcc": 0.0,
+      "mean_psd_pcc_h1_32": 0.0,
+      "mae_h1_8": 0.0,
+      "rmse_h1_8": 0.0,
+      "nll": 0.0,
+      "mahalanobis_ratio": 0.0,
+      "gauss_coverage_90": 0.0,
+      "low_rank_var_ratio": 0.0
+    }
+  }
+}
